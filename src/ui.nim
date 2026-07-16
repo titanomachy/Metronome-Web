@@ -1,0 +1,1219 @@
+import std/[options, strformat, strutils, tables, times, uri]
+
+import karax/[karaxdsl, vdom]
+
+import database, models, runtime
+
+const
+  VersionLabel = "HEAD"
+  ClusterLabel = "Cluster-01"
+  RegionLabel = "Region-West"
+  # Keep the normal inventory on one page while retaining pagination for
+  # larger installations. This also prevents state-grouped running jobs from
+  # hiding the paused/failed rows in the default All view.
+  JobsPerPage = 25
+
+proc setAttrs(node: VNode; attrs: openArray[(string, string)]): VNode =
+  for (key, value) in attrs:
+    node.setAttr(key, value)
+  node
+
+proc icon(name: string; className = "material-symbols-outlined"): VNode =
+  buildHtml(span(class = className)):
+    text name
+
+proc statusDot(className = "dot dot-running"): VNode =
+  buildHtml(span(class = className))
+
+proc timeOnly(value: string): string =
+  if value.len >= 8: value[^8 .. ^1] else: "--:--:--"
+
+proc formatDuration(milliseconds: float): string =
+  if milliseconds >= 60_000:
+    let mins = int(milliseconds) div 60_000
+    let secs = (int(milliseconds) mod 60_000) div 1000
+    &"{mins}m {secs:02d}s"
+  elif milliseconds >= 1000:
+    &"{milliseconds / 1000:.1f}s"
+  else:
+    &"{int(milliseconds)}ms"
+
+proc kindIcon(kind: JobKind): string =
+  case kind
+  of jkCron: "calendar_month"
+  of jkTimer: "event_repeat"
+  of jkOneShot: "bolt"
+  of jkInterval: "schedule"
+
+proc stateLabel(state: JobState): string =
+  case state
+  of jsRunning: "RUNNING"
+  of jsPaused: "PAUSED"
+  of jsStopped: "STOPPED"
+
+proc stateClass(state: JobState): string =
+  case state
+  of jsRunning: "status-pill status-running"
+  of jsPaused: "status-pill status-paused"
+  of jsStopped: "status-pill status-failed"
+
+proc navItem(label, iconName, href, active: string): VNode =
+  let activeClass = if active == label.toLowerAscii(): " nav-item-active" else: ""
+  result = buildHtml(a(class = "nav-item" & activeClass, href = href)):
+    icon(iconName)
+    span:
+      text label
+
+proc sidebar(active: string): VNode =
+  result = buildHtml(aside(class = "sidebar", id = "sidebar")):
+    a(class = "brand", href = "/"):
+      tdiv(class = "brand-mark"):
+        span:
+          text "M"
+      tdiv:
+        h1:
+          text "Metronome"
+        p:
+          text "v" & VersionLabel
+    a(class = "primary-button sidebar-cta", href = "/new"):
+      icon("add_task")
+      text "New Job"
+    nav(class = "sidebar-nav"):
+      navItem("Dashboard", "dashboard", "/", active)
+      navItem("Jobs", "work", "/jobs", active)
+      navItem("Logs", "terminal", "/logs", active)
+      navItem("Playground", "code", "/playground", active)
+    tdiv(class = "sidebar-meta"):
+      navItem("Configuration", "settings", "#", active)
+      a(class = "nav-item", href = "https://titanomachy.github.io/Metronome/metronome.html"):
+        icon("menu_book")
+        span:
+          text "Documentation"
+      a(class = "nav-item", href = "https://github.com/titanomachy/Metronome/issues"):
+        icon("help_outline")
+        span:
+          text "Support"
+
+proc topbar(title: string; showSearch = true; searchForm = "";
+    searchValue = ""): VNode =
+  result = buildHtml(header(class = "topbar")):
+    tdiv(class = "topbar-title"):
+      h2:
+        text title
+      tdiv(class = "cluster-tabs"):
+        span(class = "cluster-active"):
+          text ClusterLabel
+        span:
+          text RegionLabel
+    tdiv(class = "topbar-actions"):
+      if showSearch:
+        tdiv(class = "search-box"):
+          icon("search")
+          if searchForm.len > 0:
+            input(`type` = "search", name = "q", value = searchValue,
+              placeholder = "Search jobs, IDs, clusters...", form = searchForm)
+          else:
+            input(`type` = "search", name = "q", placeholder = "Search jobs or logs...",
+              `hx-get` = "/partials/activity", `hx-target` = "#activity-body",
+              `hx-trigger` = "input changed delay:250ms", `hx-swap` = "outerHTML")
+      button(class = "icon-button", `type` = "button"):
+        icon("notifications")
+      tdiv(class = "admin-block"):
+        tdiv:
+          strong:
+            text "Admin User"
+          small:
+            text "SRE Engine"
+        button(class = "avatar", `type` = "button"):
+          icon("account_circle")
+
+proc globalFooter(): VNode =
+  buildHtml(footer(class = "global-footer")):
+    tdiv:
+      span:
+        text "DATABASE: "
+        strong:
+          text "METRONOME_PROD"
+      span:
+        text "LATENCY: "
+        strong(class = "text-green"):
+          text "14ms"
+    tdiv(class = "operational"):
+      statusDot()
+      text "SYSTEM OPERATIONAL"
+
+proc document(title, active: string; content: VNode; showSearch = true;
+    searchForm = ""; searchValue = ""; topbarTitle = "";
+    includeCharts = false): string =
+  let page = buildHtml(html(lang = "en", class = "dark")):
+    head:
+      meta(charset = "utf-8")
+      meta(name = "viewport", content = "width=device-width, initial-scale=1")
+      meta(name = "theme-color", content = "#0d1515")
+      title:
+        text title & " · Metronome"
+      link(rel = "preconnect", href = "https://fonts.googleapis.com")
+      link(rel = "preconnect", href = "https://fonts.gstatic.com")
+      link(rel = "stylesheet", href = "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600;700&family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@20..48,100..700,0..1,-50..200&display=swap")
+      link(rel = "stylesheet", href = "/app.css")
+      script(src = "/htmx.min.js", `defer` = "")
+      if includeCharts:
+        script(src = "/echarts.min.js", `defer` = "")
+      script(src = "/app.js", `defer` = "")
+    body:
+      sidebar(active)
+      main(class = "app-main"):
+        topbar(if topbarTitle.len > 0: topbarTitle else: title,
+          showSearch, searchForm, searchValue)
+        content
+        globalFooter()
+  "<!doctype html>" & $page
+
+proc summaryCard(label, value, caption, iconName, tone: string): VNode =
+  result = buildHtml(tdiv(class = "summary-card " & tone)):
+    tdiv(class = "summary-icon"):
+      icon(iconName)
+    p(class = "eyebrow"):
+      text label
+    tdiv(class = "summary-value"):
+      h3:
+        text value
+      if label == "RUNNING":
+        statusDot()
+    p(class = "summary-caption"):
+      text caption
+
+proc resultTone(status: string): tuple[className, iconName, label: string] =
+  case status
+  of "failed", "timeout": ("result-failed", "error", status.toUpperAscii())
+  of "paused": ("result-paused", "pause_circle", "PAUSED")
+  else: ("result-success", "check_circle", "SUCCESS")
+
+proc latestByJob(runs: seq[Run]): Table[string, Run] =
+  result = initTable[string, Run]()
+  for run in runs:
+    if not result.hasKey(run.jobId):
+      result[run.jobId] = run
+
+proc displayNextRun(job: Job): string =
+  let candidate = runtime.nextRun(job.id)
+  if candidate.isSome:
+    candidate.get().format("HH:mm:ss")
+  elif runtimeState(job) == jsPaused:
+    "--"
+  else:
+    "Pending"
+
+proc activityRows*(query = ""): VNode =
+  let jobs = listJobs(query)
+  let latest = latestByJob(recentRuns(80))
+  result = buildHtml(tbody(id = "activity-body")):
+    if jobs.len == 0:
+      tr:
+        td(class = "empty-state", colspan = "5"):
+          text "No jobs match this search."
+    for job in jobs:
+      let run = if latest.hasKey(job.id): latest[job.id] else: Run(status: "pending")
+      let state = runtimeState(job)
+      let shownStatus = if state == jsPaused: "paused" elif state == jsStopped: "failed" else: run.status
+      let tone = resultTone(shownStatus)
+      tr:
+        td:
+          a(class = "job-link", href = "/jobs/" & job.id):
+            text job.id
+        td:
+          span(class = "kind-badge"):
+            text job.kind.kindLabel()
+        td(class = "mono muted"):
+          text (if run.startedAt.len > 0: timeOnly(run.startedAt) else: "Never")
+        td:
+          tdiv(class = "result " & tone.className):
+            icon(tone.iconName)
+            span:
+              text tone.label
+        td(class = "mono"):
+          text displayNextRun(job)
+
+proc activityTable(query = ""): VNode =
+  let refreshButton = buildHtml(button(class = "small-primary", `type` = "button",
+      `hx-get` = "/partials/activity", `hx-target` = "#activity-body",
+      `hx-swap` = "outerHTML")):
+    text "REFRESH"
+  result = buildHtml(section(class = "panel activity-panel", id = "recent-activity")):
+    tdiv(class = "panel-header"):
+      tdiv(class = "panel-title"):
+        icon("list_alt")
+        h3:
+          text "Recent Job Activity"
+      tdiv(class = "panel-actions"):
+        a(class = "ghost-button", href = "/jobs"):
+          text "VIEW ALL"
+        refreshButton
+    tdiv(class = "table-scroll"):
+      table(class = "job-table"):
+        thead:
+          tr:
+            for label in ["JOB ID", "TYPE", "LAST RUN", "RESULT", "NEXT RUN"]:
+              th:
+                text label
+        activityRows(query)
+
+proc logLine(entry: LogEntry): VNode =
+  let level = entry.level.toUpperAscii()
+  let className = if entry.level == "error": "log-line log-error" elif entry.level == "warn": "log-line log-warn" else: "log-line"
+  buildHtml(p(class = className)):
+    span(class = "log-time"):
+      text "[" & timeOnly(entry.createdAt) & "]"
+    text " "
+    span(class = "log-level"):
+      text level & ":"
+    text " " & entry.message
+
+proc logsPanel*(jobId = ""; polling = true): VNode =
+  let entries = recentLogs(12, jobId)
+  result = buildHtml(section(class = "terminal-panel", id = if jobId.len > 0: "job-terminal" else: "runtime-logs")):
+    tdiv(class = "terminal-header"):
+      tdiv(class = "window-dots"):
+        span(class = "window-red")
+        span(class = "window-yellow")
+        span(class = "window-green")
+      span(class = "eyebrow"):
+        text (if jobId.len > 0: "STDOUT / STDERR TERMINAL" else: "RUNTIME LOGS")
+      tdiv(class = "terminal-tools"):
+        icon("settings_ethernet")
+        icon("download")
+    tdiv(class = "terminal-content"):
+      for i in countdown(entries.high, 0):
+        logLine(entries[i])
+      p(class = "listening"):
+        text "Listening for events..."
+    if jobId.len == 0:
+      tdiv(class = "terminal-command"):
+        span:
+          text "$"
+        input(placeholder = "Run metronome-ctl command...")
+  if polling:
+    discard result.setAttrs({
+      "hx-get": if jobId.len > 0: "/partials/logs?job=" & jobId else: "/partials/logs",
+      "hx-trigger": "every 4s",
+      "hx-swap": "outerHTML"
+    })
+
+proc heightBar(height: int; suffix: string): VNode =
+  result = tree(VNodeKind.span)
+  result.setAttr("style", "height:" & $height & suffix)
+
+proc loadChart(): VNode =
+  result = buildHtml(section(class = "panel load-card")):
+    tdiv(class = "load-card-header"):
+      tdiv:
+        p(class = "eyebrow"):
+          text "SYSTEM LOAD (6H)"
+        p(class = "load-card-caption"):
+          text "Host load average"
+      tdiv(class = "load-current"):
+        strong(id = "system-load-current"):
+          text "--"
+        span:
+          text "1 MIN"
+    tdiv(class = "system-load-chart", id = "system-load-chart")
+    tdiv(class = "load-card-footer"):
+      span:
+        statusDot()
+        text "LIVE"
+      span(id = "system-load-meta"):
+        text "Collecting host metrics..."
+
+proc nodesCard(): VNode =
+  result = buildHtml(section(class = "panel nodes-card")):
+    tdiv(class = "node-summary"):
+      p(class = "eyebrow"):
+        text "ACTIVE NODES"
+      tdiv:
+        strong:
+          text "12"
+        span:
+          strong:
+            text "Quorum Reached"
+          small:
+            text "Healthy"
+    tdiv(class = "node-list"):
+      for suffix in ["1a", "1b", "1c"]:
+        tdiv(class = "node-row"):
+          span:
+            statusDot()
+            text "node-us-west-" & suffix
+          code:
+            text "HEAD-rel"
+
+proc nextFireSummary(jobs: seq[Job]): tuple[value, caption: string] =
+  var earliest = none(DateTime)
+  var earliestId = "initializing"
+  for job in jobs:
+    let candidate = runtime.nextRun(job.id)
+    if candidate.isSome and (earliest.isNone or candidate.get().toTime < earliest.get().toTime):
+      earliest = candidate
+      earliestId = job.id
+  if earliest.isSome:
+    let seconds = max(0'i64, (earliest.get() - now()).inSeconds)
+    result.value = &"{seconds div 60:02d}:{seconds mod 60:02d}"
+    result.caption = "Job ID: " & earliestId
+  else:
+    result = ("--:--", "Scheduler starting")
+
+proc dashboardContent*(): VNode =
+  let stats = jobStats()
+  let jobs = listJobs()
+  let fire = nextFireSummary(jobs)
+  result = buildHtml(tdiv(class = "page-canvas", id = "dashboard-data")):
+    section(class = "summary-grid"):
+      summaryCard("TOTAL JOBS", $stats.total, "All configured schedulers", "inventory_2", "tone-neutral")
+      summaryCard("RUNNING", $stats.running, "Active jobs across cluster", "sync", "tone-green")
+      summaryCard("FAILED (24H)", $stats.failed, "Requires manual investigation", "warning", "tone-red")
+      summaryCard("NEXT FIRE", fire.value, fire.caption, "schedule", "tone-cyan")
+    section(class = "dashboard-insights-grid"):
+      loadChart()
+      nodesCard()
+    section(class = "monitor-grid"):
+      activityTable()
+      logsPanel()
+
+proc dashboardPage*(): string =
+  document("Scheduler Dashboard", "dashboard", dashboardContent(),
+    includeCharts = true)
+
+proc logsPage*(): string =
+  let body = buildHtml(tdiv(class = "page-canvas logs-page")):
+    logsPanel()
+  document("Runtime Logs", "logs", body, false)
+
+proc jobKindName(kind: JobKind): string =
+  case kind
+  of jkCron: "Cron"
+  of jkInterval: "Interval"
+  of jkTimer: "Timer"
+  of jkOneShot: "One-shot"
+
+proc inventoryCategory(job: Job; latest: Table[string, Run]): string =
+  case runtimeState(job)
+  of jsPaused: "paused"
+  of jsStopped: "failed"
+  of jsRunning:
+    if latest.hasKey(job.id) and latest[job.id].status in ["failed", "timeout"]:
+      "failed"
+    else:
+      "running"
+
+proc inventoryResult(job: Job; latest: Table[string, Run]): tuple[
+    tone, iconName, label: string] =
+  case runtimeState(job)
+  of jsPaused:
+    ("inventory-result-paused", "pause_circle", "Paused")
+  of jsStopped:
+    ("inventory-result-failed", "stop_circle", "Stopped")
+  of jsRunning:
+    if not latest.hasKey(job.id):
+      ("inventory-result-success", "check_circle", "Active")
+    else:
+      case latest[job.id].status
+      of "failed", "timeout":
+        ("inventory-result-failed", "error", latest[job.id].status.capitalizeAscii())
+      else:
+        ("inventory-result-success", "check_circle", "Success")
+
+proc displayInventoryNextRun(job: Job): string =
+  let candidate = runtime.nextRun(job.id)
+  if candidate.isSome:
+    let seconds = max(0'i64, (candidate.get() - now()).inSeconds)
+    let hours = seconds div 3600
+    let minutes = (seconds mod 3600) div 60
+    let remaining = seconds mod 60
+    if hours > 0:
+      &"in {hours:02d}h {minutes:02d}m {remaining:02d}s"
+    else:
+      &"in {minutes:02d}m {remaining:02d}s"
+  elif runtimeState(job) in {jsPaused, jsStopped}:
+    "-"
+  else:
+    "Pending"
+
+proc jobsHref(query, statusFilter, kindFilter: string; page: int): string =
+  "/jobs?q=" & encodeUrl(query) & "&status=" & encodeUrl(statusFilter) &
+    "&kind=" & encodeUrl(kindFilter) & "&page=" & $page
+
+proc statusFilterLink(label, value, query, selectedStatus,
+    selectedKind: string): VNode =
+  let activeClass = if value == selectedStatus: " inventory-filter-active" else: ""
+  buildHtml(a(class = "inventory-filter" & activeClass,
+      href = jobsHref(query, value, selectedKind, 1))):
+    text label
+
+proc statusFilters(query, selectedStatus, selectedKind: string): VNode =
+  result = buildHtml(nav(class = "inventory-status-filters")):
+    statusFilterLink("All", "all", query, selectedStatus, selectedKind)
+    statusFilterLink("Running", "running", query, selectedStatus, selectedKind)
+    statusFilterLink("Paused", "paused", query, selectedStatus, selectedKind)
+    statusFilterLink("Failed", "failed", query, selectedStatus, selectedKind)
+  result.setAttr("aria-label", "Filter jobs by status")
+
+proc kindFilterOption(value, label, selectedKind: string): VNode =
+  result = buildHtml(option(value = value)):
+    text label
+  if value == selectedKind:
+    result.setAttr("selected", "selected")
+
+proc kindFilterSelect(selectedKind: string): VNode =
+  result = buildHtml(select(name = "kind")):
+    kindFilterOption("all", "All Scheduler Types", selectedKind)
+    kindFilterOption("cron", "Cron", selectedKind)
+    kindFilterOption("interval", "Interval", selectedKind)
+    kindFilterOption("timer", "Timer", selectedKind)
+    kindFilterOption("one-shot", "One-shot", selectedKind)
+  result.setAttr("aria-label", "Filter by scheduler type")
+  result.setAttr("data-auto-submit", "true")
+
+proc inventoryAction(jobId, action, iconName, title, tone: string): VNode =
+  result = buildHtml(form(class = "inventory-action-form", `method` = "post",
+      action = "/jobs/" & jobId & "/action?action=" & action & "&return=jobs")):
+    button(class = "inventory-action " & tone, `type` = "submit", title = title):
+      icon(iconName)
+
+proc inventoryActions(job: Job): VNode =
+  let state = runtimeState(job)
+  result = buildHtml(tdiv(class = "inventory-actions")):
+    if state == jsPaused:
+      inventoryAction(job.id, "resume", "play_arrow", "Resume", "action-running")
+    elif state == jsRunning:
+      inventoryAction(job.id, "pause", "pause", "Pause", "action-paused")
+    a(class = "inventory-action action-edit", href = "/jobs/" & job.id & "/edit",
+        title = "Edit"):
+      icon("edit_square")
+    if state != jsStopped:
+      inventoryAction(job.id, "trigger", "bolt", "Run now", "action-running")
+
+proc jobsInventory*(query = ""; statusFilter = "all"; kindFilter = "all";
+    requestedPage = 1): VNode =
+  let selectedStatus = if statusFilter in ["running", "paused", "failed"]:
+      statusFilter else: "all"
+  let selectedKind = if kindFilter in ["cron", "interval", "timer", "one-shot"]:
+      kindFilter else: "all"
+  let latest = latestByJob(latestRuns())
+  var filtered: seq[Job]
+  for job in listJobs(query):
+    if selectedStatus != "all" and inventoryCategory(job, latest) != selectedStatus:
+      continue
+    if selectedKind != "all" and $job.kind != selectedKind:
+      continue
+    filtered.add(job)
+
+  let pageCount = max(1, (filtered.len + JobsPerPage - 1) div JobsPerPage)
+  let page = min(max(requestedPage, 1), pageCount)
+  let startIndex = (page - 1) * JobsPerPage
+  let endIndex = min(startIndex + JobsPerPage, filtered.len)
+
+  result = buildHtml(tdiv(class = "page-canvas jobs-page", id = "jobs-inventory-data")):
+    section(class = "jobs-overview-header"):
+      tdiv(class = "jobs-overview-heading"):
+        h1:
+          text "Jobs Inventory"
+        p:
+          text "Manage, monitor, and execute scheduled tasks across active clusters."
+      tdiv(class = "jobs-toolbar"):
+        statusFilters(query, selectedStatus, selectedKind)
+        form(id = "jobs-filter-form", class = "inventory-type-form", `method` = "get",
+            action = "/jobs"):
+          input(`type` = "hidden", name = "status", value = selectedStatus)
+          tdiv(class = "inventory-type-filter"):
+            kindFilterSelect(selectedKind)
+            icon("arrow_drop_down")
+        a(class = "inventory-quick-add", href = "/new"):
+          icon("add")
+          text "New Job"
+    section(class = "inventory-panel"):
+      tdiv(class = "inventory-table-scroll"):
+        table(class = "inventory-table"):
+          thead:
+            tr:
+              for label in ["JOB ID / NAME", "TYPE", "SCHEDULE", "NEXT FIRE TIME",
+                  "LAST RUN STATUS", "ACTIONS"]:
+                th(class = if label == "ACTIONS": "inventory-actions-heading" else: ""):
+                  text label
+          tbody:
+            if filtered.len == 0:
+              tr:
+                td(class = "inventory-empty", colspan = "6"):
+                  icon("search_off")
+                  strong:
+                    text "No jobs match these filters"
+                  span:
+                    text "Try another status, scheduler type, or search term."
+            else:
+              for index in startIndex ..< endIndex:
+                let job = filtered[index]
+                let category = inventoryCategory(job, latest)
+                let resultTone = inventoryResult(job, latest)
+                tr(class = "inventory-row inventory-row-" & category):
+                  td:
+                    tdiv(class = "inventory-job-name"):
+                      span(class = "inventory-state-dot inventory-state-" & category)
+                      a(href = "/jobs/" & job.id):
+                        text job.id
+                  td(class = "inventory-kind"):
+                    text job.kind.jobKindName()
+                  td:
+                    code(class = "inventory-schedule"):
+                      text job.expression
+                  td(class = "inventory-next-run"):
+                    text displayInventoryNextRun(job)
+                  td:
+                    span(class = "inventory-result " & resultTone.tone):
+                      icon(resultTone.iconName)
+                      text resultTone.label
+                  td:
+                    inventoryActions(job)
+      tdiv(class = "inventory-pagination"):
+        p:
+          if filtered.len == 0:
+            text "Showing 0 registered jobs"
+          else:
+            text &"Showing {startIndex + 1} to {endIndex} of {filtered.len} registered jobs"
+        tdiv:
+          if page > 1:
+            a(class = "inventory-page-link",
+              href = jobsHref(query, selectedStatus, selectedKind, page - 1)):
+              text "Previous"
+          else:
+            span(class = "inventory-page-link inventory-page-disabled"):
+              text "Previous"
+          if page < pageCount:
+            a(class = "inventory-page-link",
+              href = jobsHref(query, selectedStatus, selectedKind, page + 1)):
+              text "Next"
+          else:
+            span(class = "inventory-page-link inventory-page-disabled"):
+              text "Next"
+
+proc jobsPage*(query = ""; statusFilter = "all"; kindFilter = "all";
+    page = 1): string =
+  document("Jobs Inventory", "jobs",
+    jobsInventory(query, statusFilter, kindFilter, page),
+    searchForm = "jobs-filter-form", searchValue = query,
+    topbarTitle = "Scheduler Dashboard")
+
+proc actionButton(label, iconName, action, jobId, className: string; confirm = ""): VNode =
+  result = buildHtml(button(class = className, `type` = "button")):
+    icon(iconName)
+    text label
+  var attrs = @[
+    ("hx-post", "/jobs/" & jobId & "/action?action=" & action),
+    ("hx-target", "#job-controls"),
+    ("hx-swap", "outerHTML")
+  ]
+  if confirm.len > 0:
+    attrs.add(("hx-confirm", confirm))
+  discard result.setAttrs(attrs)
+
+proc jobControls*(job: Job): VNode =
+  let state = runtimeState(job)
+  result = buildHtml(tdiv(class = "job-controls", id = "job-controls")):
+    if state == jsPaused:
+      actionButton("Resume", "play_arrow", "resume", job.id, "control-button control-resume")
+    elif state == jsRunning:
+      actionButton("Pause", "pause", "pause", job.id, "control-button control-pause")
+    if state != jsStopped:
+      actionButton("Stop", "stop", "stop", job.id, "control-button control-stop", "Stop this job permanently?")
+      actionButton("Trigger Now", "bolt", "trigger", job.id, "primary-button trigger-button")
+    else:
+      span(class = "stopped-note"):
+        text "This job has been stopped permanently."
+
+proc jobStatus*(job: Job): VNode =
+  let state = runtimeState(job)
+  result = buildHtml(span(class = stateClass(state), id = "job-status")):
+    statusDot(if state == jsRunning: "dot dot-running" elif state == jsPaused: "dot dot-paused" else: "dot dot-failed")
+    text stateLabel(state)
+
+proc predictedTimeline(job: Job): VNode =
+  let times = predictedRuns(job, 5)
+  result = buildHtml(section(class = "panel timeline-card")):
+    p(class = "eyebrow"):
+      text "NEXT 5 PREDICTED RUN TIMES (FIRE TIME CALCULATOR)"
+    tdiv(class = "timeline"):
+      for index, value in times:
+        tdiv(class = if index == 0: "timeline-item timeline-active" else: "timeline-item"):
+          tdiv(class = "timeline-icon"):
+            icon("schedule")
+          span:
+            text (if index == 0: "Next run" else: value.format("MMM dd"))
+          strong:
+            text value.format("HH:mm:ss")
+      if times.len == 0:
+        p(class = "empty-state"):
+          text "No future runs while this job is stopped."
+
+proc configCard(job: Job): VNode =
+  let scheduleLabel = case job.kind
+    of jkInterval: job.expression.capitalizeAscii()
+    of jkCron: "Cron schedule"
+    of jkTimer: "Systemd calendar timer"
+    of jkOneShot: "One-time execution"
+  result = buildHtml(section(class = "panel config-card")):
+    p(class = "eyebrow"):
+      text "JOB CONFIGURATION"
+    dl:
+      dt:
+        text (if job.kind == jkTimer: "ONCALENDAR EXPRESSION" else: "SCHEDULE EXPRESSION")
+      dd:
+        code:
+          text job.expression
+      dt:
+        text "SCHEDULED INTERVAL"
+      dd:
+        text scheduleLabel
+      dt:
+        text "EXECUTION MODE"
+      dd:
+        text (if job.asyncEnabled: "Async event loop" else: "Worker thread")
+    tdiv(class = "config-updated"):
+      span:
+        text "Last Config Update: " & job.updatedAt.replace("T", " ")
+      a(class = "edit-link", href = "/jobs/" & job.id & "/edit", title = "Edit job configuration"):
+        icon("edit")
+
+proc metricCard(iconName, label, value, tone: string): VNode =
+  buildHtml(tdiv(class = "metric-card " & tone)):
+    tdiv(class = "metric-icon"):
+      icon(iconName)
+    tdiv:
+      p(class = "eyebrow"):
+        text label
+      strong:
+        text value
+
+proc jobPage*(job: Job): string =
+  let totals = runTotals(job.id)
+  let successRate = if totals.total == 0: 100.0 else: 100.0 * float(totals.total - totals.failed) / float(totals.total)
+  let body = buildHtml(tdiv(class = "page-canvas detail-page")):
+    tdiv(class = "breadcrumb"):
+      a(href = "/jobs"):
+        text "JOBS"
+      span:
+        text "/"
+      strong:
+        text job.id.toUpperAscii()
+    section(class = "job-hero"):
+      tdiv(class = "job-heading"):
+        h1:
+          text job.id
+        jobStatus(job)
+      jobControls(job)
+    section(class = "detail-top-grid"):
+      configCard(job)
+      predictedTimeline(job)
+    section(class = "metrics-grid"):
+      metricCard("check_circle", "SUCCESS RATE", &"{successRate:.1f}%", "metric-green")
+      metricCard("timer", "AVG. DURATION", formatDuration(totals.avgDuration), "")
+      metricCard("error", "FAILURES", $totals.failed, "metric-red")
+      metricCard("history", "TOTAL RUNS", $totals.total, "")
+    logsPanel(job.id)
+  document(job.id, "jobs", body)
+
+proc notFoundPage*(message: string): string =
+  let body = buildHtml(tdiv(class = "page-canvas centered-state")):
+    icon("search_off", "material-symbols-outlined giant-icon")
+    h1:
+      text "Resource not found"
+    p:
+      text message
+    a(class = "primary-button", href = "/"):
+      text "Return to dashboard"
+  document("Not found", "", body, false)
+
+proc schedulerOption(value, label, iconName: string; checked = false): VNode =
+  result = buildHtml(label(class = "scheduler-option")):
+    if checked:
+      input(`type` = "radio", name = "scheduler_type", value = value, checked = "")
+    else:
+      input(`type` = "radio", name = "scheduler_type", value = value)
+    icon(iconName)
+    strong:
+      text label
+
+proc cronField(labelText, name: string; fieldValue = "*"): VNode =
+  result = buildHtml(label(class = "cron-field")):
+    span:
+      text labelText
+    input(`type` = "text", name = name, value = fieldValue, autocomplete = "off")
+
+proc schedulePanelClass(active: bool): string =
+  "schedule-panel" & (if active: " schedule-panel-active" else: "")
+
+proc intervalParts(seconds: int): tuple[value, unit: string] =
+  let seconds = max(1, seconds)
+  if seconds mod 86_400 == 0:
+    ($(seconds div 86_400), "days")
+  elif seconds mod 3_600 == 0:
+    ($(seconds div 3_600), "hours")
+  elif seconds mod 60 == 0:
+    ($(seconds div 60), "minutes")
+  else:
+    ($seconds, "seconds")
+
+proc oneShotParts(expression: string): tuple[value, timezone: string] =
+  let fields = expression.splitWhitespace()
+  if fields.len == 2 and 'T' in fields[0]:
+    (fields[0], fields[1])
+  else:
+    (defaultOneShotInput(), DefaultOneShotTimezone)
+
+proc oneShotTimezoneOption(value, selectedTimezone: string): VNode =
+  if value == selectedTimezone:
+    result = buildHtml(option(value = value, selected = "")):
+      text value
+  else:
+    result = buildHtml(option(value = value)):
+      text value
+
+proc intervalUnitOption(value, labelText, selectedUnit: string): VNode =
+  if value == selectedUnit:
+    result = buildHtml(option(value = value, selected = "")):
+      text labelText
+  else:
+    result = buildHtml(option(value = value)):
+      text labelText
+
+proc timerPreset(labelText, expression: string): VNode =
+  result = buildHtml(button(class = "timer-preset", `type` = "button",
+      data_timer_value = expression)):
+    text labelText
+
+proc escapeMarkup(value: string): string =
+  value.multiReplace(
+    ("&", "&amp;"),
+    ("<", "&lt;"),
+    (">", "&gt;"),
+    ("\"", "&quot;"),
+    ("'", "&#39;")
+  )
+
+proc dslMarkup(name, schedulerType, minute, hour, dom, month, dow: string;
+    asyncEnabled: bool; throttle: int; intervalValue = "60";
+    intervalUnit = "seconds";
+    timerExpression = "*-*-* 02:00:00 Europe/Amsterdam";
+    oneShotValue = "2026-01-01T12:00";
+    oneShotTimezone = "Europe/Amsterdam"): string =
+  let safeName = (if name.len > 0: name else: "unnamed-job").escapeMarkup()
+  let safeIntervalUnit = if intervalUnit in ["seconds", "minutes", "hours", "days"]:
+      intervalUnit else: "seconds"
+  let safeIntervalValue = if intervalValue.len > 0 and
+      intervalValue.allCharsInSet({'0'..'9'}): intervalValue else: "60"
+  var
+    scheduleLine: string
+    imports = "metronome"
+    setup = ""
+  case schedulerType
+  of "interval":
+    scheduleLine = &"every({safeIntervalUnit}={safeIntervalValue}"
+  of "timer":
+    imports.add ", metronome/timers"
+    scheduleLine = "timer(onCalendar=\"" & timerExpression.escapeMarkup() & "\""
+  of "one-shot":
+    imports.add ", metronome/timezones, times"
+    setup = "\n\n<span class=\"syntax-keyword\">let</span> " &
+      "<span class=\"syntax-name\">runAt</span> = parse(" &
+      "<span class=\"syntax-string\">\"" & oneShotValue.escapeMarkup() & "\"</span>, " &
+      "<span class=\"syntax-string\">\"yyyy-MM-dd'T'HH:mm\"</span>, " &
+      "namedTimezone(<span class=\"syntax-string\">\"" &
+      oneShotTimezone.escapeMarkup() & "\"</span>))"
+    scheduleLine = "at(time=runAt"
+  else:
+    scheduleLine = &"cron(minute=\"{minute.escapeMarkup()}\", hour=\"{hour.escapeMarkup()}\", day_of_month=\"{dom.escapeMarkup()}\", month=\"{month.escapeMarkup()}\", day_of_week=\"{dow.escapeMarkup()}\""
+  scheduleLine.add &", id=\"{safeName}\", async={($asyncEnabled).toLowerAscii()})"
+  result = "<span class=\"syntax-keyword\">import</span> " & imports & setup & "\n\n" &
+    "<span class=\"syntax-keyword\">scheduler</span> <span class=\"syntax-name\">clusterJobs</span>:\n" &
+    "  <span class=\"syntax-call\">" & scheduleLine & "</span>:\n" &
+    "    <span class=\"syntax-keyword\">await</span> executeJob(<span class=\"syntax-string\">\"" & safeName & "\"</span>)\n\n" &
+    "<span class=\"syntax-comment\"># throttle: " & $throttle & "ms</span>"
+
+proc jobPreview*(name, schedulerType, minute, hour, dom, month, dow: string;
+    asyncEnabled: bool; throttle: int; intervalValue = "60";
+    intervalUnit = "seconds";
+    timerExpression = "*-*-* 02:00:00 Europe/Amsterdam";
+    oneShotValue = "2026-01-01T12:00";
+    oneShotTimezone = "Europe/Amsterdam"): VNode =
+  result = buildHtml(pre(id = "dsl-preview", class = "dsl-code")):
+    verbatim(dslMarkup(name, schedulerType, minute, hour, dom, month, dow,
+      asyncEnabled, throttle, intervalValue, intervalUnit, timerExpression,
+      oneShotValue, oneShotTimezone))
+
+proc jobEditorPage(job: Job; isEditing: bool; error = ""): string =
+  let
+    pageTitle = if isEditing: "Edit " & job.id else: "Create New Execution Job"
+    pageIntro = if isEditing:
+      "Update this job's schedule and execution settings. Changes are applied to the live scheduler immediately."
+    else:
+      "Configure schedule parameters and execution context for your high-performance microservice tasks."
+    formAction = if isEditing: "/jobs/" & job.id else: "/jobs"
+    cancelHref = if isEditing: "/jobs/" & job.id else: "/"
+    submitLabel = if isEditing: "SAVE CHANGES" else: "DEPLOY JOB"
+    submitIcon = if isEditing: "save" else: "rocket_launch"
+    schedulerType = $job.kind
+    jobName = job.id
+    interval = intervalParts(if job.intervalSeconds > 0: job.intervalSeconds else: 60)
+    timerValue = if job.kind == jkTimer and job.expression.len > 0:
+      job.expression
+    else:
+      "*-*-* 02:00:00 Europe/Amsterdam"
+    oneShot = oneShotParts(if job.kind == jkOneShot: job.expression else: "")
+    oneShotFields = oneShot.value.split('T')
+    oneShotDate = if oneShotFields.len == 2: oneShotFields[0] else: ""
+    oneShotClock = if oneShotFields.len == 2: oneShotFields[1] else: ""
+    oneShotTimezones = supportedOneShotTimezones()
+
+  var cronValues = @["*", "*", "*", "*", "*"]
+  if job.kind == jkCron:
+    let fields = job.expression.splitWhitespace()
+    for index in 0 ..< min(fields.len, cronValues.len):
+      cronValues[index] = fields[index]
+
+  let body = buildHtml(tdiv(class = "new-job-layout")):
+    section(class = "new-job-form-pane"):
+      tdiv(class = "breadcrumb"):
+        a(href = "/"):
+          text "JOBS"
+        span:
+          text (if isEditing: "/ " & job.id.toUpperAscii() & " / EDIT" else: "/ NEW JOB")
+      h1:
+        text pageTitle
+      p(class = "page-intro"):
+        text pageIntro
+      if error.len > 0:
+        tdiv(class = "form-error"):
+          icon("error")
+          text error
+      form(id = "job-form", action = formAction, `method` = "post",
+          `hx-get` = "/partials/job-preview",
+          `hx-trigger` = "input changed delay:200ms, change",
+          `hx-target` = "#dsl-preview", `hx-swap` = "outerHTML"):
+        label(class = "field-label"):
+          span:
+            text "JOB IDENTITY"
+          if isEditing:
+            input(`type` = "text", name = "name", value = jobName, required = "",
+              readonly = "", autocomplete = "off")
+          else:
+            input(`type` = "text", name = "name", value = jobName,
+              placeholder = "e.g. data-aggregator-v2", required = "", autocomplete = "off")
+        fieldset:
+          legend:
+            text "SCHEDULER TYPE"
+          tdiv(class = "scheduler-options"):
+            schedulerOption("cron", "CRON", "schedule", job.kind == jkCron)
+            schedulerOption("timer", "TIMER", "calendar_month", job.kind == jkTimer)
+            schedulerOption("interval", "INTERVAL", "sync_alt", job.kind == jkInterval)
+            schedulerOption("one-shot", "ONE-SHOT", "bolt", job.kind == jkOneShot)
+        section(class = schedulePanelClass(job.kind == jkCron), data_type_panel = "cron"):
+          tdiv(class = "schedule-panel-heading"):
+            tdiv:
+              icon("schedule")
+              strong:
+                text "Cron schedule"
+            span:
+              text "Metronome newCron"
+          tdiv(class = "cron-grid"):
+            cronField("MIN", "minute", cronValues[0])
+            cronField("HOUR", "hour", cronValues[1])
+            cronField("DOM", "dom", cronValues[2])
+            cronField("MON", "month", cronValues[3])
+            cronField("DOW", "dow", cronValues[4])
+          tdiv(class = "expression-preview"):
+            span:
+              text "CRON EXPRESSION PREVIEW"
+            code:
+              text cronValues.join(" ")
+        section(class = schedulePanelClass(job.kind == jkTimer), data_type_panel = "timer"):
+          tdiv(class = "schedule-panel-heading"):
+            tdiv:
+              icon("calendar_month")
+              strong:
+                text "Timer schedule"
+            span:
+              text "Metronome newTimer"
+          tdiv(class = "timer-presets", aria_label = "Timer schedule presets"):
+            timerPreset("Hourly", "hourly Europe/Amsterdam")
+            timerPreset("Daily", "daily Europe/Amsterdam")
+            timerPreset("Weekdays", "Mon..Fri *-*-* 09:00:00 Europe/Amsterdam")
+            timerPreset("Monthly", "monthly Europe/Amsterdam")
+          label(class = "field-label"):
+            span:
+              text "ONCALENDAR EXPRESSION"
+            input(`type` = "text", name = "oncalendar", value = timerValue,
+              required = "", autocomplete = "off",
+              placeholder = "Mon..Fri *-*-* 09:00:00 Europe/Amsterdam")
+          tdiv(class = "expression-preview"):
+            span:
+              text "TIMER EXPRESSION PREVIEW"
+            code(id = "timer-expression-preview"):
+              text timerValue
+          p(class = "schedule-help"):
+            text "Format: [weekday] year-month-day hour:minute:second [timezone]. Shorthands such as hourly, daily, weekly, and monthly are supported."
+        section(class = schedulePanelClass(job.kind == jkInterval), data_type_panel = "interval"):
+          tdiv(class = "schedule-panel-heading"):
+            tdiv:
+              icon("sync_alt")
+              strong:
+                text "Interval schedule"
+            span:
+              text "Metronome initTimeInterval"
+          tdiv(class = "interval-builder"):
+            label(class = "field-label"):
+              span:
+                text "RUN EVERY"
+              input(`type` = "number", name = "interval_value", value = interval.value,
+                min = "1", max = "31536000", required = "", inputmode = "numeric")
+            label(class = "field-label"):
+              span:
+                text "UNIT"
+              select(name = "interval_unit"):
+                intervalUnitOption("seconds", "Seconds", interval.unit)
+                intervalUnitOption("minutes", "Minutes", interval.unit)
+                intervalUnitOption("hours", "Hours", interval.unit)
+                intervalUnitOption("days", "Days", interval.unit)
+          tdiv(class = "expression-preview"):
+            span:
+              text "INTERVAL PREVIEW"
+            code(id = "interval-expression-preview"):
+              text "Every " & interval.value & " " & interval.unit
+          p(class = "schedule-help"):
+            text "Intervals are converted to an exact duration and scheduled with Metronome's initTimeInterval and initBeater APIs."
+        section(class = schedulePanelClass(job.kind == jkOneShot), data_type_panel = "one-shot"):
+          tdiv(class = "schedule-panel-heading"):
+            tdiv:
+              icon("bolt")
+              strong:
+                text "One-shot schedule"
+            span:
+              text "Metronome at"
+          tdiv(class = "one-shot-builder"):
+            label(class = "field-label"):
+              span:
+                text "DATE"
+              input(`type` = "date", name = "run_date", value = oneShotDate,
+                required = "")
+            label(class = "field-label"):
+              span:
+                text "TIME"
+              input(`type` = "text", name = "run_time", value = oneShotClock,
+                required = "", autocomplete = "off", inputmode = "numeric",
+                placeholder = "23:15", pattern = "([01][0-9]|2[0-3]):[0-5][0-9]")
+            label(class = "field-label"):
+              span:
+                text "HOUR FORMAT"
+              select(name = "time_notation", id = "one-shot-time-notation"):
+                option(value = "auto", selected = ""):
+                  text "Auto"
+                option(value = "24"):
+                  text "24-hour (23:15)"
+                option(value = "12"):
+                  text "12-hour (11:15 PM)"
+              small(id = "one-shot-time-mode-hint"):
+                text "Auto selects a convention from the timezone."
+            label(class = "field-label"):
+              span:
+                text "TIMEZONE"
+              select(name = "run_at_timezone", id = "one-shot-timezone", required = ""):
+                for timezone in oneShotTimezones:
+                  oneShotTimezoneOption(timezone, oneShot.timezone)
+          input(`type` = "hidden", name = "run_at", value = oneShot.value)
+          tdiv(class = "expression-preview"):
+            span:
+              text "ONE-SHOT PREVIEW"
+            code(id = "one-shot-expression-preview"):
+              text oneShot.value & " " & oneShot.timezone
+          p(class = "schedule-help"):
+            text "Pick a date, enter the time in the selected notation, and choose an IANA timezone. The job runs once and then stops."
+        section(class = "toggles-grid"):
+          label(class = "toggle-card"):
+            tdiv:
+              strong:
+                text "Async Event Loop"
+              span:
+                text "High-concurrency processing"
+            if job.asyncEnabled:
+              input(`type` = "checkbox", name = "async_enabled", value = "true", checked = "")
+            else:
+              input(`type` = "checkbox", name = "async_enabled", value = "true")
+          label(class = "range-card"):
+            tdiv:
+              strong:
+                text "Throttle Rate"
+              output(id = "throttle-output"):
+                text $job.throttleMs & "ms"
+            input(`type` = "range", name = "throttle_ms", value = $job.throttleMs, min = "0", max = "5000", step = "100")
+        tdiv(class = "form-actions"):
+          button(class = "primary-button deploy-button", `type` = "submit"):
+            icon(submitIcon)
+            text submitLabel
+          a(class = "ghost-button cancel-button", href = cancelHref):
+            text "CANCEL"
+    aside(class = "dsl-pane"):
+      tdiv(class = "dsl-header"):
+        span:
+          icon("code")
+          text "METRONOME NIM DSL"
+        tdiv(class = "window-dots"):
+          span(class = "window-red")
+          span(class = "window-yellow")
+          span(class = "window-green")
+      jobPreview(jobName, schedulerType, cronValues[0], cronValues[1], cronValues[2],
+        cronValues[3], cronValues[4], job.asyncEnabled, job.throttleMs,
+        interval.value, interval.unit, timerValue, oneShot.value, oneShot.timezone)
+      tdiv(class = "dsl-status"):
+        span:
+          text "SYNTAX STATUS"
+        strong:
+          statusDot()
+          text "READY TO COMPILE"
+      button(class = "copy-button", `type` = "button", data_copy_target = "dsl-preview"):
+        icon("content_copy")
+        text "Copy DSL Snippet"
+  document(pageTitle, "jobs", body, false)
+
+proc newJobPage*(error = ""): string =
+  jobEditorPage(Job(kind: jkCron, intervalSeconds: 60, asyncEnabled: true), false, error)
+
+proc newJobPage*(job: Job; error = ""): string =
+  jobEditorPage(job, false, error)
+
+proc editJobPage*(job: Job; error = ""): string =
+  jobEditorPage(job, true, error)
+
+const PlaygroundCode* = """import metronome, os
+
+# Define a robust distributed scheduler
+let scheduler = newMetronome(\"prod-cluster-west\")
+
+# 1. High-frequency Job with Interval Jitter
+scheduler.job(\"ingest_logs\"):
+  interval 5.seconds
+  jitter 500.ms
+  handler proc() =
+    echo \"Flushing log buffer to S3...\"
+
+# 2. Timezone-aware Cron with Error Handling
+scheduler.job(\"daily_report\"):
+  cron \"0 9 * * 1-5\"
+  timezone \"America/Los_Angeles\"
+  handler proc() = generateFinancials()
+
+scheduler.start()"""
+
+proc playgroundResult*(deployed = false): VNode =
+  result = buildHtml(tdiv(class = "visualizer-content", id = "playground-result")):
+    article(class = "visualizer-card"):
+      tdiv(class = "visualizer-title"):
+        tdiv:
+          h3:
+            text "ingest_logs"
+          p:
+            text "Type: Interval Task"
+        span(class = "status-pill status-running"):
+          text "RUNNING"
+      tdiv(class = "sparkline"):
+        span:
+          text "Jitter: ±482ms"
+        strong:
+          text (if deployed: "Pulse in 1.8s" else: "Pulse in 2.1s")
+      tdiv(class = "visualizer-metrics"):
+        tdiv:
+          small:
+            text "TOTAL RUNS"
+          strong:
+            text (if deployed: "12,484" else: "12,482")
+        tdiv:
+          small:
+            text "AVG DURATION"
+          strong:
+            text "45ms"
+    article(class = "visualizer-card"):
+      tdiv(class = "visualizer-title"):
+        tdiv:
+          h3:
+            text "daily_report"
+          p:
+            text "Type: Cron Job"
+        span(class = "status-pill status-paused"):
+          text "SCHEDULED"
+      dl(class = "schedule-facts"):
+        dt:
+          text "Next Execution:"
+        dd:
+          text "Mon 09:00 (PT)"
+        dt:
+          text "Timezone:"
+        dd:
+          text "America/Los_Angeles"
+      tdiv(class = "progress-line")
+    section(class = "reliability-grid"):
+      tdiv(class = "reliability-card"):
+        icon("bolt", "material-symbols-outlined text-green")
+        strong:
+          text "99.98%"
+        span:
+          text "UPTIME"
+      tdiv(class = "reliability-card"):
+        icon("warning", "material-symbols-outlined text-red")
+        strong:
+          text "0.02%"
+        span:
+          text "FAILURE RATE"
+    section(class = "panel system-pulls"):
+      tdiv:
+        span(class = "eyebrow"):
+          text "SYSTEM LOAD PULLS"
+        strong:
+          text "Healthy"
+      tdiv(class = "pull-bars"):
+        for height in [8, 18, 14, 24, 9, 38, 14, 19, 31, 10, 22, 48]:
+          heightBar(height, "px")
+
+proc playgroundPage*(): string =
+  let body = buildHtml(tdiv(class = "playground-layout")):
+    form(class = "editor-pane", id = "playground-form",
+        `hx-post` = "/playground/deploy", `hx-target` = "#playground-result",
+        `hx-swap` = "outerHTML"):
+      tdiv(class = "editor-tabs"):
+        span:
+          text "Pulse in 1.7s"
+        span:
+          icon("tune")
+          text "scheduler_config.nim"
+        tdiv:
+          icon("download")
+          icon("content_copy")
+      textarea(name = "code", spellcheck = "false"):
+        text PlaygroundCode
+      tdiv(class = "editor-output", id = "playground-output"):
+        span(class = "eyebrow"):
+          text "OUTPUT"
+        p(class = "output-success"):
+          text "[SUCCESS] Metronome initialized in 12ms."
+        p:
+          text "[INFO] Job 'ingest_logs' registered (Interval: 5s, Jitter: 500ms)."
+        p:
+          text "[INFO] Job 'daily_report' registered (Cron: 0 9 * * 1-5, TZ: PT)."
+        p(class = "muted"):
+          text "Waiting for next execution pulse..."
+    aside(class = "visualizer-pane"):
+      tdiv(class = "visualizer-heading"):
+        h2:
+          icon("insert_chart")
+          text "Live Visualizer"
+        span(class = "status-pill status-running"):
+          statusDot()
+          text "LIVE CONNECTION"
+      playgroundResult()
+      button(class = "primary-button deploy-all", `type` = "submit"):
+        icon("play_arrow")
+        text "Deploy All Jobs"
+  document("Scheduler Playground", "playground", body, false)

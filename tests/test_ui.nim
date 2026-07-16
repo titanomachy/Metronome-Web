@@ -1,0 +1,135 @@
+import std/[os, strutils, unittest]
+import karax/vdom
+
+import ../src/[database, ui]
+
+const TestDb = "/tmp/metronome-web-ui-test.db"
+
+proc removeTestDatabase() =
+  for suffix in ["", "-shm", "-wal"]:
+    if fileExists(TestDb & suffix):
+      removeFile(TestDb & suffix)
+
+suite "Metronome dashboard UI":
+  setup:
+    putEnv("METRONOME_DB", TestDb)
+    removeTestDatabase()
+    initDatabase()
+
+  teardown:
+    removeTestDatabase()
+
+  test "jobs inventory renders and filters persisted jobs":
+    let inventory = jobsPage()
+    check inventory.contains("Jobs Inventory")
+    check inventory.contains("jobs-filter-form")
+    check inventory.contains("href=\"/jobs\"")
+    check inventory.contains(">tick</a>")
+    check inventory.contains(">index-sweep</a>")
+    check inventory.contains("inventory-row-paused")
+
+    let paused = jobsPage(statusFilter = "paused")
+    check paused.contains(">index-sweep</a>")
+    check not paused.contains(">tick</a>")
+
+    let cron = jobsPage(kindFilter = "cron")
+    check cron.contains(">atick</a>")
+    check not cron.contains(">warm-cache</a>")
+
+    let searched = jobsPage(query = "warm")
+    check searched.contains(">warm-cache</a>")
+    check not searched.contains(">tick</a>")
+
+  test "sidebar prioritizes job creation and keeps configuration with utilities":
+    let createPage = newJobPage()
+    let editPage = editJobPage(getJob("tick"))
+
+    for page in [createPage, editPage]:
+      let sidebarAction = page.find("sidebar-cta")
+      let sidebarNavigation = page.find("sidebar-nav")
+      let sidebarUtilities = page.find("sidebar-meta")
+      let activeItem = page.find("nav-item nav-item-active")
+      let activeItemEnd = page.find("</a>", activeItem)
+      let activeItemLabel = page.find(">Jobs</span>", activeItem)
+      let playgroundItem = page.find("href=\"/playground\"")
+      let configurationItem = page.find("href=\"#\"")
+      let configurationItemEnd = page.find("</a>", configurationItem)
+      let configurationItemLabel = page.find(">Configuration</span>", configurationItem)
+
+      check sidebarAction >= 0
+      check sidebarAction < sidebarNavigation
+      check activeItem >= 0
+      check activeItemLabel >= activeItem
+      check activeItemLabel < activeItemEnd
+      check configurationItem > playgroundItem
+      check configurationItem > sidebarUtilities
+      check configurationItemLabel >= configurationItem
+      check configurationItemLabel < configurationItemEnd
+      check page.find("nav-item nav-item-active", configurationItem) < 0
+
+  test "jobs inventory keeps its local creation shortcut secondary":
+    let inventory = jobsPage()
+    check inventory.contains("class=\"inventory-quick-add\"")
+    check inventory.contains(">New Job</a>")
+
+  test "logs navigation opens the dedicated logs page":
+    let page = logsPage()
+    let activeItem = page.find("nav-item nav-item-active")
+    let activeItemEnd = page.find("</a>", activeItem)
+    let activeItemLabel = page.find(">Logs</span>", activeItem)
+
+    check page.contains("href=\"/logs\"")
+    check page.contains("Runtime Logs · Metronome")
+    check page.contains("id=\"runtime-logs\"")
+    check activeItemLabel >= activeItem
+    check activeItemLabel < activeItemEnd
+
+  test "dashboard renders the live Apache ECharts system load panel":
+    let page = dashboardPage()
+    check page.contains("src=\"/echarts.min.js\"")
+    check page.contains("id=\"system-load-chart\"")
+    check page.contains("id=\"system-load-current\"")
+    check page.contains("Host load average")
+    check not page.contains("class=\"load-bars\"")
+    check page.find("id=\"system-load-chart\"") < page.find("id=\"recent-activity\"")
+
+  test "new job exposes Timer and Interval schedule forms":
+    let page = newJobPage()
+    check page.contains(">TIMER</strong>")
+    check not page.contains(">ONCALENDAR</strong>")
+    check page.contains("data_type_panel=\"timer\"")
+    check page.contains("name=\"oncalendar\"")
+    check page.contains("data_timer_value=\"daily Europe/Amsterdam\"")
+    check page.contains("Metronome newTimer")
+    check page.contains("data_type_panel=\"interval\"")
+    check page.contains("name=\"interval_value\"")
+    check page.contains("name=\"interval_unit\"")
+    check page.contains("Metronome initTimeInterval")
+    check page.contains("data_type_panel=\"one-shot\"")
+    check page.contains("type=\"date\"")
+    check page.contains("name=\"run_date\"")
+    check page.contains("name=\"run_time\"")
+    check page.contains("name=\"time_notation\"")
+    check page.contains("name=\"run_at\"")
+    check page.contains("name=\"run_at_timezone\"")
+    check page.contains(">24-hour (23:15)</option>")
+    check page.contains(">12-hour (11:15 PM)</option>")
+    check page.contains(">America&#x2F;New_York</option>")
+    check page.contains(">Europe&#x2F;Amsterdam</option>")
+    check page.contains("id=\"one-shot-expression-preview\"")
+
+    let intervalPreview = $jobPreview(
+      "cache-refresh", "interval", "*", "*", "*", "*", "*",
+      true, 0, "5", "minutes")
+    let timerPreview = $jobPreview(
+      "daily-report", "timer", "*", "*", "*", "*", "*",
+      true, 0, "60", "seconds", "daily Europe/Amsterdam")
+    let oneShotPreview = $jobPreview(
+      "release", "one-shot", "*", "*", "*", "*", "*",
+      true, 0, "60", "seconds", "daily Europe/Amsterdam",
+      "2026-08-01T14:30", "Europe/Amsterdam")
+    check intervalPreview.contains("every(minutes=5")
+    check timerPreview.contains("daily Europe/Amsterdam")
+    check oneShotPreview.contains("at(time=runAt")
+    check oneShotPreview.contains("2026-08-01T14:30")
+    check oneShotPreview.contains("namedTimezone")

@@ -1,0 +1,19 @@
+{
+  "name": "metronome-web",
+  "private": true,
+  "scripts": {
+    "build:css": "tailwindcss -i ./assets/app.css -o ./public/app.css --minify",
+    "watch:css": "tailwindcss -i ./assets/app.css -o ./public/app.css --watch"
+  },
+  "devDependencies": {
+    "@tailwindcss/cli": "^4.1.11",
+    "tailwindcss": "^4.1.11"
+  },
+  "dependencies": {
+    "echarts": "^6.1.0",
+    "htmx.org": "^2.0.8"
+  },
+  "allowScripts": {
+    "@parcel/watcher@2.5.1": true
+  }
+}

@@ -1,0 +1,13 @@
+/.nimcache/
+/metronome_web
+/metronome.db
+/metronome.db-shm
+/metronome.db-wal
+/tests/test_database
+/node_modules/
+nimbledeps/
+!/nimbledeps/.gitkeep
+npm-debug.log*
+nimble.develop
+nimble.paths
+Design/

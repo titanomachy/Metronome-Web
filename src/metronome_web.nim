@@ -1,0 +1,271 @@
+import std/[asyncdispatch, json, net, os, strutils]
+
+import prologue
+import prologue/middlewares/staticfile
+import karax/vdom
+
+import database, models, runtime, system_metrics, ui
+
+proc parseIntOr(value: string; fallback = 0): int =
+  try:
+    value.parseInt
+  except ValueError:
+    fallback
+
+proc home(ctx: Context) {.async, gcsafe.} =
+  resp htmlResponse(dashboardPage())
+
+proc logsOverview(ctx: Context) {.async, gcsafe.} =
+  resp htmlResponse(logsPage())
+
+proc systemLoadApi(ctx: Context) {.async, gcsafe.} =
+  let history = recentSystemLoad(6)
+  var
+    samples = newJArray()
+    cpuCount = 0
+  for sample in history:
+    cpuCount = sample.cpuCount
+    samples.add(%* {
+      "time": sample.sampledAt & "Z",
+      "oneMinute": sample.oneMinute,
+      "fiveMinutes": sample.fiveMinutes,
+      "fifteenMinutes": sample.fifteenMinutes
+    })
+  resp jsonResponse(%* {
+    "windowHours": 6,
+    "sampleIntervalSeconds": 60,
+    "cpuCount": cpuCount,
+    "samples": samples
+  })
+
+proc jobsOverview(ctx: Context) {.async, gcsafe.} =
+  resp htmlResponse(jobsPage(
+    ctx.getQueryParams("q", "").strip(),
+    ctx.getQueryParams("status", "all").strip().toLowerAscii(),
+    ctx.getQueryParams("kind", "all").strip().toLowerAscii(),
+    max(1, ctx.getQueryParams("page", "1").parseIntOr(1))
+  ))
+
+proc jobDetail(ctx: Context) {.async, gcsafe.} =
+  let id = ctx.getPathParams("id", "")
+  if not jobExists(id):
+    resp htmlResponse(notFoundPage("No job named '" & id & "' is registered."), Http404)
+  else:
+    resp htmlResponse(jobPage(getJob(id)))
+
+proc newJob(ctx: Context) {.async, gcsafe.} =
+  resp htmlResponse(newJobPage())
+
+proc intervalFromForm(ctx: Context): tuple[value, unit: string; seconds: int] =
+  let submittedValue = ctx.getFormParams("interval_value", "").strip()
+  result.value = if submittedValue.len > 0: submittedValue else:
+    ctx.getFormParams("interval_seconds", "60").strip()
+  result.unit = ctx.getFormParams("interval_unit", "seconds").strip().toLowerAscii()
+  if result.unit notin ["seconds", "minutes", "hours", "days"]:
+    result.unit = "seconds"
+
+  let multiplier = case result.unit
+    of "minutes": 60
+    of "hours": 3_600
+    of "days": 86_400
+    else: 1
+  let amount = max(1, result.value.parseIntOr(1))
+  let safeAmount = min(amount, high(int) div multiplier)
+  result.value = $safeAmount
+  result.seconds = safeAmount * multiplier
+
+proc jobFromForm(ctx: Context; id: string; state: JobState; description: string): Job =
+  let
+    schedulerType = ctx.getFormParams("scheduler_type", "cron")
+    kind = parseJobKind(schedulerType)
+    interval = intervalFromForm(ctx)
+  result = Job(
+    id: id,
+    kind: kind,
+    intervalSeconds: if kind == jkInterval: interval.seconds else: 0,
+    asyncEnabled: ctx.getFormParams("async_enabled", "") == "true",
+    throttleMs: max(0, ctx.getFormParams("throttle_ms", "0").parseIntOr()),
+    state: state,
+    description: description
+  )
+
+  case result.kind
+  of jkCron:
+    result.expression = [
+      ctx.getFormParams("minute", "*"),
+      ctx.getFormParams("hour", "*"),
+      ctx.getFormParams("dom", "*"),
+      ctx.getFormParams("month", "*"),
+      ctx.getFormParams("dow", "*")
+    ].join(" ")
+  of jkTimer:
+    result.expression = ctx.getFormParams("oncalendar", "*-*-* 02:00:00 UTC").strip()
+  of jkInterval:
+    result.expression = "every " & interval.value & " " & interval.unit
+  of jkOneShot:
+    let runAt = ctx.getFormParams("run_at", defaultOneShotInput()).strip()
+    let timezone = ctx.getFormParams(
+      "run_at_timezone", DefaultOneShotTimezone).strip()
+    result.expression = runAt & " " & timezone
+
+proc createJob(ctx: Context) {.async, gcsafe.} =
+  let id = ctx.getFormParams("name", "").strip()
+  var error = ""
+  if id.len < 2 or id.len > 64:
+    error = "Job identity must be between 2 and 64 characters."
+  elif not id.allCharsInSet({'a'..'z', 'A'..'Z', '0'..'9', '-', '_'}):
+    error = "Job identity may only contain letters, numbers, hyphens, and underscores."
+  elif jobExists(id):
+    error = "A job with this identity already exists."
+
+  let job = jobFromForm(
+    ctx, id, jsRunning, "Created from the Metronome Precision dashboard")
+
+  if error.len == 0:
+    try:
+      validateJob(job)
+    except CatchableError as exc:
+      error = "Metronome rejected this schedule: " & exc.msg
+
+  if error.len > 0:
+    resp htmlResponse(newJobPage(job, error), Http400)
+  else:
+    insertJob(job)
+    registerJob(job, startImmediately = true)
+    addLog(id, "info", "Job '" & id & "' deployed from the dashboard.")
+    resp redirect("/jobs/" & id, Http303)
+
+proc editJob(ctx: Context) {.async, gcsafe.} =
+  let id = ctx.getPathParams("id", "")
+  if not jobExists(id):
+    resp htmlResponse(notFoundPage("No job named '" & id & "' is registered."), Http404)
+  else:
+    resp htmlResponse(editJobPage(getJob(id)))
+
+proc saveJobChanges(ctx: Context) {.async, gcsafe.} =
+  let id = ctx.getPathParams("id", "")
+  if not jobExists(id):
+    resp htmlResponse(notFoundPage("No job named '" & id & "' is registered."), Http404)
+    return
+
+  let existing = getJob(id)
+  let job = jobFromForm(ctx, id, runtimeState(existing), existing.description)
+  var error = ""
+  try:
+    validateJob(job)
+  except CatchableError as exc:
+    error = "Metronome rejected this schedule: " & exc.msg
+
+  if error.len > 0:
+    resp htmlResponse(editJobPage(job, error), Http400)
+  else:
+    updateJob(job)
+    replaceJob(job)
+    addLog(id, "info", "Job '" & id & "' configuration updated by Admin User.")
+    resp redirect("/jobs/" & id, Http303)
+
+proc jobAction(ctx: Context) {.async, gcsafe.} =
+  let id = ctx.getPathParams("id", "")
+  let action = ctx.getQueryParams("action", "")
+  if not jobExists(id):
+    resp htmlResponse("<p class=\"form-error\">Unknown job.</p>", Http404)
+    return
+
+  let succeeded = case action
+    of "pause": pauseJob(id)
+    of "resume": resumeJob(id)
+    of "stop": stopJob(id)
+    of "trigger": triggerJob(id)
+    else: false
+
+  if not succeeded:
+    resp htmlResponse("<p class=\"form-error\">The requested action could not be applied.</p>", Http409)
+  elif ctx.getQueryParams("return", "") == "jobs":
+    resp redirect("/jobs", Http303)
+  else:
+    let job = getJob(id)
+    let status = jobStatus(job)
+    status.setAttr("hx-swap-oob", "outerHTML")
+    resp htmlResponse($jobControls(job) & $status)
+
+proc dashboardPartial(ctx: Context) {.async, gcsafe.} =
+  resp htmlResponse($dashboardContent())
+
+proc activityPartial(ctx: Context) {.async, gcsafe.} =
+  resp htmlResponse($activityRows(ctx.getQueryParams("q", "").strip()))
+
+proc logsPartial(ctx: Context) {.async, gcsafe.} =
+  resp htmlResponse($logsPanel(ctx.getQueryParams("job", "")))
+
+proc previewPartial(ctx: Context) {.async, gcsafe.} =
+  let name = ctx.getQueryParams("name", "")
+  let schedulerType = ctx.getQueryParams("scheduler_type", "cron")
+  let asyncEnabled = ctx.getQueryParams("async_enabled", "") == "true"
+  let throttle = ctx.getQueryParams("throttle_ms", "0").parseIntOr()
+  resp htmlResponse($jobPreview(
+    name,
+    schedulerType,
+    ctx.getQueryParams("minute", "*"),
+    ctx.getQueryParams("hour", "*"),
+    ctx.getQueryParams("dom", "*"),
+    ctx.getQueryParams("month", "*"),
+    ctx.getQueryParams("dow", "*"),
+    asyncEnabled,
+    throttle,
+    ctx.getQueryParams("interval_value", "60"),
+    ctx.getQueryParams("interval_unit", "seconds"),
+    ctx.getQueryParams("oncalendar", "*-*-* 02:00:00 Europe/Amsterdam"),
+    ctx.getQueryParams("run_at", defaultOneShotInput()),
+    ctx.getQueryParams("run_at_timezone", DefaultOneShotTimezone)
+  ))
+
+proc playground(ctx: Context) {.async, gcsafe.} =
+  resp htmlResponse(playgroundPage())
+
+proc deployPlayground(ctx: Context) {.async, gcsafe.} =
+  addLog("ingest_logs", "info", "Playground configuration deployed to Cluster-01.")
+  asyncCheck executeJob("ingest_logs")
+  resp htmlResponse($playgroundResult(true))
+
+proc notFound(ctx: Context) {.async, gcsafe.} =
+  resp htmlResponse(notFoundPage("The requested dashboard route does not exist."), Http404)
+
+proc main() {.async.} =
+  initDatabase()
+  initRuntime()
+  initSystemMetrics()
+
+  let portNumber = getEnv("PORT", "8080").parseIntOr(8080)
+  let settings = prologue.newSettings(
+    appName = "Metronome Precision",
+    address = getEnv("HOST", "127.0.0.1"),
+    port = Port(portNumber),
+    debug = getEnv("PROLOGUE_DEBUG", "false") == "true"
+  )
+  var app = newApp(settings = settings)
+  app.use(staticFileMiddleware("public", "node_modules/htmx.org/dist"))
+  app.addRoute("/app.css", redirectTo("public/app.css"), HttpGet)
+  app.addRoute("/app.js", redirectTo("public/app.js"), HttpGet)
+  app.addRoute("/htmx.min.js", redirectTo("node_modules/htmx.org/dist/htmx.min.js"), HttpGet)
+  app.addRoute("/echarts.min.js", redirectTo("node_modules/echarts/dist/echarts.min.js"), HttpGet)
+  app.addRoute("/", home, HttpGet)
+  app.addRoute("/new", newJob, HttpGet)
+  app.addRoute("/jobs", jobsOverview, HttpGet)
+  app.addRoute("/logs", logsOverview, HttpGet)
+  app.addRoute("/api/system-load", systemLoadApi, HttpGet)
+  app.addRoute("/jobs", createJob, HttpPost)
+  app.addRoute("/jobs/{id}/edit", editJob, HttpGet)
+  app.addRoute("/jobs/{id}", jobDetail, HttpGet)
+  app.addRoute("/jobs/{id}", saveJobChanges, HttpPost)
+  app.addRoute("/jobs/{id}/action", jobAction, HttpPost)
+  app.addRoute("/partials/dashboard", dashboardPartial, HttpGet)
+  app.addRoute("/partials/activity", activityPartial, HttpGet)
+  app.addRoute("/partials/logs", logsPartial, HttpGet)
+  app.addRoute("/partials/job-preview", previewPartial, HttpGet)
+  app.addRoute("/playground", playground, HttpGet)
+  app.addRoute("/playground/deploy", deployPlayground, HttpPost)
+  app.addRoute("/{path}$", notFound, HttpGet)
+  await app.runAsync()
+
+when isMainModule:
+  waitFor main()
