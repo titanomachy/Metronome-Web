@@ -20,6 +20,7 @@ The application uses:
 - HTMX for live search, refreshes, lifecycle actions, DSL previews, and playground deployment
 - Tailwind CSS v4 for the compiled design system
 - SQLite for jobs, executions, and runtime logs
+- Apache ECharts for the graphs
 
 ## Run locally
 
