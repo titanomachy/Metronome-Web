@@ -1,4 +1,8 @@
-# Metronome Precision
+# Metronome Web
+
+![Metronome Web example application](./assets/screenshot-metronome-dashboard.png)
+
+![Metronome Web example application](./assets/screenshot-metronome-jobs.png)
 
 A partly functional example scheduler dashboard for [Metronome](https://github.com/titanomachy/Metronome). Not all parts of this application are functional which is done on purpose.
 
