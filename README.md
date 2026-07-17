@@ -4,9 +4,9 @@
 
 ![Metronome Web example application](./assets/screenshot-metronome-jobs.png)
 
-A partly functional example scheduler dashboard for [Metronome](https://github.com/titanomachy/Metronome). Not all parts of this application are functional which is done on purpose.
+A partly functional example scheduler dashboard for [Metronome](https://github.com/titanomachy/Metronome).
 
-The example is here to show the core functionality of the Metronome library.
+The example is only showing the core functionality of the Metronome library.
 
 Scheduling jobs and running them on the scheduled times does work though. Referencing a task or running a program is not implemented. Although that would be fairly easy to implement.
 
