@@ -19,6 +19,8 @@ type
     throttleMs*: int
     state*: JobState
     description*: string
+    executionCommand*: string
+    workingDirectory*: string
     createdAt*: string
     updatedAt*: string
 

@@ -1,4 +1,10 @@
-import std/[asyncdispatch, hashes, options, strutils, tables, times]
+import std/[asyncdispatch, options, osproc, streams, strutils, tables, times]
+
+# The standard thread pool keeps blocking child-process I/O away from the
+# scheduler dispatcher without adding a runtime dependency to this example.
+{.push warning[Deprecated]: off.}
+import std/threadpool
+{.pop.}
 
 import metronome
 import metronome/timers
@@ -9,6 +15,12 @@ import database, models
 const
   OneShotDateTimeFormat* = "yyyy-MM-dd'T'HH:mm"
   DefaultOneShotTimezone* = "Europe/Amsterdam"
+  MaxCapturedOutput = 16_000
+
+type CommandResult = object
+  output: string
+  exitCode: int
+  launchError: string
 
 var
   appScheduler* {.threadvar.}: Scheduler
@@ -24,13 +36,85 @@ proc supportedOneShotTimezones*(): seq[string] {.gcsafe.} =
   {.cast(gcsafe).}:
     result = timezoneNames()
 
+proc logOutput(value: string): string =
+  result = value.multiReplace(("\r\n", " · "), ("\n", " · "), ("\r", " · "))
+  if result.len > 500:
+    result.setLen(500)
+    result.add("…")
+
+proc runCommand(command, workingDirectory: string): CommandResult {.gcsafe.} =
+  ## Run blocking process I/O away from the scheduler's async dispatcher. The
+  ## command is deliberately evaluated by the system shell: job definitions
+  ## can therefore contain either a program invocation or a shell instruction.
+  try:
+    let process = startProcess(
+      command,
+      workingDir = workingDirectory,
+      options = {poStdErrToStdOut, poUsePath, poEvalCommand}
+    )
+    defer: process.close()
+    close(process.inputStream())
+
+    var
+      buffer: array[4096, char]
+      outputWasTruncated = false
+    let output = process.outputStream()
+    while true:
+      let bytesRead = output.readData(addr buffer[0], buffer.len)
+      if bytesRead <= 0:
+        break
+      let bytesToKeep = min(bytesRead, MaxCapturedOutput - result.output.len)
+      for index in 0 ..< bytesToKeep:
+        result.output.add(buffer[index])
+      if bytesToKeep < bytesRead:
+        outputWasTruncated = true
+
+    result.exitCode = process.waitForExit()
+    result.output = result.output.strip()
+    if outputWasTruncated:
+      result.output.add("\n[output truncated]")
+  except CatchableError as exc:
+    result.exitCode = -1
+    result.launchError = exc.msg
+
 proc executeJob*(jobId: string): Future[void] {.async.} =
+  let job = getJob(jobId)
   let started = timestamp()
-  let duration = 24 + abs(hash(jobId)) mod 96
   addLog(jobId, "info", "Triggering '" & jobId & "' on Cluster-01.")
-  await sleepAsync(duration)
-  addRun(jobId, "success", "Execution completed successfully", started, duration)
-  addLog(jobId, "info", "Job '" & jobId & "' completed in " & $duration & "ms.")
+  if job.executionCommand.strip().len == 0:
+    let message = "No execution command is configured for this job"
+    addRun(jobId, "failed", message, started, 0)
+    addLog(jobId, "error", "Job '" & jobId & "' failed: " & message & ".")
+    return
+
+  let startedAt = epochTime()
+  let execution = spawn runCommand(job.executionCommand, job.workingDirectory)
+  while not execution.isReady:
+    await sleepAsync(20)
+  let commandResult = ^execution
+  let duration = max(0, int((epochTime() - startedAt) * 1000))
+
+  if commandResult.launchError.len > 0:
+    let message = "Could not start command: " & commandResult.launchError
+    addRun(jobId, "failed", message, started, duration)
+    addLog(jobId, "error", "Job '" & jobId & "' failed: " & message)
+  elif commandResult.exitCode == 0:
+    let message = if commandResult.output.len > 0:
+      commandResult.output
+    else:
+      "Command completed successfully"
+    addRun(jobId, "success", message, started, duration)
+    if commandResult.output.len > 0:
+      addLog(jobId, "info", "Output: " & logOutput(commandResult.output))
+    addLog(jobId, "info", "Job '" & jobId & "' completed in " & $duration & "ms.")
+  else:
+    var message = "Command exited with status " & $commandResult.exitCode
+    if commandResult.output.len > 0:
+      message.add(": " & commandResult.output)
+      addLog(jobId, "error", "Output: " & logOutput(commandResult.output))
+    addRun(jobId, "failed", message, started, duration)
+    addLog(jobId, "error", "Job '" & jobId & "' failed with exit status " &
+      $commandResult.exitCode & ".")
 
 proc jobCallback(job: Job): BeaterAsyncProc =
   result = proc(): Future[void] {.async, gcsafe.} =

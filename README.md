@@ -4,17 +4,25 @@
 
 ![Metronome Web example application](./assets/screenshot-metronome-jobs.png)
 
-A partly functional example scheduler dashboard for [Metronome](https://github.com/titanomachy/Metronome).
+A functional example scheduler dashboard for [Metronome](https://github.com/titanomachy/Metronome).
 
 The example is only showing the core functionality of the Metronome library.
 
-Scheduling jobs and running them on the scheduled times does work though. Referencing a task or running a program is not implemented. Although that would be fairly easy to implement.
+Jobs can run a program or shell command on their scheduled fire time or through
+the **Trigger Now** action. Configure the command and, optionally, its working
+directory in the job editor. The process runs with the same operating-system
+account and environment as Metronome Web; its stdout, stderr, duration, and exit
+status are persisted in the run history and runtime logs.
+
+Commands are trusted administrator input and are evaluated by the host system
+shell. Keep the dashboard bound to localhost or protect it with authentication
+and network access controls before exposing it to another machine.
 
 There are already many job schedulers around in other languages, but the Metronome library is exclusively made for the Nim programming language.
 
 The application uses:
 
-- Metronome at the current `#head` for interval, cron, OnCalendar, and one-shot scheduling
+- Metronome 0.5.0 or newer for interval, cron, OnCalendar, and one-shot scheduling
 - Karax for server-rendered frontend components
 - Prologue for HTTP routing and static assets
 - HTMX for live search, refreshes, lifecycle actions, DSL previews, and playground deployment
@@ -27,8 +35,8 @@ The application uses:
 Nim 2.2.10 or newer, Node.js, npm, SQLite development libraries, and a C compiler are required.
 
 ```bash
-# Install Metronome HEAD and the frontend dependencies.
-nimble install metronome@#head
+# Install the declared backend and frontend dependencies.
+nimble install -d
 npm install
 
 # Build both assets and the server.
@@ -40,14 +48,11 @@ nimble build
 
 Then open <http://127.0.0.1:8080>.
 
-Run `nimble install metronome@#head` again whenever you want to refresh the
-moving Metronome HEAD revision.
-
 ## Useful commands
 
 ```bash
 npm run watch:css  # rebuild Tailwind while editing
-nimble check       # type-check the application
+nimble typecheck   # compile-check the application
 nimble test        # exercise SQLite persistence
 ```
 

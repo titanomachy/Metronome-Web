@@ -36,10 +36,23 @@ proc initDatabase*() =
       throttle_ms INTEGER NOT NULL DEFAULT 0,
       state TEXT NOT NULL DEFAULT 'running',
       description TEXT NOT NULL DEFAULT '',
+      execution_command TEXT NOT NULL DEFAULT '',
+      working_directory TEXT NOT NULL DEFAULT '',
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     )
   """)
+
+  # SQLite has no portable `ADD COLUMN IF NOT EXISTS` across the versions
+  # supported by db_connector, so upgrade databases created by older builds
+  # after inspecting their current schema.
+  var jobColumns: seq[string]
+  for row in db.fastRows(sql"PRAGMA table_info(jobs)"):
+    jobColumns.add(row[1])
+  if "execution_command" notin jobColumns:
+    db.exec(sql"ALTER TABLE jobs ADD COLUMN execution_command TEXT NOT NULL DEFAULT ''")
+  if "working_directory" notin jobColumns:
+    db.exec(sql"ALTER TABLE jobs ADD COLUMN working_directory TEXT NOT NULL DEFAULT ''")
   db.exec(sql"""
     CREATE TABLE IF NOT EXISTS runs (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -77,23 +90,38 @@ proc initDatabase*() =
 
   let current = timestamp()
   let jobs = [
-    ("tick", "interval", "every 60 seconds", 60, "Primary cluster heartbeat"),
-    ("atick", "cron", "*/1 * * * *", 0, "Minute-aligned async heartbeat"),
-    ("warm-cache", "interval", "every 300 seconds", 300, "Refreshes application cache nodes"),
-    ("database-backup", "timer", "*-*-* 02:00:00 Europe/Amsterdam", 0, "Nightly production database snapshot"),
-    ("report-gen", "cron", "0 9 * * 1-5", 0, "Weekday operational report"),
-    ("index-sweep", "interval", "every 600 seconds", 600, "Search index consistency sweep"),
-    ("email-burst", "interval", "every 3600 seconds", 3600, "Batched transactional email delivery"),
-    ("ingest_logs", "interval", "every 5 seconds", 5, "Playground high-frequency log ingestion"),
-    ("daily_report", "cron", "0 9 * * 1-5", 0, "Playground timezone-aware report")
+    ("tick", "interval", "every 60 seconds", 60, "Primary cluster heartbeat",
+      "printf '%s\\n' 'Heartbeat acknowledged'"),
+    ("atick", "cron", "*/1 * * * *", 0, "Minute-aligned async heartbeat",
+      "printf '%s\\n' 'Async heartbeat acknowledged'"),
+    ("warm-cache", "interval", "every 300 seconds", 300, "Refreshes application cache nodes",
+      "printf '%s\\n' 'Application cache refreshed'"),
+    ("database-backup", "timer", "*-*-* 02:00:00 Europe/Amsterdam", 0, "Nightly production database snapshot",
+      "printf '%s\\n' 'Database snapshot task completed'"),
+    ("report-gen", "cron", "0 9 * * 1-5", 0, "Weekday operational report",
+      "printf '%s\\n' 'Operational report generated'"),
+    ("index-sweep", "interval", "every 600 seconds", 600, "Search index consistency sweep",
+      "printf '%s\\n' 'Search index sweep completed'"),
+    ("email-burst", "interval", "every 3600 seconds", 3600, "Batched transactional email delivery",
+      "printf '%s\\n' 'Email batch accepted'"),
+    ("ingest_logs", "interval", "every 5 seconds", 5, "Playground high-frequency log ingestion",
+      "printf '%s\\n' 'Log batch ingested'"),
+    ("daily_report", "cron", "0 9 * * 1-5", 0, "Playground timezone-aware report",
+      "printf '%s\\n' 'Daily report generated'")
   ]
-  for (id, kind, expression, intervalSeconds, description) in jobs:
+  for (id, kind, expression, intervalSeconds, description, executionCommand) in jobs:
     db.exec(sql"""
       INSERT OR IGNORE INTO jobs
         (id, job_type, expression, interval_seconds, async_enabled, throttle_ms,
-         state, description, created_at, updated_at)
-      VALUES (?, ?, ?, ?, 1, 0, 'running', ?, ?, ?)
-    """, id, kind, expression, intervalSeconds, description, current, current)
+         state, description, execution_command, created_at, updated_at)
+      VALUES (?, ?, ?, ?, 1, 0, 'running', ?, ?, ?, ?)
+    """, id, kind, expression, intervalSeconds, description, executionCommand,
+      current, current)
+    # Populate only untouched demo records when upgrading an older database.
+    db.exec(sql"""
+      UPDATE jobs SET execution_command = ?, updated_at = ?
+      WHERE id = ? AND description = ? AND execution_command = ''
+    """, executionCommand, current, id, description)
   db.exec(sql"UPDATE jobs SET state = 'paused' WHERE id = 'index-sweep' AND state = 'running'")
 
   let runCount = db.getValue(sql"SELECT COUNT(*) FROM runs").parseIntOr()
@@ -139,8 +167,10 @@ proc rowToJob(row: Row): Job =
     throttleMs: row[5].parseIntOr(),
     state: parseJobState(row[6]),
     description: row[7],
-    createdAt: row[8],
-    updatedAt: row[9]
+    executionCommand: row[8],
+    workingDirectory: row[9],
+    createdAt: row[10],
+    updatedAt: row[11]
   )
 
 proc listJobs*(query = ""): seq[Job] =
@@ -149,7 +179,8 @@ proc listJobs*(query = ""): seq[Job] =
   let pattern = "%" & query & "%"
   for row in db.fastRows(sql"""
     SELECT id, job_type, expression, interval_seconds, async_enabled,
-           throttle_ms, state, description, created_at, updated_at
+           throttle_ms, state, description, execution_command,
+           working_directory, created_at, updated_at
     FROM jobs
     WHERE ? = '' OR id LIKE ? OR description LIKE ?
     ORDER BY CASE state WHEN 'running' THEN 0 WHEN 'paused' THEN 1 ELSE 2 END, id
@@ -161,7 +192,8 @@ proc getJob*(id: string): Job =
   defer: db.close()
   let row = db.getRow(sql"""
     SELECT id, job_type, expression, interval_seconds, async_enabled,
-           throttle_ms, state, description, created_at, updated_at
+           throttle_ms, state, description, execution_command,
+           working_directory, created_at, updated_at
     FROM jobs WHERE id = ?
   """, id)
   if row.len > 0 and row[0].len > 0:
@@ -179,10 +211,12 @@ proc insertJob*(job: Job) =
   db.exec(sql"""
     INSERT INTO jobs
       (id, job_type, expression, interval_seconds, async_enabled, throttle_ms,
-       state, description, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       state, description, execution_command, working_directory, created_at,
+       updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   """, job.id, $job.kind, job.expression, job.intervalSeconds,
-    int(job.asyncEnabled), job.throttleMs, $job.state, job.description, current, current)
+    int(job.asyncEnabled), job.throttleMs, $job.state, job.description,
+    job.executionCommand, job.workingDirectory, current, current)
 
 proc updateJob*(job: Job) =
   let db = openDatabase()
@@ -190,10 +224,12 @@ proc updateJob*(job: Job) =
   db.exec(sql"""
     UPDATE jobs
     SET job_type = ?, expression = ?, interval_seconds = ?, async_enabled = ?,
-        throttle_ms = ?, state = ?, description = ?, updated_at = ?
+        throttle_ms = ?, state = ?, description = ?, execution_command = ?,
+        working_directory = ?, updated_at = ?
     WHERE id = ?
   """, $job.kind, job.expression, job.intervalSeconds, int(job.asyncEnabled),
-    job.throttleMs, $job.state, job.description, timestamp(), job.id)
+    job.throttleMs, $job.state, job.description, job.executionCommand,
+    job.workingDirectory, timestamp(), job.id)
 
 proc updateJobState*(id: string; state: JobState) =
   let db = openDatabase()

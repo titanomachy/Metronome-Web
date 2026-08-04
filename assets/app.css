@@ -292,6 +292,7 @@
   .config-card dt { @apply mt-4 text-sm text-muted; }
   .config-card dd { @apply m-0 text-sm text-white; }
   .config-card code { @apply rounded-sm border border-border bg-terminal px-2 py-1 font-mono text-xs; }
+  .config-card .command-value { @apply block whitespace-pre-wrap break-words px-3 py-2 leading-relaxed; }
   .config-updated { @apply mt-7 flex items-center justify-between border-t border-border pt-5 text-xs text-muted; }
   .edit-link { @apply flex size-9 items-center justify-center rounded-sm border border-border text-muted transition-colors hover:border-cyan hover:text-cyan; }
   .timeline-card { @apply min-h-80 p-7; }
@@ -326,7 +327,8 @@
   .field-label { @apply flex flex-col gap-2; }
   .field-label > span, #job-form legend { @apply font-mono text-[11px] font-bold tracking-wider text-[#dce4e4]; }
   .field-label > small { @apply font-mono text-[9px] leading-relaxed text-muted; }
-  .field-label > input, .field-label > select { @apply w-full rounded-sm border border-border bg-terminal px-5 py-4 text-base text-white placeholder:text-muted focus:border-cyan focus:ring-0; }
+  .field-label > input, .field-label > select, .field-label > textarea { @apply w-full rounded-sm border border-border bg-terminal px-5 py-4 text-base text-white placeholder:text-muted focus:border-cyan focus:ring-0; }
+  .field-label > textarea { @apply resize-y font-mono text-sm leading-relaxed; }
   .field-label > input[readonly] { @apply cursor-not-allowed border-border/60 text-muted; }
   #job-form fieldset { @apply m-0 border-0 p-0; }
   #job-form legend { @apply mb-3; }
@@ -353,6 +355,8 @@
   .timer-preset { @apply rounded-sm border border-border bg-terminal px-3 py-2 font-mono text-[10px] font-bold text-muted transition-colors hover:border-cyan hover:text-cyan; }
   .interval-builder, .one-shot-builder { @apply grid grid-cols-1 gap-5 sm:grid-cols-[minmax(0,1fr)_minmax(180px,0.65fr)]; }
   .schedule-help { @apply mb-0 mt-5 text-xs leading-relaxed text-muted; }
+  .execution-panel { @apply space-y-5 rounded-lg border border-border bg-surface-container p-7; }
+  .execution-panel .schedule-panel-heading { @apply mb-0; }
   .toggles-grid { @apply grid grid-cols-1 gap-5 md:grid-cols-2; }
   .toggle-card, .range-card { @apply flex min-h-28 items-center justify-between rounded-lg border border-border bg-surface-container p-5; }
   .toggle-card > div, .range-card > div { @apply flex flex-col; }

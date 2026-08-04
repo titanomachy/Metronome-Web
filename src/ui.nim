@@ -674,6 +674,20 @@ proc configCard(job: Job): VNode =
         text "EXECUTION MODE"
       dd:
         text (if job.asyncEnabled: "Async event loop" else: "Worker thread")
+      dt:
+        text "PROGRAM / COMMAND"
+      dd:
+        if job.executionCommand.len > 0:
+          code(class = "command-value"):
+            text job.executionCommand
+        else:
+          text "Not configured"
+      dt:
+        text "WORKING DIRECTORY"
+      dd:
+        code:
+          text (if job.workingDirectory.len > 0:
+            job.workingDirectory else: "Application working directory")
     tdiv(class = "config-updated"):
       span:
         text "Last Config Update: " & job.updatedAt.replace("T", " ")
@@ -796,20 +810,34 @@ proc escapeMarkup(value: string): string =
     ("'", "&#39;")
   )
 
+proc escapeNimString(value: string): string =
+  for character in value:
+    case character
+    of '\\': result.add("\\\\")
+    of '"': result.add("\\\"")
+    of '\n': result.add("\\n")
+    of '\r': result.add("\\r")
+    of '\t': result.add("\\t")
+    else: result.add(character)
+
 proc dslMarkup(name, schedulerType, minute, hour, dom, month, dow: string;
     asyncEnabled: bool; throttle: int; intervalValue = "60";
     intervalUnit = "seconds";
     timerExpression = "*-*-* 02:00:00 Europe/Amsterdam";
     oneShotValue = "2026-01-01T12:00";
-    oneShotTimezone = "Europe/Amsterdam"): string =
+    oneShotTimezone = "Europe/Amsterdam";
+    executionCommand = "echo 'job completed'";
+    workingDirectory = ""): string =
   let safeName = (if name.len > 0: name else: "unnamed-job").escapeMarkup()
+  let safeCommand = executionCommand.escapeNimString().escapeMarkup()
+  let safeWorkingDirectory = workingDirectory.escapeNimString().escapeMarkup()
   let safeIntervalUnit = if intervalUnit in ["seconds", "minutes", "hours", "days"]:
       intervalUnit else: "seconds"
   let safeIntervalValue = if intervalValue.len > 0 and
       intervalValue.allCharsInSet({'0'..'9'}): intervalValue else: "60"
   var
     scheduleLine: string
-    imports = "metronome"
+    imports = "metronome, osproc"
     setup = ""
   case schedulerType
   of "interval":
@@ -832,7 +860,12 @@ proc dslMarkup(name, schedulerType, minute, hour, dom, month, dow: string;
   result = "<span class=\"syntax-keyword\">import</span> " & imports & setup & "\n\n" &
     "<span class=\"syntax-keyword\">scheduler</span> <span class=\"syntax-name\">clusterJobs</span>:\n" &
     "  <span class=\"syntax-call\">" & scheduleLine & "</span>:\n" &
-    "    <span class=\"syntax-keyword\">await</span> executeJob(<span class=\"syntax-string\">\"" & safeName & "\"</span>)\n\n" &
+    "    <span class=\"syntax-keyword\">let</span> execution = execCmdEx(" &
+    "<span class=\"syntax-string\">\"" & safeCommand & "\"</span>, " &
+    "workingDir=<span class=\"syntax-string\">\"" & safeWorkingDirectory &
+    "\"</span>)\n" &
+    "    <span class=\"syntax-keyword\">if</span> execution.exitCode != 0:\n" &
+    "      <span class=\"syntax-keyword\">raise</span> newException(OSError, execution.output)\n\n" &
     "<span class=\"syntax-comment\"># throttle: " & $throttle & "ms</span>"
 
 proc jobPreview*(name, schedulerType, minute, hour, dom, month, dow: string;
@@ -840,11 +873,13 @@ proc jobPreview*(name, schedulerType, minute, hour, dom, month, dow: string;
     intervalUnit = "seconds";
     timerExpression = "*-*-* 02:00:00 Europe/Amsterdam";
     oneShotValue = "2026-01-01T12:00";
-    oneShotTimezone = "Europe/Amsterdam"): VNode =
+    oneShotTimezone = "Europe/Amsterdam";
+    executionCommand = "echo 'job completed'";
+    workingDirectory = ""): VNode =
   result = buildHtml(pre(id = "dsl-preview", class = "dsl-code")):
     verbatim(dslMarkup(name, schedulerType, minute, hour, dom, month, dow,
       asyncEnabled, throttle, intervalValue, intervalUnit, timerExpression,
-      oneShotValue, oneShotTimezone))
+      oneShotValue, oneShotTimezone, executionCommand, workingDirectory))
 
 proc jobEditorPage(job: Job; isEditing: bool; error = ""): string =
   let
@@ -1032,6 +1067,30 @@ proc jobEditorPage(job: Job; isEditing: bool; error = ""): string =
               text oneShot.value & " " & oneShot.timezone
           p(class = "schedule-help"):
             text "Pick a date, enter the time in the selected notation, and choose an IANA timezone. The job runs once and then stops."
+        section(class = "execution-panel"):
+          tdiv(class = "schedule-panel-heading"):
+            tdiv:
+              icon("terminal")
+              strong:
+                text "Execution action"
+            span:
+              text "Server process"
+          label(class = "field-label"):
+            span:
+              text "PROGRAM OR SHELL COMMAND"
+            textarea(name = "execution_command", rows = "4", required = "",
+                placeholder = "e.g. /usr/local/bin/generate-report --daily"):
+              text job.executionCommand
+            small:
+              text "Runs through the server's system shell. stdout, stderr, and the exit status are recorded with the job run."
+          label(class = "field-label"):
+            span:
+              text "WORKING DIRECTORY (OPTIONAL)"
+            input(`type` = "text", name = "working_directory",
+              value = job.workingDirectory, autocomplete = "off",
+              placeholder = "e.g. /srv/reporting")
+            small:
+              text "Leave empty to use the Metronome Web process directory. The directory must already exist on the server."
         section(class = "toggles-grid"):
           label(class = "toggle-card"):
             tdiv:
@@ -1067,7 +1126,8 @@ proc jobEditorPage(job: Job; isEditing: bool; error = ""): string =
           span(class = "window-green")
       jobPreview(jobName, schedulerType, cronValues[0], cronValues[1], cronValues[2],
         cronValues[3], cronValues[4], job.asyncEnabled, job.throttleMs,
-        interval.value, interval.unit, timerValue, oneShot.value, oneShot.timezone)
+        interval.value, interval.unit, timerValue, oneShot.value, oneShot.timezone,
+        job.executionCommand, job.workingDirectory)
       tdiv(class = "dsl-status"):
         span:
           text "SYNTAX STATUS"

@@ -86,7 +86,9 @@ proc jobFromForm(ctx: Context; id: string; state: JobState; description: string)
     asyncEnabled: ctx.getFormParams("async_enabled", "") == "true",
     throttleMs: max(0, ctx.getFormParams("throttle_ms", "0").parseIntOr()),
     state: state,
-    description: description
+    description: description,
+    executionCommand: ctx.getFormParams("execution_command", "").strip(),
+    workingDirectory: ctx.getFormParams("working_directory", "").strip()
   )
 
   case result.kind
@@ -108,6 +110,16 @@ proc jobFromForm(ctx: Context; id: string; state: JobState; description: string)
       "run_at_timezone", DefaultOneShotTimezone).strip()
     result.expression = runAt & " " & timezone
 
+proc executionConfigurationError(job: Job): string =
+  if job.executionCommand.len == 0:
+    return "Enter a program or shell command for this job to execute."
+  if job.executionCommand.len > 4096:
+    return "The execution command may not exceed 4096 characters."
+  if job.workingDirectory.len > 1024:
+    return "The working directory may not exceed 1024 characters."
+  if job.workingDirectory.len > 0 and not dirExists(job.workingDirectory):
+    return "The configured working directory does not exist on this server."
+
 proc createJob(ctx: Context) {.async, gcsafe.} =
   let id = ctx.getFormParams("name", "").strip()
   var error = ""
@@ -120,6 +132,9 @@ proc createJob(ctx: Context) {.async, gcsafe.} =
 
   let job = jobFromForm(
     ctx, id, jsRunning, "Created from the Metronome Precision dashboard")
+
+  if error.len == 0:
+    error = executionConfigurationError(job)
 
   if error.len == 0:
     try:
@@ -150,11 +165,12 @@ proc saveJobChanges(ctx: Context) {.async, gcsafe.} =
 
   let existing = getJob(id)
   let job = jobFromForm(ctx, id, runtimeState(existing), existing.description)
-  var error = ""
-  try:
-    validateJob(job)
-  except CatchableError as exc:
-    error = "Metronome rejected this schedule: " & exc.msg
+  var error = executionConfigurationError(job)
+  if error.len == 0:
+    try:
+      validateJob(job)
+    except CatchableError as exc:
+      error = "Metronome rejected this schedule: " & exc.msg
 
   if error.len > 0:
     resp htmlResponse(editJobPage(job, error), Http400)
@@ -216,7 +232,9 @@ proc previewPartial(ctx: Context) {.async, gcsafe.} =
     ctx.getQueryParams("interval_unit", "seconds"),
     ctx.getQueryParams("oncalendar", "*-*-* 02:00:00 Europe/Amsterdam"),
     ctx.getQueryParams("run_at", defaultOneShotInput()),
-    ctx.getQueryParams("run_at_timezone", DefaultOneShotTimezone)
+    ctx.getQueryParams("run_at_timezone", DefaultOneShotTimezone),
+    ctx.getQueryParams("execution_command", ""),
+    ctx.getQueryParams("working_directory", "")
   ))
 
 proc playground(ctx: Context) {.async, gcsafe.} =

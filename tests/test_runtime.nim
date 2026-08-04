@@ -1,4 +1,4 @@
-import std/[asyncdispatch, options, os, times, unittest]
+import std/[asyncdispatch, options, os, sequtils, strutils, times, unittest]
 import metronome
 
 import ../src/[database, models, runtime]
@@ -48,7 +48,8 @@ suite "Metronome dashboard runtime":
       intervalSeconds: 1,
       asyncEnabled: true,
       state: jsRunning,
-      description: "Runtime lifecycle regression"
+      description: "Runtime lifecycle regression",
+      executionCommand: "printf '%s\\n' 'resumed job executed'"
     )
     insertJob(job)
     registerJob(job, startImmediately = true)
@@ -118,3 +119,44 @@ suite "Metronome dashboard runtime":
       OneShotDateTimeFormat) & " UTC"
     expect ValueError:
       validateJob(pastJob)
+
+  test "configured commands run outside the scheduler loop and capture output":
+    let successJob = Job(
+      id: "command-success",
+      kind: jkInterval,
+      expression: "every 1 hours",
+      intervalSeconds: 3_600,
+      asyncEnabled: true,
+      state: jsRunning,
+      executionCommand: "printf '%s\\n' 'generated report'",
+      workingDirectory: "/tmp"
+    )
+    insertJob(successJob)
+
+    waitFor executeJob(successJob.id)
+
+    let runs = recentRuns(1, successJob.id)
+    check runs.len == 1
+    check runs[0].status == "success"
+    check runs[0].message == "generated report"
+    check recentLogs(10, successJob.id).anyIt(it.message.contains("generated report"))
+
+  test "a non-zero command exit is persisted as a failed run":
+    let failingJob = Job(
+      id: "command-failure",
+      kind: jkInterval,
+      expression: "every 1 hours",
+      intervalSeconds: 3_600,
+      asyncEnabled: true,
+      state: jsRunning,
+      executionCommand: "printf '%s\\n' 'report failed'; exit 7"
+    )
+    insertJob(failingJob)
+
+    waitFor executeJob(failingJob.id)
+
+    let runs = recentRuns(1, failingJob.id)
+    check runs.len == 1
+    check runs[0].status == "failed"
+    check runs[0].message.contains("status 7")
+    check runs[0].message.contains("report failed")

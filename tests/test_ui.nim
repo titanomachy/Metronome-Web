@@ -117,6 +117,17 @@ suite "Metronome dashboard UI":
     check page.contains(">America&#x2F;New_York</option>")
     check page.contains(">Europe&#x2F;Amsterdam</option>")
     check page.contains("id=\"one-shot-expression-preview\"")
+    check page.contains("name=\"execution_command\"")
+    check page.contains("name=\"working_directory\"")
+    check page.contains("PROGRAM OR SHELL COMMAND")
+    check page.contains("stdout, stderr, and the exit status")
+
+    var configuredJob = getJob("tick")
+    configuredJob.workingDirectory = "/srv/jobs"
+    let editPage = editJobPage(configuredJob)
+    check editPage.contains("Heartbeat acknowledged")
+    check editPage.contains("value=\"/srv/jobs\"")
+    check jobPage(configuredJob).contains("PROGRAM &#x2F; COMMAND")
 
     let intervalPreview = $jobPreview(
       "cache-refresh", "interval", "*", "*", "*", "*", "*",
@@ -128,8 +139,16 @@ suite "Metronome dashboard UI":
       "release", "one-shot", "*", "*", "*", "*", "*",
       true, 0, "60", "seconds", "daily Europe/Amsterdam",
       "2026-08-01T14:30", "Europe/Amsterdam")
+    let commandPreview = $jobPreview(
+      "report", "interval", "*", "*", "*", "*", "*",
+      true, 0, "5", "minutes", "daily Europe/Amsterdam",
+      "2026-08-01T14:30", "Europe/Amsterdam",
+      "/usr/local/bin/generate-report --daily", "/srv/reporting")
     check intervalPreview.contains("every(minutes=5")
     check timerPreview.contains("daily Europe/Amsterdam")
     check oneShotPreview.contains("at(time=runAt")
     check oneShotPreview.contains("2026-08-01T14:30")
     check oneShotPreview.contains("namedTimezone")
+    check commandPreview.contains("execCmdEx")
+    check commandPreview.contains("/usr/local/bin/generate-report --daily")
+    check commandPreview.contains("/srv/reporting")
