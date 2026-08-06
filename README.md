@@ -6,7 +6,7 @@
 
 A functional example scheduler dashboard for [Metronome](https://github.com/titanomachy/Metronome).
 
-The example is only showing the core functionality of the Metronome library.
+The example is for showing the core functionality of the Metronome library.
 
 Jobs can run a program or shell command on their scheduled fire time or through
 the **Trigger Now** action. Configure the command and, optionally, its working
