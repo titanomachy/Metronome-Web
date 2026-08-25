@@ -35,6 +35,9 @@ The application uses:
 Nim 2.2.10 or newer, Node.js, npm, SQLite development libraries, and a C compiler are required.
 
 ```bash
+git clone https://github.com/titanomachy/Metronome-Web.git
+cd Metronome-Web
+
 # Install the declared backend and frontend dependencies.
 nimble install -d
 npm install
