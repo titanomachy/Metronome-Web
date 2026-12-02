@@ -7,6 +7,7 @@ import ../src/[database, models, runtime]
 const TestDb = "/tmp/metronome-web-runtime-test.db"
 
 proc removeTestDatabase() =
+  closeDatabase()
   for suffix in ["", "-shm", "-wal"]:
     if fileExists(TestDb & suffix):
       removeFile(TestDb & suffix)

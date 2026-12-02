@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### Category 03 — SQLite persistence, timestamp accuracy, and retention
+
+- Use UTC ISO `T` timestamps for seeded runs and the exact 24-hour failure
+  cutoff; normalize legacy space-separated run timestamps on startup.
+- Seed demo jobs and history only when creating a schema, preserving lifecycle
+  changes, edited commands, removed demos, and cleared histories on restart.
+- Enable WAL and retain at most seven days and 10,000 rows per history table.
+  Prune on startup and atomically with writes, reusing freed database pages.
+- Split filtered/unfiltered history queries and add ordered per-job indexes.
+  Reuse a dispatcher-local SQLite connection with explicit shutdown cleanup,
+  transactional initialization, and rollback recovery.
+- Add persistence regressions for UTC boundaries, restart state, retention,
+  ordered queries, connection reuse, rollback, and WAL reader concurrency;
+  document the API and provide a disposable example with a source-recorded GIF.
+
 ### Category 02 — Runtime safety: command timeouts, cancellation, and lifecycle consistency
 
 - Add a per-job command timeout (`execution_timeout_ms`, default 60000ms),

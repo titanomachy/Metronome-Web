@@ -102,6 +102,33 @@ Ctrl+C (SIGINT) runs Prologue's shutdown hook. Embedders should `await
 stopRuntime()` before releasing services or changing the database; it stops and
 awaits every owned fire loop, including replacements, and reaps commands.
 
+## SQLite persistence
+
+New databases receive nine demo jobs and sample history once. Restarting keeps
+job settings and lifecycle state, including a resumed `index-sweep`. Existing
+databases are upgraded without recreating removed demos, refilling cleared
+history, or changing commands.
+
+Timestamps use UTC `YYYY-MM-DDTHH:mm:ss`. Startup normalizes the space separator
+in older run timestamps. **FAILED (24H)** counts distinct jobs with `failed` or
+`timeout` executions starting at or after the exact UTC 24-hour cutoff.
+
+Runs and logs each retain at most **seven days and 10,000 rows**, globally across
+jobs. Runs expire by completion time and logs by creation time; the newest
+insertion IDs survive the row cap. Startup prunes both tables, and each history
+write prunes its table in the same transaction. Displayed totals and failure
+counts cover retained history; high-frequency jobs can evict rows within the
+24-hour window. Deleted rows free pages for reuse; existing database files do
+not automatically shrink.
+
+The dispatcher reuses one SQLite connection, with foreign keys, a five-second
+busy timeout, and [WAL journaling](https://www.sqlite.org/wal.html). Per-job
+history uses `(job_id, id DESC)` indexes. Keep queries and transactions on the
+dispatcher thread without async suspension. Call `closeDatabase()` after
+`await stopRuntime()` and before deleting or replacing database files. A
+`METRONOME_DB` path change closes the previous connection; initialize the target
+database before use. `:memory:` is supported for disposable sessions.
+
 ## Request security
 
 All state-changing requests require a CSRF token bound to an HMAC-SHA256 signed
@@ -124,6 +151,25 @@ effective port; forwarded host headers are ignored. CSRF protection does not
 provide authentication: retain the localhost/access-control restrictions above.
 
 ## Examples
+
+[`examples/persistence_safety.nim`](examples/persistence_safety.nim) demonstrates
+restart persistence, UTC failure counts, WAL, age and row-cap pruning, and
+per-job history using a disposable database:
+
+```bash
+nim c --out:build/examples/persistence_safety examples/persistence_safety.nim
+./build/examples/persistence_safety
+```
+
+![SQLite restart persistence and bounded history demonstration](assets/persistence-safety.gif)
+
+[Source recording](docs/recordings/persistence-safety.cast). Capture with
+Asciinema 3.2.1 at 80 columns × 12 rows, using the command in the recording
+header (compile the capture binary with
+`--out:/tmp/metronome-web-persistence-demo`). Render with Agg 1.9.0,
+`--text-font-family 'DejaVu Sans Mono'
+--font-size 18 --line-height 1.4 --renderer swash --theme github-dark
+--idle-time-limit 1 --last-frame-duration 2`.
 
 [`examples/runtime_safety.nim`](examples/runtime_safety.nim) demonstrates
 timeouts, dispatcher responsiveness, stopped-job guards, replacement,
@@ -156,6 +202,22 @@ Ordinary HTML clients can instead submit the `csrf_token` form field with the
 session cookie.
 
 ## Development and documentation
+
+Database regressions cover exact UTC cutoffs, legacy upgrades, restart-safe
+seeding, retention on startup and writes, indexed history queries, shared
+connections, rollback recovery, and concurrent WAL readers. Run them or
+generate the persistence API documentation:
+
+```bash
+nimble c -r --out:build/tests/test_database tests/test_database.nim
+nim doc --outdir:build/docs src/database.nim
+```
+
+`initDatabase()` atomically initializes storage and prunes history.
+`pruneHistory()` supports history imported directly through SQLite;
+`jobStats(asOf = "2026-06-15T12:34:56")` and `pruneHistory(asOf = ...)` accept
+a UTC reference time for reproducible calculations, defaulting to SQLite's
+`now`. Call `closeDatabase()` when finished.
 
 `nimble test` includes the CSRF/port suite in `tests/test_security.nim`, exercising
 the production middleware and routes alongside the existing database, runtime,

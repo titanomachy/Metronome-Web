@@ -5,17 +5,20 @@ import ../src/[database, models]
 
 const TestDb = "/tmp/metronome-web-test.db"
 
+proc removeTestDatabase() =
+  closeDatabase()
+  for suffix in ["", "-shm", "-wal"]:
+    if fileExists(TestDb & suffix):
+      removeFile(TestDb & suffix)
+
 suite "Metronome dashboard persistence":
   setup:
     putEnv("METRONOME_DB", TestDb)
-    if fileExists(TestDb):
-      removeFile(TestDb)
+    removeTestDatabase()
     initDatabase()
 
   teardown:
-    for suffix in ["", "-shm", "-wal"]:
-      if fileExists(TestDb & suffix):
-        removeFile(TestDb & suffix)
+    removeTestDatabase()
 
   test "seeds the designed scheduler jobs":
     let stats = jobStats()
@@ -23,6 +26,292 @@ suite "Metronome dashboard persistence":
     check getJob("database-backup").kind == jkTimer
     check getJob("index-sweep").state == jsPaused
     check getJob("tick").executionCommand.contains("Heartbeat acknowledged")
+
+  test "seeded runs use the same UTC format as live executions":
+    for run in recentRuns(100):
+      check run.startedAt.len == 19
+      check run.startedAt[10] == 'T'
+      check run.completedAt.len == 19
+      check run.completedAt[10] == 'T'
+
+  test "failure statistics include exactly the previous 24 hours":
+    let db = open(TestDb, "", "", "")
+    defer: db.close()
+    db.exec(sql"DELETE FROM runs")
+    for (jobId, startedAt, status) in [
+        ("tick", "2026-06-14T12:34:55", "failed"),
+        ("atick", "2026-06-14T12:34:56", "failed"),
+        ("warm-cache", "2026-06-14T12:34:57", "timeout"),
+        ("warm-cache", "2026-06-15T10:00:00", "failed"),
+        ("report-gen", "2026-06-15T10:00:00", "success"),
+        ("email-burst", "2026-06-15T10:00:00", "cancelled")]:
+      db.exec(sql"""
+        INSERT INTO runs(job_id, started_at, completed_at, status)
+        VALUES (?, ?, ?, ?)
+      """, jobId, startedAt, startedAt, status)
+    check jobStats(asOf = "2026-06-15T12:34:56").failed == 2
+
+  test "startup normalizes legacy seeded timestamps without losing run data":
+    let db = open(TestDb, "", "", "")
+    db.exec(sql"DELETE FROM runs")
+    db.exec(sql"""
+      INSERT INTO runs(job_id, started_at, completed_at, status, message)
+      VALUES ('tick', datetime('now', '-23 hours'), datetime('now'),
+        'failed', 'legacy failure')
+    """)
+    db.close()
+    initDatabase()
+    let runs = recentRuns(10, "tick")
+    require runs.len == 1
+    check runs[0].startedAt[10] == 'T'
+    check runs[0].completedAt[10] == 'T'
+    check runs[0].message == "legacy failure"
+    check jobStats().failed == 1
+
+  test "index-sweep lifecycle changes survive database restarts":
+    for state in [jsRunning, jsStopped, jsPaused]:
+      updateJobState("index-sweep", state)
+      initDatabase()
+      check getJob("index-sweep").state == state
+
+  test "restart does not recreate removed demos or cleared histories":
+    let db = open(TestDb, "", "", "")
+    db.exec(sql"DELETE FROM runs")
+    db.exec(sql"DELETE FROM logs")
+    db.exec(sql"DELETE FROM jobs WHERE id = 'tick'")
+    db.exec(sql"UPDATE jobs SET execution_command = '' WHERE id = 'warm-cache'")
+    db.close()
+    initDatabase()
+    check not jobExists("tick")
+    check jobStats().total == 8
+    check recentRuns(100).len == 0
+    check recentLogs(100).len == 0
+    check getJob("warm-cache").executionCommand == ""
+
+  test "an existing empty jobs table stays empty on restart":
+    let db = open(TestDb, "", "", "")
+    db.exec(sql"DELETE FROM runs")
+    db.exec(sql"DELETE FROM logs")
+    db.exec(sql"DELETE FROM jobs")
+    db.close()
+    initDatabase()
+    check jobStats().total == 0
+    check recentRuns(100).len == 0
+    check recentLogs(100).len == 0
+
+  test "file databases use WAL journaling":
+    let db = open(TestDb, "", "", "")
+    defer: db.close()
+    check db.getValue(sql"PRAGMA journal_mode") == "wal"
+
+  test "history pruning keeps the inclusive seven-day boundary":
+    let db = open(TestDb, "", "", "")
+    defer: db.close()
+    db.exec(sql"DELETE FROM runs")
+    db.exec(sql"DELETE FROM logs")
+    for (time, message) in [
+        ("2026-06-08T12:34:55", "expired"),
+        ("2026-06-08T12:34:56", "boundary"),
+        ("2026-06-08T12:34:57", "retained")]:
+      db.exec(sql"""
+        INSERT INTO runs(job_id, started_at, completed_at, status, message)
+        VALUES ('tick', '2026-06-01T00:00:00', ?, 'success', ?)
+      """, time, message)
+      db.exec(sql"""
+        INSERT INTO logs(job_id, level, message, created_at)
+        VALUES ('tick', 'info', ?, ?)
+      """, message, time)
+    pruneHistory(asOf = "2026-06-15T12:34:56")
+    check recentRuns(10).len == 2
+    check recentLogs(10).len == 2
+    check recentRuns(10)[1].message == "boundary"
+    check recentLogs(10)[1].message == "boundary"
+    pruneHistory(asOf = "2026-06-15T12:34:56")
+    check recentRuns(10).len == 2
+    check recentLogs(10).len == 2
+
+  test "startup and writes prune expired history including global logs":
+    let db = open(TestDb, "", "", "")
+    defer: db.close()
+    for restart in [true, false]:
+      db.exec(sql"""
+        INSERT INTO runs(job_id, started_at, completed_at, status, message)
+        VALUES ('tick', strftime('%Y-%m-%dT%H:%M:%S', 'now', '-8 days'),
+          strftime('%Y-%m-%dT%H:%M:%S', 'now', '-8 days'), 'success', 'expired')
+      """)
+      db.exec(sql"""
+        INSERT INTO logs(job_id, level, message, created_at)
+        VALUES (NULL, 'info', 'expired',
+          strftime('%Y-%m-%dT%H:%M:%S', 'now', '-8 days'))
+      """)
+      if restart:
+        initDatabase()
+      else:
+        addRun("tick", "success", "newest", timestamp(), 42)
+        addLog("", "info", "newest")
+      check db.getValue(sql"SELECT COUNT(*) FROM runs WHERE message = 'expired'") == "0"
+      check db.getValue(sql"SELECT COUNT(*) FROM logs WHERE message = 'expired'") == "0"
+    check recentRuns(1)[0].message == "newest"
+    check recentLogs(1)[0].message == "newest"
+
+  test "startup and writes retain only the newest history rows by insertion ID":
+    let db = open(TestDb, "", "", "")
+    defer: db.close()
+    for restart in [true, false]:
+      db.exec(sql"DELETE FROM runs")
+      db.exec(sql"DELETE FROM logs")
+      db.exec(sql"""
+        WITH RECURSIVE n(i) AS (
+          SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < CAST(? AS INTEGER)
+        )
+        INSERT INTO runs(job_id, started_at, completed_at, status, message)
+        SELECT 'tick', strftime('%Y-%m-%dT%H:%M:%S', 'now'),
+          strftime('%Y-%m-%dT%H:%M:%S', 'now'), 'success', 'row ' || i FROM n
+      """, MaxHistoryRows + 2)
+      db.exec(sql"""
+        WITH RECURSIVE n(i) AS (
+          SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < CAST(? AS INTEGER)
+        )
+        INSERT INTO logs(job_id, level, message, created_at)
+        SELECT '', 'info', 'row ' || i, strftime('%Y-%m-%dT%H:%M:%S', 'now') FROM n
+      """, MaxHistoryRows + 2)
+      if restart:
+        initDatabase()
+      else:
+        addRun("tick", "success", "newest", timestamp(), 1)
+        addLog("", "info", "newest")
+      let runs = recentRuns(MaxHistoryRows + 10)
+      let logs = recentLogs(MaxHistoryRows + 10)
+      check runs.len == MaxHistoryRows
+      check logs.len == MaxHistoryRows
+      check runs[^1].message == (if restart: "row 3" else: "row 4")
+      check logs[^1].message == (if restart: "row 3" else: "row 4")
+    check recentRuns(1)[0].message == "newest"
+    check recentLogs(1)[0].message == "newest"
+
+  test "recent history filters before applying newest-first limits":
+    let db = open(TestDb, "", "", "")
+    defer: db.close()
+    db.exec(sql"DELETE FROM runs")
+    db.exec(sql"DELETE FROM logs")
+    for (jobId, message) in [("tick", "first"), ("atick", "other"),
+        ("tick", "last")]:
+      addRun(jobId, "success", message, timestamp(), 42)
+      addLog(jobId, "info", message)
+    db.exec(sql"""
+      INSERT INTO logs(job_id, level, message, created_at)
+      VALUES (NULL, 'info', 'global', strftime('%Y-%m-%dT%H:%M:%S', 'now'))
+    """)
+    check recentRuns(1, "tick")[0].message == "last"
+    check recentRuns(10, "tick")[1].message == "first"
+    check recentRuns(2)[1].jobId == "atick"
+    check latestRuns().len == 2
+    check recentLogs(1, "tick")[0].message == "last"
+    check recentLogs(10, "tick")[1].message == "first"
+    check recentLogs(1)[0].jobId == ""
+    check recentLogs(1)[0].message == "global"
+    check recentRuns(0).len == 0
+    check recentLogs(0).len == 0
+    check recentRuns(10, "missing' OR 1=1 --").len == 0
+    check recentLogs(10, "missing' OR 1=1 --").len == 0
+
+  test "per-job history queries use ordered composite indexes without sorting":
+    let db = open(TestDb, "", "", "")
+    defer: db.close()
+    for query in [
+        sql"EXPLAIN QUERY PLAN SELECT * FROM runs WHERE job_id = 'tick' ORDER BY id DESC LIMIT 10",
+        sql"EXPLAIN QUERY PLAN SELECT * FROM logs WHERE job_id = 'tick' ORDER BY id DESC LIMIT 10"]:
+      let plan = db.getAllRows(query).join(" ")
+      check plan.contains("SEARCH")
+      check plan.contains("job_id=?")
+      check not plan.contains("TEMP B-TREE")
+
+  test "queries and writes share a managed in-memory connection":
+    putEnv("METRONOME_DB", ":memory:")
+    defer: putEnv("METRONOME_DB", TestDb)
+    initDatabase()
+    updateJobState("index-sweep", jsRunning)
+    addRun("tick", "success", "shared memory", timestamp(), 42)
+    addLog("tick", "info", "shared memory")
+    check getJob("index-sweep").state == jsRunning
+    check recentRuns(1, "tick")[0].message == "shared memory"
+    check recentLogs(1, "tick")[0].message == "shared memory"
+    closeDatabase()
+    closeDatabase()
+    initDatabase()
+    check getJob("index-sweep").state == jsPaused
+
+  test "changing the configured path isolates connections and preserves data":
+    updateJobState("index-sweep", jsStopped)
+    putEnv("METRONOME_DB", ":memory:")
+    defer: putEnv("METRONOME_DB", TestDb)
+    initDatabase()
+    check getJob("index-sweep").state == jsPaused
+    putEnv("METRONOME_DB", TestDb)
+    check getJob("index-sweep").state == jsStopped
+
+  test "a failed history write rolls back and the connection remains usable":
+    let before = recentRuns(100).len
+    expect DbError:
+      addRun("nonexistent-job", "success", "invalid reference", timestamp(), 42)
+    check recentRuns(100).len == before
+    addRun("tick", "success", "valid reference", timestamp(), 42)
+    check recentRuns(1)[0].message == "valid reference"
+
+  test "pruning failure rolls back the insert and a later write can succeed":
+    let db = open(TestDb, "", "", "")
+    defer: db.close()
+    db.exec(sql"""
+      INSERT INTO logs(level, message, created_at)
+      VALUES ('info', 'expired', '2000-01-01T00:00:00')
+    """)
+    db.exec(sql"""
+      CREATE TRIGGER reject_prune BEFORE DELETE ON logs
+      BEGIN SELECT RAISE(ABORT, 'test pruning failure'); END
+    """)
+    expect DbError:
+      addLog("tick", "info", "rolled back")
+    check db.getValue(sql"SELECT COUNT(*) FROM logs WHERE message = 'rolled back'") == "0"
+    check db.getValue(sql"SELECT COUNT(*) FROM logs WHERE message = 'expired'") == "1"
+    db.exec(sql"DROP TRIGGER reject_prune")
+    addLog("tick", "info", "recovered")
+    check recentLogs(1)[0].message == "recovered"
+    check db.getValue(sql"SELECT COUNT(*) FROM logs WHERE message = 'expired'") == "0"
+
+  test "failed initialization rolls back normalization and can be retried":
+    let db = open(TestDb, "", "", "")
+    defer: db.close()
+    db.exec(sql"DELETE FROM runs")
+    db.exec(sql"""
+      INSERT INTO runs(job_id, started_at, completed_at, status)
+      VALUES ('tick', datetime('now', '-23 hours'), datetime('now'), 'success')
+    """)
+    db.exec(sql"""
+      INSERT INTO logs(level, message, created_at)
+      VALUES ('info', 'expired', '2000-01-01T00:00:00')
+    """)
+    db.exec(sql"""
+      CREATE TRIGGER reject_startup_prune BEFORE DELETE ON logs
+      BEGIN SELECT RAISE(ABORT, 'test initialization failure'); END
+    """)
+    expect DbError:
+      initDatabase()
+    check db.getValue(sql"SELECT started_at FROM runs")[10] == ' '
+    db.exec(sql"DROP TRIGGER reject_startup_prune")
+    initDatabase()
+    check recentRuns(1)[0].startedAt[10] == 'T'
+    check jobStats().total == 9
+    check db.getValue(sql"SELECT COUNT(*) FROM logs WHERE message = 'expired'") == "0"
+
+  test "a WAL reader snapshot does not block dashboard writes":
+    let reader = open(TestDb, "", "", "")
+    defer: reader.close()
+    reader.exec(sql"BEGIN")
+    let before = reader.getValue(sql"SELECT COUNT(*) FROM runs").parseInt()
+    addRun("tick", "success", "concurrent reader", timestamp(), 42)
+    check reader.getValue(sql"SELECT COUNT(*) FROM runs").parseInt() == before
+    reader.exec(sql"COMMIT")
+    check reader.getValue(sql"SELECT COUNT(*) FROM runs").parseInt() == before + 1
 
   test "persists jobs, runs, logs, and lifecycle state":
     let job = Job(
@@ -84,7 +373,7 @@ suite "Metronome dashboard persistence":
     check samples[0].cpuCount == 8
 
   test "upgrades jobs created before execution actions were introduced":
-    removeFile(TestDb)
+    removeTestDatabase()
     let legacy = open(TestDb, "", "", "")
     legacy.exec(sql"""
       CREATE TABLE jobs (
@@ -115,3 +404,6 @@ suite "Metronome dashboard persistence":
     check migrated.executionCommand == ""
     check migrated.workingDirectory == ""
     check migrated.executionTimeoutMs == DefaultCommandTimeoutMs
+    check jobStats().total == 1
+    check recentRuns(100).len == 0
+    check recentLogs(100).len == 0

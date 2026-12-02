@@ -43,6 +43,7 @@ proc browser(app: Prologue): tuple[cookie, token: string] =
   doAssert page.response.body.contains("value=\"" & result.token & "\"")
 
 proc removeDatabase() =
+  closeDatabase()
   for suffix in ["", "-shm", "-wal"]:
     if fileExists(TestDb & suffix):
       removeFile(TestDb & suffix)

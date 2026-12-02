@@ -60,6 +60,7 @@ proc demo(): Future[void] {.async.} =
     echo "5. Shutdown complete: all owned beaters and commands stopped."
   finally:
     await stopRuntime()
+    closeDatabase()
     if hadDb: putEnv("METRONOME_DB", previousDb)
     else: delEnv("METRONOME_DB")
     removeDir(directory)

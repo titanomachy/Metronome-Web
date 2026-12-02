@@ -307,6 +307,7 @@ proc main() {.async.} =
     await newDashboardApp().runAsync()
   finally:
     await stopRuntime()
+    closeDatabase()
 
 when isMainModule:
   waitFor main()
