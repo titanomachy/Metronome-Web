@@ -1,4 +1,4 @@
-import std/[os, strutils, unittest]
+import std/[htmlparser, os, sequtils, strtabs, strutils, tables, unittest, xmltree]
 import karax/vdom
 
 import ../src/[database, models, ui]
@@ -178,3 +178,50 @@ suite "Metronome dashboard UI":
     check commandPreview.contains("execCmdEx")
     check commandPreview.contains("/usr/local/bin/generate-report --daily")
     check commandPreview.contains("/srv/reporting")
+
+  test "only active schedule controls are enabled in server-rendered editors":
+    for kind in JobKind:
+      var job = getJob("tick")
+      job.kind = kind
+      job.expression = case kind
+        of jkCron: "* * * * *"
+        of jkInterval: "every 1 hours"
+        of jkTimer: "daily UTC"
+        of jkOneShot: "2030-07-14T23:15 UTC"
+      let page = parseHtml(editJobPage(job))
+      for panel in page.findAll("section"):
+        let panelType = panel.attr("data_type_panel")
+        if panelType.len == 0: continue
+        for tag in ["input", "select", "textarea", "button"]:
+          for control in panel.findAll(tag):
+            check control.attrs.hasKey("disabled") == (panelType != $kind)
+
+  test "one-shot error rendering retains malformed expressions and raw editor fields":
+    let job = Job(kind: jkOneShot, expression: " UTC")
+    let submitted = {"run_date": "2030-07-14", "run_time": "bad time",
+      "run_at": "", "run_at_timezone": "Missing/Zone", "time_notation": "12"}.toTable
+    let page = parseHtml(newJobPage(job, "Invalid schedule", submitted = submitted))
+    for (name, value) in [("run_date", "2030-07-14"), ("run_time", "bad time"),
+        ("run_at", "")]:
+      check page.findAll("input").anyIt(it.attr("name") == name and it.attr("value") == value)
+    check page.findAll("option").anyIt(it.attr("value") == "Missing/Zone" and
+      it.attrs.hasKey("selected"))
+    check page.findAll("option").anyIt(it.attr("value") == "12" and
+      it.attrs.hasKey("selected"))
+    let incomplete = parseHtml(newJobPage(Job(kind: jkOneShot, expression: "2030-07-14T23:15 ")))
+    check incomplete.findAll("input").anyIt(it.attr("name") == "run_date" and
+      it.attr("value") == "2030-07-14")
+    check incomplete.findAll("option").anyIt(it.attr("value") == "" and
+      it.attrs.hasKey("selected"))
+
+  test "invalid cron and interval fields retain their submitted positions and values":
+    let cron = parseHtml(newJobPage(Job(kind: jkCron, expression: "* *  * *"),
+      submitted = {"minute": "* *", "hour": "", "dom": "15W", "month": "2",
+        "dow": "MON"}.toTable))
+    for (name, value) in [("minute", "* *"), ("hour", ""), ("dom", "15W"),
+        ("month", "2"), ("dow", "MON")]:
+      check cron.findAll("input").anyIt(it.attr("name") == name and it.attr("value") == value)
+    let interval = parseHtml(newJobPage(Job(kind: jkInterval),
+      submitted = {"interval_value": "-2", "interval_unit": "days"}.toTable))
+    check interval.findAll("input").anyIt(it.attr("name") == "interval_value" and
+      it.attr("value") == "-2")

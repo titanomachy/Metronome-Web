@@ -24,3 +24,7 @@ task test, "Run the persistence, scheduler runtime, and UI tests":
   exec "nimble c -r --out:/tmp/metronome-web-runtime-test tests/test_runtime.nim"
   exec "nimble c -r --out:/tmp/metronome-web-ui-test tests/test_ui.nim"
   exec "nimble c -r --out:build/tests/test_security tests/test_security.nim"
+
+task testBrowser, "Verify editor serialization with real HTMX in headless Chromium":
+  exec "nimble c --out:build/tests/editor_fixture tests/editor_fixture.nim"
+  exec "node tests/test_form_browser.mjs"

@@ -150,7 +150,46 @@ with the actual client protocol. Origin checks use the scheme, hostname, and
 effective port; forwarded host headers are ignored. CSRF protection does not
 provide authentication: retain the localhost/access-control restrictions above.
 
+## Schedule validation
+
+Cron inputs represent five separate fields: minute, hour, day of month, month,
+and day of week. Each must be nonempty and contain no internal whitespace;
+surrounding whitespace is trimmed. Saves evaluate a fire time before writing
+the job. Unsupported `?` and nearest-weekday `W` tokens, including mixed lists,
+and unevaluable expressions such as zero steps return HTTP 400.
+
+Interval values must be positive whole numbers that fit the scheduler's
+millisecond duration after unit conversion. Empty, invalid, non-positive, or
+overflowing submissions return HTTP 400. Clients using the older
+`interval_seconds` parameter remain supported when `interval_value` is absent.
+
+Validation errors retain entered schedule fields, including incomplete
+one-shot dates, clock text, hour notation, and unknown or empty timezones.
+Inactive schedule controls are disabled in server-rendered HTML so hidden
+required fields cannot block submission. JavaScript enables the selected
+panel and updates canonical `run_at` before HTMX serializes a preview or the
+form is submitted. The script is required for changing schedule types and
+combining one-shot date and time inputs.
+
 ## Examples
+
+[`examples/form_validation.nim`](examples/form_validation.nim) exercises the
+production editor routes with an in-memory database, demonstrating rejected
+cron/interval inputs and retained one-shot fields without launching commands:
+
+```bash
+nim c --out:build/examples/form_validation examples/form_validation.nim
+./build/examples/form_validation
+```
+
+![Schedule validation and retained editor input demonstration](assets/form-validation.gif)
+
+[Source recording](docs/recordings/form-validation.cast). Capture with
+Asciinema 3.2.1 at 80 columns × 12 rows, using the command in the recording
+header (copy the compiled example to `/tmp/metronome-web-form-validation-demo`).
+Render with Agg 1.9.0, `--text-font-family 'DejaVu Sans Mono' --font-size 18
+--line-height 1.4 --renderer swash --theme github-dark --idle-time-limit 1
+--last-frame-duration 2`.
 
 [`examples/persistence_safety.nim`](examples/persistence_safety.nim) demonstrates
 restart persistence, UTC failure counts, WAL, age and row-cap pruning, and
@@ -202,6 +241,26 @@ Ordinary HTML clients can instead submit the `csrf_token` form field with the
 session cookie.
 
 ## Development and documentation
+
+Schedule regressions in the runtime, HTTP, and UI suites cover field shifting,
+unsupported tokens, invalid intervals, error input preservation, and disabled
+controls. A separate browser suite uses the actual HTMX and app scripts to
+verify serialization on the first schedule switch and on one-shot changes,
+including 12-hour conversion, invalid clocks, and submission. It also checks
+native validation with app JavaScript disabled. Run it with Node.js and
+Chromium installed (`CHROMIUM` can specify the executable):
+
+```bash
+nimble testBrowser
+nim doc --outdir:build/docs src/runtime.nim
+nim doc --outdir:build/docs src/ui.nim
+```
+
+`validateCronFields()` checks and normalizes field boundaries before joining.
+`validateJob()` evaluates a schedule without launching commands. The
+`newJobPage(job, ..., submitted = ...)` and `editJobPage` renderers accept an
+optional table of raw schedule fields for validation-error pages; this table
+is presentation state and is never persisted.
 
 Database regressions cover exact UTC cutoffs, legacy upgrades, restart-safe
 seeding, retention on startup and writes, indexed history queries, shared

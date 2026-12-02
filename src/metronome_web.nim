@@ -1,4 +1,4 @@
-import std/[asyncdispatch, json, net, os, strutils]
+import std/[asyncdispatch, json, net, options, os, strutils, tables]
 
 import prologue
 import prologue/middlewares/staticfile
@@ -58,9 +58,10 @@ proc newJob(ctx: Context) {.async, gcsafe.} =
   resp htmlResponse(newJobPage(csrf = ctx.csrfToken()))
 
 proc intervalFromForm(ctx: Context): tuple[value, unit: string; seconds: int] =
-  let submittedValue = ctx.getFormParams("interval_value", "").strip()
-  result.value = if submittedValue.len > 0: submittedValue else:
-    ctx.getFormParams("interval_seconds", "60").strip()
+  # Only an absent modern field falls back to the legacy seconds parameter.
+  # An explicitly empty value must fail validation rather than become one.
+  result.value = ctx.getFormParams("interval_value",
+    ctx.getFormParams("interval_seconds", "60")).strip()
   result.unit = ctx.getFormParams("interval_unit", "seconds").strip().toLowerAscii()
   if result.unit notin ["seconds", "minutes", "hours", "days"]:
     result.unit = "seconds"
@@ -70,20 +71,35 @@ proc intervalFromForm(ctx: Context): tuple[value, unit: string; seconds: int] =
     of "hours": 3_600
     of "days": 86_400
     else: 1
-  let amount = max(1, result.value.parseIntOr(1))
-  let safeAmount = min(amount, high(int) div multiplier)
-  result.value = $safeAmount
-  result.seconds = safeAmount * multiplier
+  var amount: int
+  try:
+    amount = result.value.parseInt()
+  except ValueError:
+    raise newException(ValueError, "Interval value must be a positive whole number")
+  # Metronome measures cadence in milliseconds, so bound that multiplication
+  # too; a value that only fits in seconds can overflow during fireTime().
+  if amount <= 0 or amount > (high(int) div 1000) div multiplier:
+    raise newException(ValueError, "Interval value must be positive and fit in milliseconds")
+  result.value = $amount
+  result.seconds = amount * multiplier
 
-proc jobFromForm(ctx: Context; id: string; state: JobState; description: string): Job =
+proc submittedEditorFields(ctx: Context): Table[string, string] =
+  # Raw editor values are presentation state only, never persisted or trusted.
+  for name in ["minute", "hour", "dom", "month", "dow", "interval_value",
+      "interval_unit", "run_at", "run_date", "run_time", "run_at_timezone",
+      "time_notation"]:
+    let value = ctx.getFormParamsOption(name)
+    if value.isSome:
+      result[name] = value.get()
+
+proc jobFromForm(ctx: Context; id: string; state: JobState; description: string;
+    error: var string): Job =
   let
     schedulerType = ctx.getFormParams("scheduler_type", "cron")
     kind = parseJobKind(schedulerType)
-    interval = intervalFromForm(ctx)
   result = Job(
     id: id,
     kind: kind,
-    intervalSeconds: if kind == jkInterval: interval.seconds else: 0,
     asyncEnabled: ctx.getFormParams("async_enabled", "") == "true",
     throttleMs: max(0, ctx.getFormParams("throttle_ms", "0").parseIntOr()),
     state: state,
@@ -96,17 +112,22 @@ proc jobFromForm(ctx: Context; id: string; state: JobState; description: string)
 
   case result.kind
   of jkCron:
-    result.expression = [
-      ctx.getFormParams("minute", "*"),
-      ctx.getFormParams("hour", "*"),
-      ctx.getFormParams("dom", "*"),
-      ctx.getFormParams("month", "*"),
-      ctx.getFormParams("dow", "*")
-    ].join(" ")
+    let fields = [ctx.getFormParams("minute"), ctx.getFormParams("hour"),
+      ctx.getFormParams("dom"), ctx.getFormParams("month"), ctx.getFormParams("dow")]
+    result.expression = fields.join(" ")
+    try:
+      result.expression = validateCronFields(fields).join(" ")
+    except ValueError as exc:
+      if error.len == 0: error = exc.msg
   of jkTimer:
     result.expression = ctx.getFormParams("oncalendar", "*-*-* 02:00:00 UTC").strip()
   of jkInterval:
-    result.expression = "every " & interval.value & " " & interval.unit
+    try:
+      let interval = intervalFromForm(ctx)
+      result.intervalSeconds = interval.seconds
+      result.expression = "every " & interval.value & " " & interval.unit
+    except ValueError as exc:
+      if error.len == 0: error = exc.msg
   of jkOneShot:
     let runAt = ctx.getFormParams("run_at", defaultOneShotInput()).strip()
     let timezone = ctx.getFormParams(
@@ -136,7 +157,7 @@ proc createJob(ctx: Context) {.async, gcsafe.} =
     error = "A job with this identity already exists."
 
   let job = jobFromForm(
-    ctx, id, jsRunning, "Created from the Metronome Precision dashboard")
+    ctx, id, jsRunning, "Created from the Metronome Precision dashboard", error)
 
   if error.len == 0:
     error = executionConfigurationError(job)
@@ -148,7 +169,8 @@ proc createJob(ctx: Context) {.async, gcsafe.} =
       error = "Metronome rejected this schedule: " & exc.msg
 
   if error.len > 0:
-    resp htmlResponse(newJobPage(job, error, ctx.csrfToken()), Http400)
+    resp htmlResponse(newJobPage(job, error, ctx.csrfToken(),
+      ctx.submittedEditorFields()), Http400)
   else:
     insertJob(job)
     registerJob(job, startImmediately = true)
@@ -169,8 +191,10 @@ proc saveJobChanges(ctx: Context) {.async, gcsafe.} =
     return
 
   let existing = getJob(id)
-  var job = jobFromForm(ctx, id, runtimeState(existing), existing.description)
-  var error = executionConfigurationError(job)
+  var error = ""
+  var job = jobFromForm(ctx, id, runtimeState(existing), existing.description, error)
+  if error.len == 0:
+    error = executionConfigurationError(job)
   if error.len == 0:
     try:
       validateJob(job)
@@ -178,7 +202,8 @@ proc saveJobChanges(ctx: Context) {.async, gcsafe.} =
       error = "Metronome rejected this schedule: " & exc.msg
 
   if error.len > 0:
-    resp htmlResponse(editJobPage(job, error, ctx.csrfToken()), Http400)
+    resp htmlResponse(editJobPage(job, error, ctx.csrfToken(),
+      ctx.submittedEditorFields()), Http400)
   else:
     # Stopping is permanent for a beater, so saving explicitly creates a new
     # running revision. One-shots must pass the future-date check above first.

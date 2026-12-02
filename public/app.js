@@ -303,8 +303,11 @@
     if (element && chart) refreshSystemLoadChart(element, chart);
   }, 60_000);
 
-  document.addEventListener('input', refreshFormUi);
-  document.addEventListener('change', refreshFormUi);
+  // Capture before the event reaches HTMX's form listeners: HTMX serializes
+  // immediately on change, including which controls are enabled and run_at.
+  document.addEventListener('input', refreshFormUi, true);
+  document.addEventListener('change', refreshFormUi, true);
+  document.addEventListener('submit', refreshFormUi, true);
   document.addEventListener('htmx:afterSwap', refreshFormUi);
   document.addEventListener('DOMContentLoaded', refreshFormUi);
 })();

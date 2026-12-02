@@ -781,6 +781,18 @@ proc cronField(labelText, name: string; fieldValue = "*"): VNode =
 proc schedulePanelClass(active: bool): string =
   "schedule-panel" & (if active: " schedule-panel-active" else: "")
 
+proc disableInactiveScheduleControls(node: VNode; inactive = false) =
+  # Render real disabled attributes before JS/HTMX initializes, including hidden
+  # canonical values and preset buttons. Disabled required fields cannot block
+  # native submission and are excluded from form serialization.
+  let disabled = if node.getAttr("data_type_panel").len > 0:
+    not node.class.contains("schedule-panel-active") else: inactive
+  if disabled and node.kind in {VNodeKind.input, VNodeKind.select,
+      VNodeKind.textarea, VNodeKind.button}:
+    node.setAttr("disabled", "")
+  for child in node:
+    disableInactiveScheduleControls(child, disabled)
+
 proc intervalParts(seconds: int): tuple[value, unit: string] =
   let seconds = max(1, seconds)
   if seconds mod 86_400 == 0:
@@ -793,11 +805,12 @@ proc intervalParts(seconds: int): tuple[value, unit: string] =
     ($seconds, "seconds")
 
 proc oneShotParts(expression: string): tuple[value, timezone: string] =
-  let fields = expression.splitWhitespace()
-  if fields.len == 2 and 'T' in fields[0]:
-    (fields[0], fields[1])
-  else:
-    (defaultOneShotInput(), DefaultOneShotTimezone)
+  if expression.len == 0:
+    return (defaultOneShotInput(), DefaultOneShotTimezone)
+  # Preserve incomplete schedules for correction instead of replacing them
+  # with a fresh date/time and timezone after a validation error.
+  let fields = expression.split(' ', maxsplit = 1)
+  (fields[0], if fields.len == 2: fields[1] else: "")
 
 proc oneShotTimezoneOption(value, selectedTimezone: string): VNode =
   if value == selectedTimezone:
@@ -900,7 +913,8 @@ proc jobPreview*(name, schedulerType, minute, hour, dom, month, dow: string;
       asyncEnabled, throttle, intervalValue, intervalUnit, timerExpression,
       oneShotValue, oneShotTimezone, executionCommand, workingDirectory))
 
-proc jobEditorPage(job: Job; isEditing: bool; error = ""; csrf = ""): string =
+proc jobEditorPage(job: Job; isEditing: bool; error = ""; csrf = "";
+    submitted: Table[string, string] = default(Table[string, string])): string =
   let
     pageTitle = if isEditing: "Edit " & job.id else: "Create New Execution Job"
     restarting = isEditing and runtimeState(job) == jsStopped
@@ -916,15 +930,22 @@ proc jobEditorPage(job: Job; isEditing: bool; error = ""; csrf = ""): string =
     submitIcon = if isEditing: "save" else: "rocket_launch"
     schedulerType = $job.kind
     jobName = job.id
-    interval = intervalParts(if job.intervalSeconds > 0: job.intervalSeconds else: 60)
+    defaultInterval = intervalParts(if job.intervalSeconds > 0: job.intervalSeconds else: 60)
+    interval = (value: submitted.getOrDefault("interval_value", defaultInterval.value),
+      unit: submitted.getOrDefault("interval_unit", defaultInterval.unit))
     timerValue = if job.kind == jkTimer and job.expression.len > 0:
       job.expression
     else:
       "*-*-* 02:00:00 Europe/Amsterdam"
-    oneShot = oneShotParts(if job.kind == jkOneShot: job.expression else: "")
+    defaultOneShot = oneShotParts(if job.kind == jkOneShot: job.expression else: "")
+    oneShot = (value: submitted.getOrDefault("run_at", defaultOneShot.value),
+      timezone: submitted.getOrDefault("run_at_timezone", defaultOneShot.timezone))
     oneShotFields = oneShot.value.split('T')
-    oneShotDate = if oneShotFields.len == 2: oneShotFields[0] else: ""
-    oneShotClock = if oneShotFields.len == 2: oneShotFields[1] else: ""
+    oneShotDate = submitted.getOrDefault("run_date",
+      if oneShotFields.len == 2: oneShotFields[0] else: "")
+    oneShotClock = submitted.getOrDefault("run_time",
+      if oneShotFields.len == 2: oneShotFields[1] else: "")
+    oneShotNotation = submitted.getOrDefault("time_notation", "auto")
     oneShotTimezones = supportedOneShotTimezones()
 
   var cronValues = @["*", "*", "*", "*", "*"]
@@ -932,6 +953,8 @@ proc jobEditorPage(job: Job; isEditing: bool; error = ""; csrf = ""): string =
     let fields = job.expression.splitWhitespace()
     for index in 0 ..< min(fields.len, cronValues.len):
       cronValues[index] = fields[index]
+  for index, name in ["minute", "hour", "dom", "month", "dow"]:
+    cronValues[index] = submitted.getOrDefault(name, cronValues[index])
 
   let body = buildHtml(tdiv(class = "new-job-layout")):
     section(class = "new-job-form-pane"):
@@ -1069,18 +1092,17 @@ proc jobEditorPage(job: Job; isEditing: bool; error = ""; csrf = ""): string =
               span:
                 text "HOUR FORMAT"
               select(name = "time_notation", id = "one-shot-time-notation"):
-                option(value = "auto", selected = ""):
-                  text "Auto"
-                option(value = "24"):
-                  text "24-hour (23:15)"
-                option(value = "12"):
-                  text "12-hour (11:15 PM)"
+                intervalUnitOption("auto", "Auto", oneShotNotation)
+                intervalUnitOption("24", "24-hour (23:15)", oneShotNotation)
+                intervalUnitOption("12", "12-hour (11:15 PM)", oneShotNotation)
               small(id = "one-shot-time-mode-hint"):
                 text "Auto selects a convention from the timezone."
             label(class = "field-label"):
               span:
                 text "TIMEZONE"
               select(name = "run_at_timezone", id = "one-shot-timezone", required = ""):
+                if oneShot.timezone notin oneShotTimezones:
+                  oneShotTimezoneOption(oneShot.timezone, oneShot.timezone)
                 for timezone in oneShotTimezones:
                   oneShotTimezoneOption(timezone, oneShot.timezone)
           input(`type` = "hidden", name = "run_at", value = oneShot.value)
@@ -1169,16 +1191,21 @@ proc jobEditorPage(job: Job; isEditing: bool; error = ""; csrf = ""): string =
       button(class = "copy-button", `type` = "button", data_copy_target = "dsl-preview"):
         icon("content_copy")
         text "Copy DSL Snippet"
+  disableInactiveScheduleControls(body)
   document(pageTitle, "jobs", body, false)
 
 proc newJobPage*(error = ""; csrf = ""): string =
   jobEditorPage(Job(kind: jkCron, intervalSeconds: 60, asyncEnabled: true), false, error, csrf)
 
-proc newJobPage*(job: Job; error = ""; csrf = ""): string =
-  jobEditorPage(job, false, error, csrf)
+proc newJobPage*(job: Job; error = ""; csrf = "";
+    submitted: Table[string, string] = default(Table[string, string])): string =
+  ## Render an editor, optionally retaining raw schedule fields after HTTP 400.
+  jobEditorPage(job, false, error, csrf, submitted)
 
-proc editJobPage*(job: Job; error = ""; csrf = ""): string =
-  jobEditorPage(job, true, error, csrf)
+proc editJobPage*(job: Job; error = ""; csrf = "";
+    submitted: Table[string, string] = default(Table[string, string])): string =
+  ## Render a saved job or an invalid submission without discarding editor input.
+  jobEditorPage(job, true, error, csrf, submitted)
 
 const PlaygroundCode* = """import metronome, os
 

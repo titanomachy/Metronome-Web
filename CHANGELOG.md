@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Category 04 — Input validation and form / HTMX synchronization
+
+- Validate all five cron field boundaries before joining and require exactly
+  five stored fields. Evaluate fire times before persistence; reject unsupported
+  `?`/`W` tokens (including mixed lists), zero steps, and other unevaluable tokens
+  with HTTP 400 instead of allowing runtime failures.
+- Reject empty, invalid, non-positive, and overflowing interval values without
+  coercion or clamping. Retain the legacy seconds parameter when the modern
+  value is absent; validate only the selected schedule's inputs.
+- Preserve raw cron, interval, and one-shot fields on validation errors,
+  including date, clock text, notation, and unknown or empty timezones.
+- Render inactive schedule controls disabled, and synchronize panels and
+  canonical one-shot times before HTMX serialization and form submission.
+- Add runtime, HTTP, rendered UI, and Chromium/HTMX regressions, API docs,
+  and an in-memory validation example with a reproducible terminal GIF.
+
 ### Category 03 — SQLite persistence, timestamp accuracy, and retention
 
 - Use UTC ISO `T` timestamps for seeded runs and the exact 24-hour failure

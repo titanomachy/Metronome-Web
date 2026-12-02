@@ -1,0 +1,11 @@
+{"version":3,"term":{"cols":80,"rows":12},"timestamp":1796244811,"command":"sh -c 'printf \"\\033[?25l\"; exec /tmp/metronome-web-form-validation-demo'","title":"Metronome Web: schedule validation"}
+[0.003, "o", "\u001b[?25l"]
+[0.007, "o", "Metronome Web: editor validation (in-memory database)\r\n"]
+[0.400, "o", "1. Valid cron: */5 9 * * MON-FRI accepted.\r\n"]
+[0.402, "o", "2. Shifted or empty cron fields: HTTP 400, no job created.\r\n"]
+[0.400, "o", "3. Unsupported ? / W tokens: rejected before persistence.\r\n"]
+[0.406, "o", "4. Empty, zero, negative, and nonnumeric intervals: HTTP 400.\r\n"]
+[0.408, "o", "5. One-shot errors: date, clock, notation, and timezone retained.\r\n"]
+[0.406, "o", "6. Inactive required controls: disabled in server-rendered HTML.\r\n"]
+[0.400, "o", "Browser event ordering: verify with nimble testBrowser.\r\n"]
+[0.403, "x", "0"]

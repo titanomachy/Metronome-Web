@@ -285,6 +285,32 @@ suite "Metronome dashboard runtime":
     check predictedRuns(intervalJob, 2).len == 2
     check predictedRuns(timerJob, 2).len == 2
 
+  test "cron field boundaries reject blanks and embedded whitespace before joining":
+    for index in 0 ..< 5:
+      for invalid in ["", " ", "* *", "*\t*", "*\n*", "*\r*", "*\v*", "*\f*"]:
+        var fields = ["*", "*", "*", "*", "*"]
+        fields[index] = invalid
+        expect ValueError:
+          discard validateCronFields(fields)
+    check validateCronFields([" */5 ", "0-23", "1,15", "JAN", "MON-FRI"]) ==
+      ["*/5", "0-23", "1,15", "JAN", "MON-FRI"]
+
+  test "persisted cron expressions require exactly five unambiguous fields":
+    for expression in ["", "* * * *", "* * * * * *", "*  * * *",
+        "*\t* * * *", "* * * * * extra"]:
+      expect ValueError:
+        validateJob(Job(kind: jkCron, expression: expression))
+
+  test "cron validation evaluates parsed tokens before accepting a schedule":
+    for expression in ["0 0 ? * *", "0 0 15W * *", "0 0 * * ?",
+        "0 0 1,15W * *", "0 0 * * MON,?", "0 0 15w/2 * *",
+        "0 0 L/2 * *", "*/0 * * * *", "0 */0 * * *"]:
+      expect ValueError:
+        validateJob(Job(kind: jkCron, expression: expression))
+    for expression in ["*/5 * * * *", "0 9 1,15 * *", "0 9 * JAN MON-FRI",
+        "0 9 * * WED"]:
+      validateJob(Job(kind: jkCron, expression: expression))
+
   test "fire-time calculator advances every cron prediction":
     let predicted = predictedRuns(getJob("atick"), 5)
 

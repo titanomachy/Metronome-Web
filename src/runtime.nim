@@ -233,6 +233,26 @@ proc oneShotTime(job: Job): DateTime =
   except TimeParseError as exc:
     raise newException(ValueError, "Invalid one-shot date/time: " & exc.msg)
 
+proc validateCronFields*(fields: openArray[string]): array[5, string] =
+  ## Validate minute, hour, day of month, month, and day of week boundaries
+  ## before joining them. Surrounding whitespace is trimmed; empty fields and
+  ## embedded whitespace are rejected so a submitted field cannot shift columns.
+  const names = ["minute", "hour", "day of month", "month", "day of week"]
+  if fields.len != result.len:
+    raise newException(ValueError, "Cron schedules require exactly five fields")
+  for index, field in fields:
+    result[index] = field.strip()
+    if result[index].len == 0 or result[index].find(Whitespace) >= 0:
+      raise newException(ValueError,
+        "Cron " & names[index] & " must be nonempty and contain no whitespace")
+    # The evaluator silently skips unsupported members when mixed into a list
+    # with valid tokens; evaluating only the combined expression misses these.
+    for token in result[index].toLowerAscii().split({',', '/'}):
+      if '?' in token or (token.len > 1 and token[^1] == 'w' and
+          token[0 .. ^2].allCharsInSet(Digits)):
+        raise newException(ValueError,
+          "Cron " & names[index] & " contains a token Metronome cannot evaluate")
+
 proc buildBeater(job: Job): Beater =
   var owner: Beater
   let callback = proc(): Future[void] {.async, gcsafe.} =
@@ -249,19 +269,14 @@ proc buildBeater(job: Job): Beater =
       throttleNum = 1
     )
   of jkCron:
-    let fields = job.expression.splitWhitespace()
-    let minute = if fields.len > 0: fields[0] else: "*"
-    let hour = if fields.len > 1: fields[1] else: "*"
-    let dayOfMonth = if fields.len > 2: fields[2] else: "*"
-    let month = if fields.len > 3: fields[3] else: "*"
-    let dayOfWeek = if fields.len > 4: fields[4] else: "*"
+    let fields = validateCronFields(job.expression.split(' '))
     result = initBeater(
       newCron(
-        minute = minute,
-        hour = hour,
-        day_of_month = dayOfMonth,
-        month = month,
-        day_of_week = dayOfWeek
+        minute = fields[0],
+        hour = fields[1],
+        day_of_month = fields[2],
+        month = fields[3],
+        day_of_week = fields[4]
       ),
       callback,
       id = job.id
@@ -278,13 +293,21 @@ proc buildBeater(job: Job): Beater =
   of jsRunning: discard
 
 proc validateJob*(job: Job) {.gcsafe.} =
-  ## Parse the schedule through Metronome HEAD before it reaches persistence.
+  ## Parse and evaluate the schedule before persistence, without starting jobs.
+  ## Metronome parses some unsupported cron tokens (such as ? and W); translate
+  ## its evaluator's missing-value/arithmetic defects into a user-facing
+  ## ValueError (including parsed zero-step expressions).
   {.cast(gcsafe).}:
     if job.executionTimeoutMs notin 1..MaxCommandTimeoutMs:
       raise newException(ValueError, "Command timeout must be between 1 and 86400000 milliseconds")
     if job.kind == jkOneShot and oneShotTime(job).toTime <= now().toTime:
       raise newException(ValueError, "One-shot date/time must be in the future")
-    discard buildBeater(job)
+    let beater = buildBeater(job)
+    try:
+      if beater.fireTime(none(DateTime), now()).isNone:
+        raise newException(ValueError, "Schedule has no evaluable fire time")
+    except UnpackDefect, DivByZeroDefect, OverflowDefect:
+      raise newException(ValueError, "Schedule contains a token Metronome cannot evaluate")
 
 proc handleRuntimeError(fut: Future[void]) {.gcsafe.} =
   let message = if fut.failed: fut.readError().msg else: "Unknown scheduler error"

@@ -1,4 +1,5 @@
-import std/[asyncdispatch, net, options, os, strtabs, strutils, times, unittest, uri]
+import std/[asyncdispatch, htmlparser, net, options, os, sequtils, strtabs,
+  strutils, times, unittest, uri, xmltree]
 import prologue
 import prologue/mocking
 import cookiejar
@@ -160,6 +161,98 @@ suite "Dashboard CSRF policy on production routes":
         fields = [("name", "x"), ("execution_command", "")])
       check response.response.code == Http400
       check response.response.body.contains("value=\"" & session.token & "\"")
+
+  test "cron fields cannot shift columns on create or edit":
+    let original = getJob("tick")
+    let logCount = recentLogs(1000).len
+    for path in ["/jobs", "/jobs/tick"]:
+      for field in ["minute", "hour", "dom", "month", "dow"]:
+        for invalid in ["", " ", "* *", "*\t*", "*\n*"]:
+          var fields = @[("name", "invalid-cron"), ("scheduler_type", "cron"),
+            ("execution_command", "printf test")]
+          for name in ["minute", "hour", "dom", "month", "dow"]:
+            fields.add((name, if name == field: invalid else: "*"))
+          let response = app.request(HttpPost, path, session.cookie, session.token, fields)
+          check response.response.code == Http400
+          check response.response.body.contains("must be nonempty and contain no whitespace")
+          check response.response.body.contains(session.token)
+    check not jobExists("invalid-cron")
+    check getJob("tick").kind == original.kind
+    check getJob("tick").expression == original.expression
+    check recentLogs(1000).len == logCount
+
+  test "parsed but unsupported cron tokens return HTTP 400 without persistence":
+    for path in ["/jobs", "/jobs/tick"]:
+      for (dom, dow) in [("?", "*"), ("15W", "*"), ("*", "?"),
+          ("1,15W", "*"), ("*", "MON,?")]:
+        let response = app.request(HttpPost, path, session.cookie, session.token,
+          fields = [("name", "unsupported-cron"), ("scheduler_type", "cron"),
+            ("minute", "0"), ("hour", "0"), ("dom", dom), ("month", "*"),
+            ("dow", dow), ("execution_command", "printf test")])
+        check response.response.code == Http400
+        check response.response.body.contains("cannot evaluate")
+    check not jobExists("unsupported-cron")
+    check getJob("tick").kind == jkInterval
+    let zeroStep = app.request(HttpPost, "/jobs/tick", session.cookie, session.token,
+      fields = [("scheduler_type", "cron"), ("minute", "*/0"), ("hour", "*"),
+        ("dom", "*"), ("month", "*"), ("dow", "*"), ("execution_command", "printf test")])
+    check zeroStep.response.code == Http400
+
+  test "valid cron fields keep their positions and surrounding whitespace is trimmed":
+    let response = app.request(HttpPost, "/jobs", session.cookie, session.token,
+      fields = [("name", "valid-cron"), ("scheduler_type", "cron"),
+        ("minute", " 15 "), ("hour", " 8 "), ("dom", "1,15"),
+        ("month", "JAN"), ("dow", "MON-FRI"), ("execution_command", "printf test")])
+    check response.response.code == Http303
+    check getJob("valid-cron").expression == "15 8 1,15 JAN MON-FRI"
+
+  test "invalid intervals return HTTP 400 instead of silently coercing or clamping":
+    let original = getJob("tick")
+    for path in ["/jobs", "/jobs/tick"]:
+      for invalid in ["", "0", "-1", "abc", "1.5", "1 2",
+          "999999999999999999999999999999", $high(int)]:
+        let response = app.request(HttpPost, path, session.cookie, session.token,
+          fields = [("name", "invalid-interval"), ("scheduler_type", "interval"),
+            ("interval_value", invalid), ("interval_unit", "days"),
+            ("interval_seconds", "120"), ("execution_command", "printf test")])
+        check response.response.code == Http400
+        check response.response.body.contains("Interval value must be")
+        check response.response.body.contains(session.token)
+    check not jobExists("invalid-interval")
+    check getJob("tick").intervalSeconds == original.intervalSeconds
+    for unit in ["seconds", "minutes", "hours", "days"]:
+      check app.request(HttpPost, "/jobs/tick", session.cookie, session.token,
+        fields = [("scheduler_type", "interval"), ("interval_value", $high(int)),
+          ("interval_unit", unit), ("execution_command", "printf test")]).response.code == Http400
+
+  test "absent interval_value still accepts the legacy seconds parameter":
+    let response = app.request(HttpPost, "/jobs", session.cookie, session.token,
+      fields = [("name", "legacy-interval"), ("scheduler_type", "interval"),
+        ("interval_seconds", "3600"), ("execution_command", "printf test")])
+    check response.response.code == Http303
+    check getJob("legacy-interval").intervalSeconds == 3600
+
+  test "one-shot errors retain date time notation and unknown or blank timezones":
+    let original = getJob("tick")
+    for path in ["/jobs", "/jobs/tick"]:
+      for zone in ["Europe/Amsterdam", "Unknown/Zone", ""]:
+        let response = app.request(HttpPost, path, session.cookie, session.token,
+          fields = [("name", "invalid-one-shot"), ("scheduler_type", "one-shot"),
+            ("run_date", "2030-07-14"), ("run_time", "11:15 PM"),
+            ("time_notation", "12"), ("run_at", ""), ("run_at_timezone", zone),
+            ("execution_command", "printf test")])
+        check response.response.code == Http400
+        let page = parseHtml(response.response.body)
+        check page.findAll("input").anyIt(it.attr("name") == "run_date" and
+          it.attr("value") == "2030-07-14")
+        check page.findAll("input").anyIt(it.attr("name") == "run_time" and
+          it.attr("value") == "11:15 PM")
+        check page.findAll("option").anyIt(it.attr("value") == zone and
+          it.attrs.hasKey("selected"))
+        check page.findAll("option").anyIt(it.attr("value") == "12" and
+          it.attrs.hasKey("selected"))
+    check not jobExists("invalid-one-shot")
+    check getJob("tick").expression == original.expression
 
   test "job timeouts validate and persist through the production editor routes":
     for timeout in ["0", "-1", "86400001", "invalid", "9999999999999999999999"]:
