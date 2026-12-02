@@ -238,14 +238,11 @@ proc jobAction(ctx: Context) {.async, gcsafe.} =
     status.setAttr("hx-swap-oob", "outerHTML")
     resp htmlResponse($jobControls(job, ctx.csrfToken()) & $status)
 
-proc dashboardPartial(ctx: Context) {.async, gcsafe.} =
-  resp htmlResponse($dashboardContent())
-
 proc activityPartial(ctx: Context) {.async, gcsafe.} =
   resp htmlResponse($activityRows(ctx.getQueryParams("q", "").strip()))
 
 proc logsPartial(ctx: Context) {.async, gcsafe.} =
-  resp htmlResponse($logsPanel(ctx.getQueryParams("job", "")))
+  resp htmlResponse($logEntries(ctx.getQueryParams("job", "")))
 
 proc previewPartial(ctx: Context) {.async, gcsafe.} =
   let name = ctx.getQueryParams("name", "")
@@ -315,7 +312,6 @@ proc newDashboardApp*(): Prologue =
   app.addRoute("/jobs/{id}", jobDetail, HttpGet)
   app.addRoute("/jobs/{id}", saveJobChanges, HttpPost)
   app.addRoute("/jobs/{id}/action", jobAction, HttpPost)
-  app.addRoute("/partials/dashboard", dashboardPartial, HttpGet)
   app.addRoute("/partials/activity", activityPartial, HttpGet)
   app.addRoute("/partials/logs", logsPartial, HttpGet)
   app.addRoute("/partials/job-preview", previewPartial, HttpGet)

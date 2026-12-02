@@ -1,0 +1,12 @@
+{"version":3,"term":{"cols":80,"rows":12},"timestamp":1796245531,"command":"sh -c 'printf \"\\033[?25l\"; exec /tmp/metronome-web-dashboard-accuracy-demo'","title":"Metronome Web: dashboard accuracy"}
+[0.003, "o", "\u001b[?25l"]
+[0.003, "o", "Metronome Web: dashboard accuracy (in-memory database)\r\n"]
+[0.403, "o", "1. After 85 busy runs, the quiet job's FAILED result stays visible.\r\n"]
+[0.400, "o", "2. Never-run jobs show PENDING; no fabricated success.\r\n"]
+[0.402, "o", "3. STOPPED has its own inventory filter, separate from failures.\r\n"]
+[0.400, "o", "4. Resuming retains the latest PAUSED history result.\r\n"]
+[0.401, "o", "5. Stopped detail pages show an empty timeline.\r\n"]
+[0.400, "o", "6. Amsterdam 23:15 in summer -> forecast 21:15:00 UTC.\r\n"]
+[0.401, "o", "7. Four-second polling swaps entries; viewport and input stay mounted.\r\n"]
+[0.400, "o", "Run nimble testBrowser to verify focus, scrolling, and chart UTC.\r\n"]
+[0.400, "x", "0"]

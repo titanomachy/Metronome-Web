@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Category 05 — Dashboard, inventory, and job detail UI accuracy
+
+- Fetch each job's latest retained run for dashboard activity, preventing busy
+  jobs from hiding other jobs' history beyond the former 80-run window.
+- Display pending and stopped badges explicitly, separate stopped jobs from
+  failed inventory results, and preserve paused history after a job resumes.
+- Use explicit UTC for run times, logs, configuration updates, predicted dates,
+  and ECharts axes/tooltips, retaining schedule expressions' own timezones.
+- Hide future timelines for stopped jobs while retaining paused-job forecasts.
+- Poll only log entries every four seconds, keeping the terminal viewport and
+  command input mounted. Remove the unused `/partials/dashboard` route;
+  dashboard summary cards update on page reload.
+- Add rendered UI and focused HTTP regressions, real HTMX/ECharts browser
+  checks for repeated polling and UTC, and an in-memory rendering example
+  with a reproducible terminal GIF and generated UI API documentation.
+
 ### Category 04 — Input validation and form / HTMX synchronization
 
 - Validate all five cron field boundaries before joining and require exactly

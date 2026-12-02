@@ -20,6 +20,97 @@ suite "Metronome dashboard UI":
   teardown:
     removeTestDatabase()
 
+  test "dashboard keeps each job's latest run beyond the global activity window":
+    addRun("warm-cache", "failed", "Quiet job failed", "2026-01-02T03:04:05", 1)
+    for _ in 0 ..< 85:
+      addRun("tick", "success", "Busy job succeeded", timestamp(), 1)
+    let rows = parseHtml($activityRows(query = "warm-cache")).findAll("tr")
+    require rows.len == 1
+    check rows[0].innerText.contains("FAILED")
+    check rows[0].innerText.contains("03:04:05")
+
+  test "never-run jobs show pending results in dashboard and inventory":
+    insertJob(Job(id: "never-run", kind: jkInterval, intervalSeconds: 3600,
+      expression: "every 1 hours", state: jsRunning))
+    let activity = $activityRows(query = "never-run")
+    check activity.contains("PENDING")
+    check not activity.contains("SUCCESS")
+    check activity.contains("Never")
+    let inventory = jobsPage(query = "never-run")
+    let badges = parseHtml(inventory).findAll("span").filterIt(
+      it.attr("class").startsWith("inventory-result "))
+    require badges.len == 1
+    check badges[0].innerText.contains("Pending")
+    check not inventory.contains(">Success</span>")
+
+  test "stopped lifecycle stays distinct from a failed execution":
+    updateJobState("tick", jsStopped)
+    addRun("tick", "failed", "Failed before stop", timestamp(), 1)
+    addRun("warm-cache", "timeout", "Command timed out", timestamp(), 1)
+    let activity = $activityRows(query = "tick")
+    check activity.contains("STOPPED")
+    check not activity.contains(">FAILED</span>")
+    let failed = jobsPage(statusFilter = "failed")
+    check failed.contains(">warm-cache</a>")
+    check not failed.contains(">tick</a>")
+    let stopped = jobsPage(statusFilter = "stopped")
+    check stopped.contains(">tick</a>")
+    check not stopped.contains(">warm-cache</a>")
+    check stopped.contains("inventory-row-stopped")
+    check stopped.contains("status=stopped")
+
+  test "resuming a job does not turn its paused history row into success":
+    updateJobState("index-sweep", jsRunning)
+    addRun("index-sweep", "paused", "Seeded paused history", timestamp(), 0)
+    check ($activityRows(query = "index-sweep")).contains("PAUSED")
+    let inventory = jobsPage(query = "index-sweep", statusFilter = "running")
+    check inventory.contains(">index-sweep</a>")
+    check inventory.contains("Paused")
+    check not inventory.contains(">Success</span>")
+
+  test "stopped detail hides predictions while paused jobs retain schedule forecasts":
+    var job = getJob("tick")
+    job.state = jsStopped
+    let stopped = jobPage(job)
+    check stopped.contains("No future runs while this job is stopped.")
+    check not stopped.contains("timeline-item")
+    job.state = jsPaused
+    check jobPage(job).contains("timeline-item timeline-active")
+
+  test "stored timestamps and timezone-aware forecasts display explicit UTC":
+    addRun("tick", "success", "Run at a known UTC time", "2030-01-02T03:04:05", 1)
+    check ($activityRows(query = "tick")).contains("03:04:05 UTC")
+    let log = recentLogs(1)[0]
+    check ($logsPanel()).contains(log.createdAt[11..18] & " UTC")
+    var job = getJob("tick")
+    job.kind = jkOneShot
+    job.expression = "2030-01-14T00:15 Europe/Amsterdam"
+    job.updatedAt = "2030-01-02T03:04:05"
+    let detail = jobPage(job)
+    check detail.contains("Last Config Update: 2030-01-02 03:04:05 UTC")
+    check detail.contains("23:15:00 UTC")
+    check detail.contains("Jan 13")
+    job.expression = "2030-07-14T23:15 Europe/Amsterdam"
+    check jobPage(job).contains("21:15:00 UTC")
+    check dashboardPage().contains("SYSTEM LOAD (6H, UTC)")
+
+  test "only log entries poll and the terminal viewport and input stay outside the swap":
+    for jobId in ["", "tick"]:
+      let panel = parseHtml("<div>" & $logsPanel(jobId) & "</div>")
+      let section = panel.findAll("section")[0]
+      check section.attr("hx-get") == ""
+      let polls = section.findAll("div").filterIt(it.attr("hx-get").len > 0)
+      require polls.len == 1
+      let poll = polls[0]
+      check poll.attr("id") == (if jobId.len == 0: "runtime-log-entries" else: "job-log-entries")
+      check poll.attr("hx-trigger") == "every 4s"
+      check poll.findAll("input").len == 0
+      let viewport = section.findAll("div").filterIt(it.attr("class") == "terminal-content")
+      require viewport.len == 1
+      check viewport[0].attr("hx-get") == ""
+      check viewport[0].findAll("div").anyIt(it == poll)
+      check ($logsPanel(jobId, polling = false)).contains("hx-get") == false
+
   test "jobs inventory renders and filters persisted jobs":
     let inventory = jobsPage()
     check inventory.contains("Jobs Inventory")

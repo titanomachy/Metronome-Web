@@ -78,6 +78,29 @@ suite "Dashboard CSRF policy on production routes":
     waitFor stopRuntime()
     removeDatabase()
 
+  test "log polling returns only scoped entries and the unused dashboard route is gone":
+    addLog("tick", "info", "Tick-only polling marker")
+    addLog("warm-cache", "info", "Other job polling marker")
+    let response = app.request(HttpGet, "/partials/logs?job=tick")
+    check response.response.code == Http200
+    check response.response.body.contains("id=\"job-log-entries\"")
+    check response.response.body.contains("Tick-only polling marker")
+    check not response.response.body.contains("Other job polling marker")
+    check not response.response.body.contains("<section")
+    check not response.response.body.contains("<input")
+    check app.request(HttpGet, "/partials/dashboard").response.code == Http404
+
+  test "dashboard next-run clocks use UTC regardless of the scheduler timezone":
+    var job = getJob("tick")
+    job.kind = jkOneShot
+    job.expression = "2030-07-14T23:15 Europe/Amsterdam"
+    updateJob(job)
+    replaceJob(job)
+    waitFor sleepAsync(10)
+    let response = app.request(HttpGet, "/partials/activity?q=tick")
+    check response.response.code == Http200
+    check response.response.body.contains("21:15:00 UTC")
+
   test "every mutation rejects missing tokens before changing jobs or history":
     let jobCount = listJobs().len
     let logCount = recentLogs(1000).len

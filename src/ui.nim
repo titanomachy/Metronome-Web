@@ -25,8 +25,9 @@ proc icon(name: string; className = "material-symbols-outlined"): VNode =
 proc statusDot(className = "dot dot-running"): VNode =
   buildHtml(span(class = className))
 
-proc timeOnly(value: string): string =
-  if value.len >= 8: value[^8 .. ^1] else: "--:--:--"
+proc utcTimeOnly(value: string): string =
+  # Persisted timestamps are already UTC, without an offset suffix.
+  if value.len >= 19: value[11 .. 18] & " UTC" else: "--:--:--"
 
 proc formatDuration(milliseconds: float): string =
   if milliseconds >= 60_000:
@@ -55,7 +56,7 @@ proc stateClass(state: JobState): string =
   case state
   of jsRunning: "status-pill status-running"
   of jsPaused: "status-pill status-paused"
-  of jsStopped: "status-pill status-failed"
+  of jsStopped: "status-pill status-stopped"
 
 proc navItem(label, iconName, href, active: string): VNode =
   let activeClass = if active == label.toLowerAscii(): " nav-item-active" else: ""
@@ -185,10 +186,12 @@ proc summaryCard(label, value, caption, iconName, tone: string): VNode =
 
 proc resultTone(status: string): tuple[className, iconName, label: string] =
   case status
+  of "success": ("result-success", "check_circle", "SUCCESS")
   of "failed", "timeout": ("result-failed", "error", status.toUpperAscii())
   of "paused": ("result-paused", "pause_circle", "PAUSED")
   of "cancelled": ("result-paused", "stop_circle", "CANCELLED")
-  else: ("result-success", "check_circle", "SUCCESS")
+  of "stopped": ("result-stopped", "stop_circle", "STOPPED")
+  else: ("result-pending", "schedule", "PENDING")
 
 proc latestByJob(runs: seq[Run]): Table[string, Run] =
   result = initTable[string, Run]()
@@ -199,15 +202,17 @@ proc latestByJob(runs: seq[Run]): Table[string, Run] =
 proc displayNextRun(job: Job): string =
   let candidate = runtime.nextRun(job.id)
   if candidate.isSome:
-    candidate.get().format("HH:mm:ss")
-  elif runtimeState(job) == jsPaused:
+    candidate.get().utc.format("HH:mm:ss") & " UTC"
+  elif runtimeState(job) in {jsPaused, jsStopped}:
     "--"
   else:
     "Pending"
 
 proc activityRows*(query = ""): VNode =
+  ## Show each job's latest retained execution, independently of other jobs'
+  ## run frequency. Paused/stopped lifecycle state overrides the result badge.
   let jobs = listJobs(query)
-  let latest = latestByJob(recentRuns(80))
+  let latest = latestByJob(latestRuns())
   result = buildHtml(tbody(id = "activity-body")):
     if jobs.len == 0:
       tr:
@@ -216,7 +221,7 @@ proc activityRows*(query = ""): VNode =
     for job in jobs:
       let run = if latest.hasKey(job.id): latest[job.id] else: Run(status: "pending")
       let state = runtimeState(job)
-      let shownStatus = if state == jsPaused: "paused" elif state == jsStopped: "failed" else: run.status
+      let shownStatus = if state == jsPaused: "paused" elif state == jsStopped: "stopped" else: run.status
       let tone = resultTone(shownStatus)
       tr:
         td:
@@ -226,7 +231,7 @@ proc activityRows*(query = ""): VNode =
           span(class = "kind-badge"):
             text job.kind.kindLabel()
         td(class = "mono muted"):
-          text (if run.startedAt.len > 0: timeOnly(run.startedAt) else: "Never")
+          text (if run.startedAt.len > 0: utcTimeOnly(run.startedAt) else: "Never")
         td:
           tdiv(class = "result " & tone.className):
             icon(tone.iconName)
@@ -264,14 +269,30 @@ proc logLine(entry: LogEntry): VNode =
   let className = if entry.level == "error": "log-line log-error" elif entry.level == "warn": "log-line log-warn" else: "log-line"
   buildHtml(p(class = className)):
     span(class = "log-time"):
-      text "[" & timeOnly(entry.createdAt) & "]"
+      text "[" & utcTimeOnly(entry.createdAt) & "]"
     text " "
     span(class = "log-level"):
       text level & ":"
     text " " & entry.message
 
-proc logsPanel*(jobId = ""; polling = true): VNode =
+proc logEntries*(jobId = ""; polling = true): VNode =
+  ## Pollable entries fragment. Its parent terminal viewport and command input
+  ## must remain mounted so refreshes preserve scrolling, focus, and typed text.
   let entries = recentLogs(12, jobId)
+  result = buildHtml(tdiv(class = "log-entries",
+      id = if jobId.len > 0: "job-log-entries" else: "runtime-log-entries")):
+    for i in countdown(entries.high, 0):
+      logLine(entries[i])
+    p(class = "listening"):
+      text "Listening for events..."
+  if polling:
+    discard result.setAttrs({
+      "hx-get": if jobId.len > 0: "/partials/logs?job=" & encodeUrl(jobId) else: "/partials/logs",
+      "hx-trigger": "every 4s",
+      "hx-swap": "outerHTML"
+    })
+
+proc logsPanel*(jobId = ""; polling = true): VNode =
   result = buildHtml(section(class = "terminal-panel", id = if jobId.len > 0: "job-terminal" else: "runtime-logs")):
     tdiv(class = "terminal-header"):
       tdiv(class = "window-dots"):
@@ -284,21 +305,12 @@ proc logsPanel*(jobId = ""; polling = true): VNode =
         icon("settings_ethernet")
         icon("download")
     tdiv(class = "terminal-content"):
-      for i in countdown(entries.high, 0):
-        logLine(entries[i])
-      p(class = "listening"):
-        text "Listening for events..."
+      logEntries(jobId, polling)
     if jobId.len == 0:
       tdiv(class = "terminal-command"):
         span:
           text "$"
         input(placeholder = "Run metronome-ctl command...")
-  if polling:
-    discard result.setAttrs({
-      "hx-get": if jobId.len > 0: "/partials/logs?job=" & jobId else: "/partials/logs",
-      "hx-trigger": "every 4s",
-      "hx-swap": "outerHTML"
-    })
 
 proc heightBar(height: int; suffix: string): VNode =
   result = tree(VNodeKind.span)
@@ -309,7 +321,7 @@ proc loadChart(): VNode =
     tdiv(class = "load-card-header"):
       tdiv:
         p(class = "eyebrow"):
-          text "SYSTEM LOAD (6H)"
+          text "SYSTEM LOAD (6H, UTC)"
         p(class = "load-card-caption"):
           text "Host load average"
       tdiv(class = "load-current"):
@@ -398,7 +410,7 @@ proc jobKindName(kind: JobKind): string =
 proc inventoryCategory(job: Job; latest: Table[string, Run]): string =
   case runtimeState(job)
   of jsPaused: "paused"
-  of jsStopped: "failed"
+  of jsStopped: "stopped"
   of jsRunning:
     if latest.hasKey(job.id) and latest[job.id].status in ["failed", "timeout"]:
       "failed"
@@ -411,18 +423,22 @@ proc inventoryResult(job: Job; latest: Table[string, Run]): tuple[
   of jsPaused:
     ("inventory-result-paused", "pause_circle", "Paused")
   of jsStopped:
-    ("inventory-result-failed", "stop_circle", "Stopped")
+    ("inventory-result-neutral", "stop_circle", "Stopped")
   of jsRunning:
     if not latest.hasKey(job.id):
-      ("inventory-result-success", "check_circle", "Active")
+      ("inventory-result-neutral", "schedule", "Pending")
     else:
       case latest[job.id].status
+      of "success":
+        ("inventory-result-success", "check_circle", "Success")
       of "failed", "timeout":
         ("inventory-result-failed", "error", latest[job.id].status.capitalizeAscii())
       of "cancelled":
         ("inventory-result-paused", "stop_circle", "Cancelled")
+      of "paused":
+        ("inventory-result-paused", "pause_circle", "Paused")
       else:
-        ("inventory-result-success", "check_circle", "Success")
+        ("inventory-result-neutral", "schedule", "Pending")
 
 proc displayInventoryNextRun(job: Job): string =
   let candidate = runtime.nextRun(job.id)
@@ -456,6 +472,7 @@ proc statusFilters(query, selectedStatus, selectedKind: string): VNode =
     statusFilterLink("All", "all", query, selectedStatus, selectedKind)
     statusFilterLink("Running", "running", query, selectedStatus, selectedKind)
     statusFilterLink("Paused", "paused", query, selectedStatus, selectedKind)
+    statusFilterLink("Stopped", "stopped", query, selectedStatus, selectedKind)
     statusFilterLink("Failed", "failed", query, selectedStatus, selectedKind)
   result.setAttr("aria-label", "Filter jobs by status")
 
@@ -503,7 +520,9 @@ proc inventoryActions(job: Job; csrf: string): VNode =
 
 proc jobsInventory*(query = ""; statusFilter = "all"; kindFilter = "all";
     requestedPage = 1; csrf = ""): VNode =
-  let selectedStatus = if statusFilter in ["running", "paused", "failed"]:
+  ## Filter by running, paused, stopped, or failed (latest failure/timeout on a
+  ## running job). A missing or unrecognized result is pending, never success.
+  let selectedStatus = if statusFilter in ["running", "paused", "stopped", "failed"]:
       statusFilter else: "all"
   let selectedKind = if kindFilter in ["cron", "interval", "timer", "one-shot"]:
       kindFilter else: "all"
@@ -641,11 +660,14 @@ proc jobControls*(job: Job; csrf = ""): VNode =
 proc jobStatus*(job: Job): VNode =
   let state = runtimeState(job)
   result = buildHtml(span(class = stateClass(state), id = "job-status")):
-    statusDot(if state == jsRunning: "dot dot-running" elif state == jsPaused: "dot dot-paused" else: "dot dot-failed")
+    statusDot(if state == jsRunning: "dot dot-running" elif state == jsPaused: "dot dot-paused" else: "dot dot-stopped")
     text stateLabel(state)
 
 proc predictedTimeline(job: Job): VNode =
-  let times = predictedRuns(job, 5)
+  # predictedRuns is also an editor calculator, where hypothetical schedules
+  # remain useful. Only the live detail view suppresses stopped-job forecasts.
+  let stopped = runtimeState(job) == jsStopped
+  let times = if stopped: newSeq[DateTime]() else: predictedRuns(job, 5)
   result = buildHtml(section(class = "panel timeline-card")):
     p(class = "eyebrow"):
       text "NEXT 5 PREDICTED RUN TIMES (FIRE TIME CALCULATOR)"
@@ -655,12 +677,13 @@ proc predictedTimeline(job: Job): VNode =
           tdiv(class = "timeline-icon"):
             icon("schedule")
           span:
-            text (if index == 0: "Next run" else: value.format("MMM dd"))
+            text (if index == 0: "Next run · " else: "") & value.utc.format("MMM dd")
           strong:
-            text value.format("HH:mm:ss")
+            text value.utc.format("HH:mm:ss") & " UTC"
       if times.len == 0:
         p(class = "empty-state"):
-          text "No future runs while this job is stopped."
+          text (if stopped: "No future runs while this job is stopped."
+            else: "No future runs for this schedule.")
 
 proc configCard(job: Job): VNode =
   let scheduleLabel = case job.kind
@@ -709,7 +732,8 @@ proc configCard(job: Job): VNode =
             job.workingDirectory else: "Application working directory")
     tdiv(class = "config-updated"):
       span:
-        text "Last Config Update: " & job.updatedAt.replace("T", " ")
+        text "Last Config Update: " & (if job.updatedAt.len > 0:
+          job.updatedAt.replace("T", " ") & " UTC" else: "--")
       a(class = "edit-link", href = "/jobs/" & job.id & "/edit", title = "Edit job configuration"):
         icon("edit")
 

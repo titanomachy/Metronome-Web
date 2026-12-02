@@ -1,0 +1,60 @@
+// Real HTMX polling and ECharts in Chromium; only Node standard-library imports.
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { promisify } from 'node:util';
+
+const execute = promisify(execFile);
+const paths = ['/', '/logs', '/jobs/tick', '/partials/logs', '/partials/logs?job=tick'];
+const pages = Object.fromEntries(await Promise.all(paths.map(async (path) =>
+  [path, (await execute('./build/tests/dashboard_fixture', [path])).stdout])));
+const scripts = Object.fromEntries(await Promise.all(Object.entries({
+  '/app.js': 'public/app.js',
+  '/htmx.min.js': 'node_modules/htmx.org/dist/htmx.min.js',
+  '/echarts.min.js': 'node_modules/echarts/dist/echarts.min.js',
+  '/browser-checks.js': 'tests/dashboard_browser_checks.js',
+}).map(async ([url, file]) => [url, await readFile(file)])));
+const server = createServer((request, response) => {
+  if (scripts[request.url]) {
+    response.setHeader('Content-Type', 'text/javascript');
+    response.end(scripts[request.url]);
+  } else if (request.url === '/api/system-load') {
+    response.setHeader('Content-Type', 'application/json');
+    response.end(JSON.stringify({ windowHours: 6, cpuCount: 4, samples: [{
+      time: new Date().toISOString(), oneMinute: 0.1, fiveMinutes: 0.2, fifteenMinutes: 0.3,
+    }] }));
+  } else if (request.url.startsWith('/partials/')) {
+    response.setHeader('Content-Type', 'text/html');
+    response.end(pages[request.url]);
+  } else if (pages[request.url]) {
+    // Keep tests offline, with enough log height for a meaningful scroll check.
+    response.setHeader('Content-Type', 'text/html');
+    response.end(pages[request.url].replace(/<link\b[^>]*>/g, '').replace('</head>',
+      '<style>.log-line{height:30px;margin:0}#system-load-chart{width:500px;height:200px}</style>' +
+      '<script defer src="/browser-checks.js"></script></head>'));
+  } else {
+    response.writeHead(404).end();
+  }
+});
+await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+const profile = await mkdtemp(join(tmpdir(), 'metronome-dashboard-browser-'));
+try {
+  for (const path of ['/', '/logs', '/jobs/tick']) {
+    const { stdout } = await execute(process.env.CHROMIUM || 'chromium', [
+      '--headless', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage',
+      '--no-first-run', '--no-default-browser-check', `--user-data-dir=${profile}`,
+      '--dump-dom', '--virtual-time-budget=12000',
+      `http://127.0.0.1:${server.address().port}${path}`,
+    ], { env: { ...process.env, TZ: 'Pacific/Honolulu' }, timeout: 25000,
+      maxBuffer: 2 * 1024 * 1024 });
+    const result = stdout.match(/<pre id="browser-test-result">([\s\S]*?)<\/pre>/)?.[1];
+    assert.equal(result, 'PASS', `Browser scenario ${path}: ${result || 'no result'}`);
+    console.log(`PASS browser dashboard ${path} (two polls, non-UTC timezone)`);
+  }
+} finally {
+  await new Promise((resolve) => server.close(resolve));
+  await rm(profile, { recursive: true, force: true });
+}

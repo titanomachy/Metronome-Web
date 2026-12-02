@@ -28,3 +28,5 @@ task test, "Run the persistence, scheduler runtime, and UI tests":
 task testBrowser, "Verify editor serialization with real HTMX in headless Chromium":
   exec "nimble c --out:build/tests/editor_fixture tests/editor_fixture.nim"
   exec "node tests/test_form_browser.mjs"
+  exec "nimble c --out:build/tests/dashboard_fixture tests/dashboard_fixture.nim"
+  exec "node tests/test_dashboard_browser.mjs"

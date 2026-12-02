@@ -150,6 +150,23 @@ with the actual client protocol. Origin checks use the scheme, hostname, and
 effective port; forwarded host headers are ignored. CSRF protection does not
 provide authentication: retain the localhost/access-control restrictions above.
 
+## Dashboard status and timestamps
+
+Recent Job Activity uses the latest retained run for every job, so frequent runs
+from one job cannot hide another job's history. Never-run jobs show **Pending**;
+paused and stopped jobs show their lifecycle state. The inventory has a separate
+**Stopped** filter; **Failed** selects running jobs whose latest result is a
+failure or timeout. Resuming a job preserves a latest **Paused** history result.
+
+Run times, logs, configuration updates, forecasts, and chart axes/tooltips use
+explicit **UTC**, regardless of server, browser, or schedule timezone. Schedule
+expressions keep their configured timezone. Stopped detail pages have no future
+timeline; paused pages retain hypothetical schedule forecasts.
+
+Logs refresh their entries every four seconds, preserving the terminal's scroll
+position and any focused command input. Dashboard summary cards are snapshots;
+reload the page to update counts and the next-fire countdown.
+
 ## Schedule validation
 
 Cron inputs represent five separate fields: minute, hour, day of month, month,
@@ -172,6 +189,24 @@ form is submitted. The script is required for changing schedule types and
 combining one-shot date and time inputs.
 
 ## Examples
+
+[`examples/dashboard_accuracy.nim`](examples/dashboard_accuracy.nim) demonstrates
+per-job history, pending/stopped badges, inventory filters, UTC forecasts, and
+the polling fragment with an in-memory database, without launching commands:
+
+```bash
+nim c --out:build/examples/dashboard_accuracy examples/dashboard_accuracy.nim
+./build/examples/dashboard_accuracy
+```
+
+![Dashboard status, history, and UTC rendering demonstration](assets/dashboard-accuracy.gif)
+
+[Source recording](docs/recordings/dashboard-accuracy.cast). Capture with
+Asciinema 3.2.1 at 80 columns × 12 rows, using the command in the recording
+header (copy the compiled example to `/tmp/metronome-web-dashboard-accuracy-demo`).
+Render with Agg 1.9.0, `--text-font-family 'DejaVu Sans Mono' --font-size 18
+--line-height 1.4 --renderer swash --theme github-dark --idle-time-limit 1
+--last-frame-duration 2`.
 
 [`examples/form_validation.nim`](examples/form_validation.nim) exercises the
 production editor routes with an in-memory database, demonstrating rejected
@@ -241,6 +276,14 @@ Ordinary HTML clients can instead submit the `csrf_token` form field with the
 session cookie.
 
 ## Development and documentation
+
+UI regressions cover per-job history beyond 80 busy executions, pending/stopped
+badges and filters, paused history after resume, UTC dates across daylight-saving
+offsets, and stopped timelines. HTTP tests cover the entries-only log response
+and UTC next-run clocks. The browser suite also runs two real HTMX polling cycles
+on the dashboard, logs, and detail pages to check scroll, input focus, text, and
+selection preservation. ECharts axis and tooltip formatters are checked in a
+browser using a non-UTC timezone.
 
 Schedule regressions in the runtime, HTTP, and UI suites cover field shifting,
 unsupported tokens, invalid intervals, error input preservation, and disabled

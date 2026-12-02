@@ -1,7 +1,9 @@
 (() => {
   const systemLoadCharts = new WeakMap();
   const loadColors = ['#00f5ff', '#00ff9d', '#ffcc00'];
-  const timeFormatter = new Intl.DateTimeFormat(undefined, {
+  const timeFormatter = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'UTC',
+    hour12: false,
     hour: '2-digit',
     minute: '2-digit',
   });
@@ -96,6 +98,7 @@
     const windowStart = now - (payload.windowHours || 6) * 60 * 60 * 1000;
 
     return {
+      useUTC: true,
       animationDuration: 350,
       backgroundColor: 'transparent',
       color: loadColors,
@@ -126,6 +129,11 @@
         max: now,
         boundaryGap: false,
         splitNumber: 3,
+        axisPointer: {
+          label: {
+            formatter: ({ value }) => `${new Date(value).toISOString().slice(0, 19).replace('T', ' ')} UTC`,
+          },
+        },
         axisLine: { lineStyle: { color: '#2e3637' } },
         axisTick: { show: false },
         axisLabel: {
@@ -133,7 +141,7 @@
           fontFamily: 'JetBrains Mono',
           fontSize: 9,
           hideOverlap: true,
-          formatter: (value) => timeFormatter.format(value),
+          formatter: (value) => `${timeFormatter.format(value)} UTC`,
         },
         splitLine: { show: false },
       },

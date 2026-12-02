@@ -376,7 +376,7 @@ proc recentRuns*(limit = 10; jobId = ""): seq[Run] =
 proc latestRuns*(): seq[Run] =
   ## Return the most recent persisted execution for every job. Keeping this as
   ## one query avoids both an N+1 lookup and high-frequency jobs hiding older
-  ## jobs from inventory status calculations.
+  ## jobs from dashboard and inventory status calculations.
   let db = databaseConnection()
   for row in db.fastRows(sql"""
     SELECT r.id, r.job_id, r.started_at, r.completed_at, r.status,
