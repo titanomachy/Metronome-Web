@@ -187,6 +187,7 @@ proc resultTone(status: string): tuple[className, iconName, label: string] =
   case status
   of "failed", "timeout": ("result-failed", "error", status.toUpperAscii())
   of "paused": ("result-paused", "pause_circle", "PAUSED")
+  of "cancelled": ("result-paused", "stop_circle", "CANCELLED")
   else: ("result-success", "check_circle", "SUCCESS")
 
 proc latestByJob(runs: seq[Run]): Table[string, Run] =
@@ -418,6 +419,8 @@ proc inventoryResult(job: Job; latest: Table[string, Run]): tuple[
       case latest[job.id].status
       of "failed", "timeout":
         ("inventory-result-failed", "error", latest[job.id].status.capitalizeAscii())
+      of "cancelled":
+        ("inventory-result-paused", "stop_circle", "Cancelled")
       else:
         ("inventory-result-success", "check_circle", "Success")
 
@@ -629,11 +632,11 @@ proc jobControls*(job: Job; csrf = ""): VNode =
     elif state == jsRunning:
       actionButton("Pause", "pause", "pause", job.id, "control-button control-pause")
     if state != jsStopped:
-      actionButton("Stop", "stop", "stop", job.id, "control-button control-stop", "Stop this job permanently?")
+      actionButton("Stop", "stop", "stop", job.id, "control-button control-stop", "Stop this job and cancel active commands?")
       actionButton("Trigger Now", "bolt", "trigger", job.id, "primary-button trigger-button")
     else:
       span(class = "stopped-note"):
-        text "This job has been stopped permanently."
+        text "Stopped. Edit and save to restart this job."
 
 proc jobStatus*(job: Job): VNode =
   let state = runtimeState(job)
@@ -681,7 +684,15 @@ proc configCard(job: Job): VNode =
       dt:
         text "EXECUTION MODE"
       dd:
-        text (if job.asyncEnabled: "Async event loop" else: "Worker thread")
+        text "Nonblocking child process; one run per job at a time"
+      dt:
+        text "PRE-RUN DELAY"
+      dd:
+        text $job.throttleMs & "ms"
+      dt:
+        text "COMMAND TIMEOUT"
+      dd:
+        text $job.executionTimeoutMs & "ms"
       dt:
         text "PROGRAM / COMMAND"
       dd:
@@ -874,7 +885,7 @@ proc dslMarkup(name, schedulerType, minute, hour, dom, month, dow: string;
     "\"</span>)\n" &
     "    <span class=\"syntax-keyword\">if</span> execution.exitCode != 0:\n" &
     "      <span class=\"syntax-keyword\">raise</span> newException(OSError, execution.output)\n\n" &
-    "<span class=\"syntax-comment\"># throttle: " & $throttle & "ms</span>"
+    "<span class=\"syntax-comment\"># Dashboard pre-run delay: " & $throttle & "ms; async is a DSL preview setting.</span>"
 
 proc jobPreview*(name, schedulerType, minute, hour, dom, month, dow: string;
     asyncEnabled: bool; throttle: int; intervalValue = "60";
@@ -892,13 +903,16 @@ proc jobPreview*(name, schedulerType, minute, hour, dom, month, dow: string;
 proc jobEditorPage(job: Job; isEditing: bool; error = ""; csrf = ""): string =
   let
     pageTitle = if isEditing: "Edit " & job.id else: "Create New Execution Job"
-    pageIntro = if isEditing:
+    restarting = isEditing and runtimeState(job) == jsStopped
+    pageIntro = if restarting:
+      "Saving restarts this stopped job with the updated schedule. For a one-shot, choose a future date and time."
+    elif isEditing:
       "Update this job's schedule and execution settings. Changes are applied to the live scheduler immediately."
     else:
       "Configure schedule parameters and execution context for your high-performance microservice tasks."
     formAction = if isEditing: "/jobs/" & job.id else: "/jobs"
     cancelHref = if isEditing: "/jobs/" & job.id else: "/"
-    submitLabel = if isEditing: "SAVE CHANGES" else: "DEPLOY JOB"
+    submitLabel = if restarting: "SAVE AND RESTART" elif isEditing: "SAVE CHANGES" else: "DEPLOY JOB"
     submitIcon = if isEditing: "save" else: "rocket_launch"
     schedulerType = $job.kind
     jobName = job.id
@@ -1095,6 +1109,14 @@ proc jobEditorPage(job: Job; isEditing: bool; error = ""; csrf = ""): string =
               text "Runs through the server's system shell. stdout, stderr, and the exit status are recorded with the job run."
           label(class = "field-label"):
             span:
+              text "COMMAND TIMEOUT (MS)"
+            input(`type` = "number", name = "execution_timeout_ms",
+              value = $job.executionTimeoutMs, min = "1", max = $MaxCommandTimeoutMs,
+              required = "")
+            small:
+              text "Default 60000ms. A timeout terminates the command and its process group; cancellation allows 200ms before a forced kill."
+          label(class = "field-label"):
+            span:
               text "WORKING DIRECTORY (OPTIONAL)"
             input(`type` = "text", name = "working_directory",
               value = job.workingDirectory, autocomplete = "off",
@@ -1105,9 +1127,9 @@ proc jobEditorPage(job: Job; isEditing: bool; error = ""; csrf = ""): string =
           label(class = "toggle-card"):
             tdiv:
               strong:
-                text "Async Event Loop"
+                text "DSL preview: async callback"
               span:
-                text "High-concurrency processing"
+                text "Preview only; dashboard commands always use nonblocking child processes."
             if job.asyncEnabled:
               input(`type` = "checkbox", name = "async_enabled", value = "true", checked = "")
             else:
@@ -1115,7 +1137,7 @@ proc jobEditorPage(job: Job; isEditing: bool; error = ""; csrf = ""): string =
           label(class = "range-card"):
             tdiv:
               strong:
-                text "Throttle Rate"
+                text "Pre-run delay"
               output(id = "throttle-output"):
                 text $job.throttleMs & "ms"
             input(`type` = "range", name = "throttle_ms", value = $job.throttleMs, min = "0", max = "5000", step = "100")

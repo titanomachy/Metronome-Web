@@ -1,0 +1,10 @@
+{"version":3,"term":{"cols":80,"rows":12},"timestamp":1796238457,"command":"printf '\\033[?25l'; ./build/examples/runtime_safety","title":"Metronome Web runtime safety","env":{"TERM":"xterm-256color"}}
+[0.002, "o", "\u001b[?25l"]
+[0.005, "o", "METRONOME WEB | Runtime safety\r\n\r\n1. Run a silent command with a 250ms deadline.\r\n"]
+[0.101, "o", "   Dispatcher timer: responsive while the command runs.\r\n"]
+[0.405, "o", "   Result: timeout; command process group terminated.\r\n"]
+[0.401, "o", "2. Stop the job: pause and resume are rejected.\r\n"]
+[0.464, "o", "3. Save a running revision: success (recovered).\r\n"]
+[0.706, "o", "4. Stop an active command: cancelled.\r\n"]
+[0.033, "o", "5. Shutdown complete: all owned beaters and commands stopped.\r\n"]
+[0.001, "x", "0"]

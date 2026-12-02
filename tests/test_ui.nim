@@ -1,7 +1,7 @@
 import std/[os, strutils, unittest]
 import karax/vdom
 
-import ../src/[database, ui]
+import ../src/[database, models, ui]
 
 const TestDb = "/tmp/metronome-web-ui-test.db"
 
@@ -71,6 +71,31 @@ suite "Metronome dashboard UI":
     let inventory = jobsPage()
     check inventory.contains("class=\"inventory-quick-add\"")
     check inventory.contains(">New Job</a>")
+
+  test "execution controls describe timeout, delay, and preview-only mode":
+    var job = getJob("tick")
+    job.executionTimeoutMs = 250
+    job.throttleMs = 100
+    job.asyncEnabled = false
+    let editor = editJobPage(job)
+    check editor.contains("name=\"execution_timeout_ms\"")
+    check editor.contains("value=\"250\"")
+    check editor.contains("Pre-run delay")
+    check editor.contains("Preview only;")
+    let detail = jobPage(job)
+    check detail.contains("Nonblocking child process")
+    check detail.contains("250ms")
+    check detail.contains("100ms")
+    check not detail.contains("Worker thread")
+    job.state = jsStopped
+    check editJobPage(job).contains("SAVE AND RESTART")
+    check jobPage(job).contains("Edit and save to restart")
+
+  test "cancelled commands retain their result label after configuration replacement":
+    let job = getJob("tick")
+    addRun(job.id, "cancelled", "Command cancelled", timestamp(), 50)
+    check ($activityRows(query = job.id)).contains("CANCELLED")
+    check jobsPage(query = job.id).contains("Cancelled")
 
   test "logs navigation opens the dedicated logs page":
     let page = logsPage()

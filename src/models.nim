@@ -1,3 +1,7 @@
+const
+  DefaultCommandTimeoutMs* = 60_000
+  MaxCommandTimeoutMs* = 86_400_000
+
 type
   JobKind* = enum
     jkInterval = "interval"
@@ -21,6 +25,7 @@ type
     description*: string
     executionCommand*: string
     workingDirectory*: string
+    executionTimeoutMs*: int = DefaultCommandTimeoutMs
     createdAt*: string
     updatedAt*: string
 

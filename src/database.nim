@@ -38,6 +38,7 @@ proc initDatabase*() =
       description TEXT NOT NULL DEFAULT '',
       execution_command TEXT NOT NULL DEFAULT '',
       working_directory TEXT NOT NULL DEFAULT '',
+      execution_timeout_ms INTEGER NOT NULL DEFAULT 60000,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     )
@@ -53,6 +54,8 @@ proc initDatabase*() =
     db.exec(sql"ALTER TABLE jobs ADD COLUMN execution_command TEXT NOT NULL DEFAULT ''")
   if "working_directory" notin jobColumns:
     db.exec(sql"ALTER TABLE jobs ADD COLUMN working_directory TEXT NOT NULL DEFAULT ''")
+  if "execution_timeout_ms" notin jobColumns:
+    db.exec(sql"ALTER TABLE jobs ADD COLUMN execution_timeout_ms INTEGER NOT NULL DEFAULT 60000")
   db.exec(sql"""
     CREATE TABLE IF NOT EXISTS runs (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -170,7 +173,8 @@ proc rowToJob(row: Row): Job =
     executionCommand: row[8],
     workingDirectory: row[9],
     createdAt: row[10],
-    updatedAt: row[11]
+    updatedAt: row[11],
+    executionTimeoutMs: row[12].parseIntOr(DefaultCommandTimeoutMs)
   )
 
 proc listJobs*(query = ""): seq[Job] =
@@ -180,7 +184,7 @@ proc listJobs*(query = ""): seq[Job] =
   for row in db.fastRows(sql"""
     SELECT id, job_type, expression, interval_seconds, async_enabled,
            throttle_ms, state, description, execution_command,
-           working_directory, created_at, updated_at
+           working_directory, created_at, updated_at, execution_timeout_ms
     FROM jobs
     WHERE ? = '' OR id LIKE ? OR description LIKE ?
     ORDER BY CASE state WHEN 'running' THEN 0 WHEN 'paused' THEN 1 ELSE 2 END, id
@@ -193,7 +197,7 @@ proc getJob*(id: string): Job =
   let row = db.getRow(sql"""
     SELECT id, job_type, expression, interval_seconds, async_enabled,
            throttle_ms, state, description, execution_command,
-           working_directory, created_at, updated_at
+           working_directory, created_at, updated_at, execution_timeout_ms
     FROM jobs WHERE id = ?
   """, id)
   if row.len > 0 and row[0].len > 0:
@@ -212,11 +216,11 @@ proc insertJob*(job: Job) =
     INSERT INTO jobs
       (id, job_type, expression, interval_seconds, async_enabled, throttle_ms,
        state, description, execution_command, working_directory, created_at,
-       updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       updated_at, execution_timeout_ms)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   """, job.id, $job.kind, job.expression, job.intervalSeconds,
     int(job.asyncEnabled), job.throttleMs, $job.state, job.description,
-    job.executionCommand, job.workingDirectory, current, current)
+    job.executionCommand, job.workingDirectory, current, current, job.executionTimeoutMs)
 
 proc updateJob*(job: Job) =
   let db = openDatabase()
@@ -225,11 +229,11 @@ proc updateJob*(job: Job) =
     UPDATE jobs
     SET job_type = ?, expression = ?, interval_seconds = ?, async_enabled = ?,
         throttle_ms = ?, state = ?, description = ?, execution_command = ?,
-        working_directory = ?, updated_at = ?
+        working_directory = ?, updated_at = ?, execution_timeout_ms = ?
     WHERE id = ?
   """, $job.kind, job.expression, job.intervalSeconds, int(job.asyncEnabled),
     job.throttleMs, $job.state, job.description, job.executionCommand,
-    job.workingDirectory, timestamp(), job.id)
+    job.workingDirectory, timestamp(), job.executionTimeoutMs, job.id)
 
 proc updateJobState*(id: string; state: JobState) =
   let db = openDatabase()

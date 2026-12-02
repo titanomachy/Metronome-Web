@@ -38,6 +38,7 @@ suite "Metronome dashboard persistence":
     )
     insertJob(job)
     check jobExists(job.id)
+    check getJob(job.id).executionTimeoutMs == DefaultCommandTimeoutMs
 
     updateJobState(job.id, jsPaused)
     check getJob(job.id).state == jsPaused
@@ -48,12 +49,14 @@ suite "Metronome dashboard persistence":
     edited.intervalSeconds = 0
     edited.asyncEnabled = false
     edited.throttleMs = 400
+    edited.executionTimeoutMs = 250
     updateJob(edited)
     let persisted = getJob(job.id)
     check persisted.kind == jkCron
     check persisted.expression == "15 4 * * 1-5"
     check persisted.asyncEnabled == false
     check persisted.throttleMs == 400
+    check persisted.executionTimeoutMs == 250
     check persisted.state == jsPaused
     check persisted.executionCommand == "printf 'persistence test'"
     check persisted.workingDirectory == "/tmp"
@@ -111,3 +114,4 @@ suite "Metronome dashboard persistence":
     let migrated = getJob("legacy-job")
     check migrated.executionCommand == ""
     check migrated.workingDirectory == ""
+    check migrated.executionTimeoutMs == DefaultCommandTimeoutMs

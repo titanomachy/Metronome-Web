@@ -1,5 +1,6 @@
 import std/[asyncdispatch, options, os, sequtils, strutils, times, unittest]
 import metronome
+import db_connector/db_sqlite
 
 import ../src/[database, models, runtime]
 
@@ -26,6 +27,18 @@ proc waitUntilExecuted(jobId: string; timeoutMs = 2_000): Future[bool] {.async.}
     await sleepAsync(20)
     elapsed += 20
 
+proc commandJob(id, command: string; timeoutMs = 1000): Job =
+  result = Job(id: id, kind: jkInterval, expression: "every 1 hours",
+    intervalSeconds: 3600, state: jsRunning, asyncEnabled: true,
+    executionCommand: command, executionTimeoutMs: timeoutMs)
+  insertJob(result)
+
+proc waitUntilRuntimeError(message: string): Future[bool] {.async.} =
+  for _ in 0 ..< 100:
+    if recentLogs(100).anyIt(it.level == "error" and it.message.contains(message)):
+      return true
+    await sleepAsync(20)
+
 suite "Metronome dashboard runtime":
   setup:
     putEnv("METRONOME_DB", TestDb)
@@ -34,11 +47,191 @@ suite "Metronome dashboard runtime":
     initRuntime()
 
   teardown:
-    if jobExists("pause-edit-resume"):
-      discard stopJob("pause-edit-resume")
-    appScheduler.stopAll()
-    waitFor sleepAsync(150)
+    waitFor stopRuntime()
     removeTestDatabase()
+
+  test "stopped jobs reject pause and resume without changing storage or logs":
+    check stopJob("tick")
+    let logCount = recentLogs(100, "tick").len
+    check not pauseJob("tick")
+    check not resumeJob("tick")
+    check not triggerJob("tick")
+    check getJob("tick").state == jsStopped
+    check runtimeState(getJob("tick")) == jsStopped
+    check recentLogs(100, "tick").len == logCount
+
+  test "a silent command times out without blocking dispatcher timers":
+    var job = getJob("tick")
+    job.executionCommand = "sleep 10"
+    job.executionTimeoutMs = 100
+    updateJob(job)
+    let execution = executeJob(job.id)
+    waitFor sleepAsync(30)
+    check not execution.finished
+    check waitFor execution.withTimeout(1500)
+    let runs = recentRuns(1, job.id)
+    check runs[0].status == "timeout"
+    check runs[0].message.contains("100ms")
+    check runs[0].durationMs < 1500
+
+  test "timeouts kill TERM-resistant commands and preserve partial output":
+    let job = commandJob("ignore-term",
+      "trap '' TERM; printf 'before timeout'; while :; do sleep 0.1; done", 100)
+    let execution = executeJob(job.id)
+    check waitFor execution.withTimeout(1500)
+    check recentRuns(1, job.id)[0].status == "timeout"
+    check recentRuns(1, job.id)[0].message.contains("before timeout")
+    waitFor executeJob("tick")
+    check recentRuns(1, "tick")[0].status == "success"
+
+  test "an exited shell cannot leave descendants alive with inherited output pipes":
+    let marker = "/tmp/metronome-web-timeout-descendant"
+    if fileExists(marker): removeFile(marker)
+    let job = commandJob("orphan-pipe",
+      "(sleep 0.8; printf leaked > " & marker & ") & printf partial; exit 0", 80)
+    let execution = executeJob(job.id)
+    check waitFor execution.withTimeout(1500)
+    check recentRuns(1, job.id)[0].status == "timeout"
+    check recentRuns(1, job.id)[0].message.contains("partial")
+    waitFor sleepAsync(900)
+    check not fileExists(marker)
+    if fileExists(marker): removeFile(marker)
+
+  test "EOF on stdout does not bypass the execution deadline":
+    let job = commandJob("closed-output", "exec 1>&- 2>&-; sleep 10", 80)
+    let execution = executeJob(job.id)
+    check waitFor execution.withTimeout(1500)
+    check recentRuns(1, job.id)[0].status == "timeout"
+
+  test "stdin is closed so interactive reads receive EOF":
+    let job = commandJob("stdin-eof", "read answer || printf 'stdin closed'")
+    waitFor executeJob(job.id)
+    check recentRuns(1, job.id)[0].status == "success"
+    check recentRuns(1, job.id)[0].message == "stdin closed"
+
+  test "large output is drained and bounded without deadlocking":
+    let job = commandJob("large-output", "yes x | head -c 100000", 2000)
+    waitFor executeJob(job.id)
+    let run = recentRuns(1, job.id)[0]
+    check run.status == "success"
+    check run.message.len <= 16_020
+    check run.message.endsWith("[output truncated]")
+
+  test "execution capacity is bounded and duplicate manual triggers are rejected":
+    var pending: seq[Future[void]]
+    for index in 0 ..< MaxConcurrentCommands:
+      let job = commandJob("capacity-" & $index, "sleep 0.3")
+      pending.add(executeJob(job.id))
+    check not triggerJob("tick")
+    check not triggerJob("capacity-0")
+    waitFor sleepAsync(30)
+    check pending.allIt(not it.finished)
+    waitFor all(pending)
+    for index in 0 ..< MaxConcurrentCommands:
+      check recentRuns(1, "capacity-" & $index)[0].status == "success"
+    let restored = commandJob("capacity-restored", "printf available")
+    check triggerJob(restored.id)
+    check waitFor waitUntilExecuted(restored.id)
+    check recentRuns(1, restored.id)[0].status == "success"
+
+  test "continuous output cannot starve the command deadline or other timers":
+    let job = commandJob("continuous-output", "yes x", 80)
+    let execution = executeJob(job.id)
+    waitFor sleepAsync(30)
+    check not execution.finished
+    check waitFor execution.withTimeout(1500)
+    let run = recentRuns(1, job.id)[0]
+    check run.status == "timeout"
+    check run.message.len < 16_100
+    check run.message.endsWith("[output truncated]")
+
+  test "stopping a job cancels its command without later success":
+    let job = commandJob("cancel-active", "printf started; sleep 10")
+    registerJob(job, startImmediately = true)
+    let execution = executeJob(job.id)
+    waitFor sleepAsync(30)
+    check stopJob(job.id)
+    check waitFor execution.withTimeout(1500)
+    check recentRuns(1, job.id)[0].status == "cancelled"
+    check getJob(job.id).state == jsStopped
+
+  test "pre-run delays apply to manual triggers and can be cancelled":
+    var job = commandJob("cancel-delay", "printf 'must not run'")
+    job.throttleMs = 500
+    job.asyncEnabled = false
+    updateJob(job)
+    registerJob(job, startImmediately = true)
+    let execution = executeJob(job.id)
+    waitFor sleepAsync(30)
+    check not execution.finished
+    check recentRuns(1, job.id).len == 0
+    check stopJob(job.id)
+    check waitFor execution.withTimeout(500)
+    let run = recentRuns(1, job.id)[0]
+    check run.status == "cancelled"
+    check not run.message.contains("must not run")
+
+  test "new and replaced fire loops log callback errors through the runtime handler":
+    for revision in ["registered-error", "replaced-error"]:
+      var job = commandJob(revision, "printf unused")
+      job.expression = "every 1 seconds"
+      job.intervalSeconds = 1
+      updateJob(job)
+      registerJob(job, startImmediately = true)
+      if revision == "replaced-error":
+        replaceJob(job)
+      let db = open(TestDb, "", "", "")
+      db.exec(sql"DELETE FROM jobs WHERE id = ?", job.id)
+      db.close()
+      check waitFor waitUntilRuntimeError("Unknown job: " & job.id)
+      discard stopJob(job.id)
+
+  test "shutdown owns replacement loops and cancels all remaining commands":
+    var job = commandJob("shutdown-replacement", "sleep 10")
+    registerJob(job, startImmediately = true)
+    let oldExecution = executeJob(job.id)
+    waitFor sleepAsync(30)
+    replaceJob(job)
+    check waitFor oldExecution.withTimeout(1500)
+    check recentRuns(1, job.id)[0].status == "cancelled"
+    let replacementExecution = executeJob(job.id)
+    waitFor sleepAsync(30)
+    check waitFor stopRuntime().withTimeout(1500)
+    check replacementExecution.finished
+    check recentRuns(2, job.id).allIt(it.status == "cancelled")
+    check runtimeState(job) == jsStopped
+    check nextRun(job.id).isNone
+    check not triggerJob("tick")
+    waitFor stopRuntime()
+
+  test "an old one-shot completion cannot stop its saved replacement":
+    # Startup can rehydrate overdue one-shots. Use one to launch immediately
+    # without waiting for the editor's minute-granularity date/time boundary.
+    var job = Job(id: "one-shot-revision", kind: jkOneShot,
+      expression: now().utc.format(OneShotDateTimeFormat) & " UTC",
+      state: jsRunning, executionCommand: "sleep 10")
+    insertJob(job)
+    registerJob(job, startImmediately = true)
+    waitFor sleepAsync(30)
+    check recentRuns(1, job.id).len == 0
+    job.expression = (now().utc + initDuration(minutes = 5)).format(
+      OneShotDateTimeFormat) & " UTC"
+    updateJob(job)
+    replaceJob(job)
+    check waitFor waitUntilExecuted(job.id)
+    check recentRuns(1, job.id)[0].status == "cancelled"
+    check getJob(job.id).state == jsRunning
+    check runtimeState(job) == jsRunning
+    check nextRun(job.id).isSome
+
+  test "launch failures release execution capacity":
+    var job = commandJob("bad-directory", "printf unused")
+    job.workingDirectory = "/does-not-exist-metronome-test"
+    updateJob(job)
+    waitFor executeJob(job.id)
+    check recentRuns(1, job.id)[0].status == "failed"
+    waitFor executeJob("tick")
+    check recentRuns(1, "tick")[0].status == "success"
 
   test "a job edited while paused runs after it resumes":
     let job = Job(

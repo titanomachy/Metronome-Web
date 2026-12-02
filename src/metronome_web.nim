@@ -89,7 +89,9 @@ proc jobFromForm(ctx: Context; id: string; state: JobState; description: string)
     state: state,
     description: description,
     executionCommand: ctx.getFormParams("execution_command", "").strip(),
-    workingDirectory: ctx.getFormParams("working_directory", "").strip()
+    workingDirectory: ctx.getFormParams("working_directory", "").strip(),
+    executionTimeoutMs: ctx.getFormParams("execution_timeout_ms",
+      $DefaultCommandTimeoutMs).parseIntOr()
   )
 
   case result.kind
@@ -112,6 +114,8 @@ proc jobFromForm(ctx: Context; id: string; state: JobState; description: string)
     result.expression = runAt & " " & timezone
 
 proc executionConfigurationError(job: Job): string =
+  if job.executionTimeoutMs notin 1..MaxCommandTimeoutMs:
+    return "Command timeout must be between 1 and 86400000 milliseconds."
   if job.executionCommand.len == 0:
     return "Enter a program or shell command for this job to execute."
   if job.executionCommand.len > 4096:
@@ -165,7 +169,7 @@ proc saveJobChanges(ctx: Context) {.async, gcsafe.} =
     return
 
   let existing = getJob(id)
-  let job = jobFromForm(ctx, id, runtimeState(existing), existing.description)
+  var job = jobFromForm(ctx, id, runtimeState(existing), existing.description)
   var error = executionConfigurationError(job)
   if error.len == 0:
     try:
@@ -176,6 +180,10 @@ proc saveJobChanges(ctx: Context) {.async, gcsafe.} =
   if error.len > 0:
     resp htmlResponse(editJobPage(job, error, ctx.csrfToken()), Http400)
   else:
+    # Stopping is permanent for a beater, so saving explicitly creates a new
+    # running revision. One-shots must pass the future-date check above first.
+    if job.state == jsStopped:
+      job.state = jsRunning
     updateJob(job)
     replaceJob(job)
     addLog(id, "info", "Job '" & id & "' configuration updated by Admin User.")
@@ -263,7 +271,9 @@ proc newDashboardApp*(): Prologue =
     secretKey = newCsrfToken(),
     debug = getEnv("PROLOGUE_DEBUG", "false") == "true"
   )
-  var app = newApp(settings = settings)
+  var app = newApp(settings = settings, shutdown = @[
+    prologue.Event(async: true, asyncHandler: stopRuntime)
+  ])
   app.use(csrfProtection())
   app.use(staticFileMiddleware("public", "node_modules/htmx.org/dist"))
   app.addRoute("/app.css", redirectTo("public/app.css"), HttpGet)
@@ -293,7 +303,10 @@ proc main() {.async.} =
   initDatabase()
   initRuntime()
   initSystemMetrics()
-  await newDashboardApp().runAsync()
+  try:
+    await newDashboardApp().runAsync()
+  finally:
+    await stopRuntime()
 
 when isMainModule:
   waitFor main()

@@ -1,10 +1,9 @@
-import std/[asyncdispatch, options, osproc, streams, strutils, tables, times]
-
-# The standard thread pool keeps blocking child-process I/O away from the
-# scheduler dispatcher without adding a runtime dependency to this example.
-{.push warning[Deprecated]: off.}
-import std/threadpool
-{.pop.}
+## Nonblocking POSIX command execution and scheduler lifecycle management.
+## Commands have bounded output, a per-job deadline, and a process group that
+## is terminated on timeout, stop, replacement, or graceful server shutdown.
+import std/[asyncdispatch, monotimes, options, os, osproc, sequtils, streams,
+  strutils, tables, times]
+import posix
 
 import metronome
 import metronome/timers
@@ -16,16 +15,32 @@ const
   OneShotDateTimeFormat* = "yyyy-MM-dd'T'HH:mm"
   DefaultOneShotTimezone* = "Europe/Amsterdam"
   MaxCapturedOutput = 16_000
+  MaxConcurrentCommands* = 4
+  ProcessPollMs = 10
+  TerminationGraceMs = 200
 
-type CommandResult = object
-  output: string
-  exitCode: int
-  launchError: string
+type
+  CommandResult = object
+    output: string
+    exitCode: int
+    launchError: string
+    timedOut, cancelled: bool
+
+  CommandExecution = ref object
+    jobId: string
+    cancelled: bool
+
+  LiveBeater = object
+    beater: Beater
+    loop: Future[void]
 
 var
   appScheduler* {.threadvar.}: Scheduler
   beaters {.threadvar.}: Table[string, Beater]
   runtimeStarted {.threadvar.}: bool
+  runtimeStopping {.threadvar.}: bool
+  liveBeaters {.threadvar.}: seq[LiveBeater]
+  executions {.threadvar.}: seq[CommandExecution]
 
 proc defaultOneShotInput*(): string {.gcsafe.} =
   {.cast(gcsafe).}:
@@ -42,43 +57,106 @@ proc logOutput(value: string): string =
     result.setLen(500)
     result.add("…")
 
-proc runCommand(command, workingDirectory: string): CommandResult {.gcsafe.} =
-  ## Run blocking process I/O away from the scheduler's async dispatcher. The
-  ## command is deliberately evaluated by the system shell: job definitions
-  ## can therefore contain either a program invocation or a shell instruction.
+proc signalGroup(process: Process; signal: cint) =
+  # poDaemon gives the shell its own POSIX process group. Signal that group so
+  # descendants cannot keep running or keep stdout open after the shell exits.
+  if posix.kill(-Pid(process.processID), signal) != 0 and errno != ESRCH:
+    raiseOSError(osLastError())
+
+proc readOutput(process: Process; captured: var string;
+    truncated: var bool): bool =
+  ## Drain at most 64 KiB per dispatcher turn, including discarded bytes.
+  ## Returning true means EOF, not merely that the pipe is currently empty.
+  var buffer: array[4096, char]
+  for _ in 0 ..< 16:
+    let count = posix.read(cint(process.outputHandle), addr buffer[0], buffer.len)
+    if count == 0:
+      return true
+    if count < 0:
+      if errno in [EAGAIN, EWOULDBLOCK, EINTR]:
+        return false
+      raiseOSError(osLastError())
+    let keep = min(count, MaxCapturedOutput - captured.len)
+    for index in 0 ..< keep:
+      captured.add(buffer[index])
+    truncated = truncated or keep < count
+
+proc runCommand(job: Job; execution: CommandExecution): Future[CommandResult] {.async.} =
+  var
+    process: Process
+    truncated = false
+    outputReady = false
   try:
-    let process = startProcess(
-      command,
-      workingDir = workingDirectory,
-      options = {poStdErrToStdOut, poUsePath, poEvalCommand}
+    process = startProcess(
+      job.executionCommand,
+      workingDir = job.workingDirectory,
+      options = {poStdErrToStdOut, poUsePath, poEvalCommand, poDaemon}
     )
-    defer: process.close()
     close(process.inputStream())
-
-    var
-      buffer: array[4096, char]
-      outputWasTruncated = false
-    let output = process.outputStream()
+    let descriptor = cint(process.outputHandle)
+    let flags = fcntl(descriptor, F_GETFL)
+    if flags < 0 or fcntl(descriptor, F_SETFL, flags or O_NONBLOCK) < 0:
+      raiseOSError(osLastError())
+    outputReady = true
+    let timeout = if job.executionTimeoutMs in 1..MaxCommandTimeoutMs:
+      job.executionTimeoutMs else: DefaultCommandTimeoutMs
+    let deadline = getMonoTime() + initDuration(milliseconds = timeout)
     while true:
-      let bytesRead = output.readData(addr buffer[0], buffer.len)
-      if bytesRead <= 0:
+      let eof = readOutput(process, result.output, truncated)
+      result.exitCode = process.peekExitCode()
+      if execution.cancelled or getMonoTime() >= deadline:
+        result.cancelled = execution.cancelled
+        result.timedOut = not execution.cancelled
+        signalGroup(process, SIGTERM)
+        let killAt = getMonoTime() + initDuration(milliseconds = TerminationGraceMs)
+        while getMonoTime() < killAt:
+          discard readOutput(process, result.output, truncated)
+          await sleepAsync(ProcessPollMs)
+        signalGroup(process, SIGKILL)
         break
-      let bytesToKeep = min(bytesRead, MaxCapturedOutput - result.output.len)
-      for index in 0 ..< bytesToKeep:
-        result.output.add(buffer[index])
-      if bytesToKeep < bytesRead:
-        outputWasTruncated = true
-
-    result.exitCode = process.waitForExit()
-    result.output = result.output.strip()
-    if outputWasTruncated:
-      result.output.add("\n[output truncated]")
+      if eof and result.exitCode != -1:
+        break
+      await sleepAsync(ProcessPollMs)
   except CatchableError as exc:
     result.exitCode = -1
     result.launchError = exc.msg
+  finally:
+    if process != nil:
+      defer: process.close()
+      # Also clean up background descendants on an otherwise successful exit.
+      signalGroup(process, SIGKILL)
+      while process.peekExitCode() == -1:
+        await sleepAsync(ProcessPollMs)
+      result.exitCode = process.peekExitCode()
+      if outputReady:
+        discard readOutput(process, result.output, truncated)
+  result.output = result.output.strip()
+  if truncated:
+    result.output.add("\n[output truncated]")
+
+proc commandCapacityAvailable(jobId: string): bool =
+  not runtimeStopping and executions.len < MaxConcurrentCommands and
+    not executions.anyIt(it.jobId == jobId)
+
+proc cancelCommands(jobId: string) =
+  for execution in executions:
+    if execution.jobId == jobId:
+      execution.cancelled = true
 
 proc executeJob*(jobId: string): Future[void] {.async.} =
+  ## Execute one command with the persisted timeout and pre-run delay. Calls
+  ## share four slots and reject overlap for the same job; saturated scheduled
+  ## launches are skipped with a warning. Stop/replacement records `cancelled`.
   let job = getJob(jobId)
+  if job.id.len == 0:
+    raise newException(ValueError, "Unknown job: " & jobId)
+  if not commandCapacityAvailable(jobId):
+    addLog(jobId, "warn", "Command skipped: execution capacity is occupied or runtime is stopping.")
+    return
+  let execution = CommandExecution(jobId: jobId)
+  executions.add(execution)
+  defer:
+    executions.keepItIf(it != execution)
   let started = timestamp()
   addLog(jobId, "info", "Triggering '" & jobId & "' on Cluster-01.")
   if job.executionCommand.strip().len == 0:
@@ -87,15 +165,26 @@ proc executeJob*(jobId: string): Future[void] {.async.} =
     addLog(jobId, "error", "Job '" & jobId & "' failed: " & message & ".")
     return
 
-  let startedAt = epochTime()
-  let execution = spawn runCommand(job.executionCommand, job.workingDirectory)
-  while not execution.isReady:
-    await sleepAsync(20)
-  let commandResult = ^execution
-  let duration = max(0, int((epochTime() - startedAt) * 1000))
+  let delayUntil = getMonoTime() + initDuration(milliseconds = max(0, job.throttleMs))
+  while getMonoTime() < delayUntil and not execution.cancelled:
+    await sleepAsync(ProcessPollMs)
+  let startedAt = getMonoTime()
+  let commandResult = if execution.cancelled:
+    CommandResult(cancelled: true)
+  else:
+    await runCommand(job, execution)
+  let duration = int((getMonoTime() - startedAt).inMilliseconds)
 
-  if commandResult.launchError.len > 0:
-    let message = "Could not start command: " & commandResult.launchError
+  if commandResult.cancelled or commandResult.timedOut:
+    let status = if commandResult.cancelled: "cancelled" else: "timeout"
+    var message = if commandResult.cancelled: "Command cancelled" else:
+      "Command timed out after " & $job.executionTimeoutMs & "ms"
+    if commandResult.output.len > 0:
+      message.add(": " & commandResult.output)
+    addRun(jobId, status, message, started, duration)
+    addLog(jobId, "warn", "Job '" & jobId & "': " & logOutput(message))
+  elif commandResult.launchError.len > 0:
+    let message = "Could not execute command: " & commandResult.launchError
     addRun(jobId, "failed", message, started, duration)
     addLog(jobId, "error", "Job '" & jobId & "' failed: " & message)
   elif commandResult.exitCode == 0:
@@ -115,14 +204,6 @@ proc executeJob*(jobId: string): Future[void] {.async.} =
     addRun(jobId, "failed", message, started, duration)
     addLog(jobId, "error", "Job '" & jobId & "' failed with exit status " &
       $commandResult.exitCode & ".")
-
-proc jobCallback(job: Job): BeaterAsyncProc =
-  result = proc(): Future[void] {.async, gcsafe.} =
-    if job.throttleMs > 0:
-      await sleepAsync(job.throttleMs)
-    await executeJob(job.id)
-    if job.kind == jkOneShot:
-      updateJobState(job.id, jsStopped)
 
 proc intervalForJob(job: Job): TimeInterval =
   let fields = job.expression.splitWhitespace()
@@ -153,7 +234,12 @@ proc oneShotTime(job: Job): DateTime =
     raise newException(ValueError, "Invalid one-shot date/time: " & exc.msg)
 
 proc buildBeater(job: Job): Beater =
-  let callback = jobCallback(job)
+  var owner: Beater
+  let callback = proc(): Future[void] {.async, gcsafe.} =
+    await executeJob(job.id)
+    # A replaced one-shot must not stop a newly saved revision of the job.
+    if job.kind == jkOneShot and beaters.getOrDefault(job.id) == owner:
+      updateJobState(job.id, jsStopped)
   case job.kind
   of jkInterval:
     result = initBeater(
@@ -184,6 +270,7 @@ proc buildBeater(job: Job): Beater =
     result = initTimerBeater(newTimer(job.expression), callback, id = job.id)
   of jkOneShot:
     result = initBeater(oneShotTime(job), callback, id = job.id)
+  owner = result
 
   case job.state
   of jsPaused: result.pause()
@@ -193,9 +280,21 @@ proc buildBeater(job: Job): Beater =
 proc validateJob*(job: Job) {.gcsafe.} =
   ## Parse the schedule through Metronome HEAD before it reaches persistence.
   {.cast(gcsafe).}:
+    if job.executionTimeoutMs notin 1..MaxCommandTimeoutMs:
+      raise newException(ValueError, "Command timeout must be between 1 and 86400000 milliseconds")
     if job.kind == jkOneShot and oneShotTime(job).toTime <= now().toTime:
       raise newException(ValueError, "One-shot date/time must be in the future")
     discard buildBeater(job)
+
+proc handleRuntimeError(fut: Future[void]) {.gcsafe.} =
+  let message = if fut.failed: fut.readError().msg else: "Unknown scheduler error"
+  addLog("", "error", message)
+
+proc startBeater(beater: Beater) =
+  liveBeaters.keepItIf(not it.loop.finished or it.beater.runningCount > 0)
+  let loop = beater.fire(handleRuntimeError)
+  liveBeaters.add(LiveBeater(beater: beater, loop: loop))
+  asyncCheck loop
 
 proc registerJob*(job: Job; startImmediately = false) {.gcsafe.} =
   {.cast(gcsafe).}:
@@ -207,7 +306,7 @@ proc registerJob*(job: Job; startImmediately = false) {.gcsafe.} =
     # Paused beaters still need a live fire loop so a later resume can wake
     # them. The loop idles inside Metronome until the beater becomes running.
     if runtimeStarted and startImmediately:
-      asyncCheck beater.fire()
+      startBeater(beater)
 
 proc replaceJob*(job: Job) {.gcsafe.} =
   ## Replace a live beater after its persisted configuration changes. Metronome's
@@ -217,17 +316,18 @@ proc replaceJob*(job: Job) {.gcsafe.} =
     let replacement = buildBeater(job)
     if beaters.hasKey(job.id):
       beaters[job.id].stop()
+    cancelCommands(job.id)
     beaters[job.id] = replacement
     # Always start the replacement loop. In particular, a replacement created
     # while paused must already be waiting when resumeJob changes its state.
     if runtimeStarted:
-      asyncCheck replacement.fire()
-
-proc handleRuntimeError(fut: Future[void]) {.gcsafe.} =
-  let message = if fut.failed: fut.readError().msg else: "Unknown scheduler error"
-  addLog("", "error", message)
+      startBeater(replacement)
 
 proc initRuntime*() =
+  if runtimeStarted or executions.len > 0:
+    raise newException(ValueError, "Stop the existing runtime before initializing it again")
+  runtimeStopping = false
+  liveBeaters.setLen(0)
   beaters = initTable[string, Beater]()
   appScheduler = initScheduler(metronome.newSettings(
     appName = "Metronome Precision",
@@ -236,8 +336,28 @@ proc initRuntime*() =
   for job in listJobs():
     registerJob(job)
   runtimeStarted = true
-  asyncCheck appScheduler.start()
+  for beater in beaters.values:
+    startBeater(beater)
   addLog("", "info", "Metronome HEAD scheduler initialized on Cluster-01.")
+
+proc stopRuntime*(): Future[void] {.async.} =
+  ## Stop every owned fire loop, cancel commands and pending delays, and await
+  ## process reaping and persistence. Safe to call repeatedly before closing DBs.
+  runtimeStopping = true
+  runtimeStarted = false
+  if appScheduler != nil:
+    appScheduler.stopAll()
+  for beater in beaters.values:
+    beater.stop()
+  for entry in liveBeaters:
+    entry.beater.stop()
+  for execution in executions:
+    execution.cancelled = true
+  for entry in liveBeaters:
+    await entry.loop
+  while executions.len > 0 or liveBeaters.anyIt(it.beater.runningCount > 0):
+    await sleepAsync(ProcessPollMs)
+  liveBeaters.setLen(0)
 
 proc runtimeState*(job: Job): JobState =
   if not beaters.hasKey(job.id):
@@ -274,7 +394,9 @@ proc predictedRuns*(job: Job; count = 5): seq[DateTime] {.gcsafe.} =
       cursor = fireAt + initDuration(nanoseconds = 1)
 
 proc pauseJob*(id: string): bool =
-  result = beaters.hasKey(id)
+  ## Pause future launches without cancelling an active command. A stopped
+  ## beater cannot be paused; return false without changing storage or logs.
+  result = beaters.hasKey(id) and beaters[id].state != bsStopped
   if result:
     beaters[id].pause()
   if result:
@@ -282,7 +404,8 @@ proc pauseJob*(id: string): bool =
     addLog(id, "warn", "Job '" & id & "' paused by Admin User.")
 
 proc resumeJob*(id: string): bool =
-  result = beaters.hasKey(id)
+  ## Resume a paused beater. Stopped beaters require a saved replacement.
+  result = beaters.hasKey(id) and beaters[id].state != bsStopped
   if result:
     beaters[id].resume()
   if result:
@@ -290,15 +413,19 @@ proc resumeJob*(id: string): bool =
     addLog(id, "info", "Job '" & id & "' resumed by Admin User.")
 
 proc stopJob*(id: string): bool =
+  ## Persist stopped state and request cancellation of commands and delays.
+  ## Use stopRuntime to await all cancellations before tearing down services.
   result = beaters.hasKey(id)
   if result:
     beaters[id].stop()
+    cancelCommands(id)
   if result:
     updateJobState(id, jsStopped)
     addLog(id, "warn", "Job '" & id & "' stopped by Admin User.")
 
 proc triggerJob*(id: string): bool =
-  if not jobExists(id):
+  if not jobExists(id) or not commandCapacityAvailable(id) or
+      (beaters.hasKey(id) and beaters[id].state == bsStopped):
     return false
   asyncCheck executeJob(id)
   result = true

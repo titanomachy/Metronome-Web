@@ -30,6 +30,11 @@ The application uses:
 - SQLite for jobs, executions, and runtime logs
 - Apache ECharts for the graphs
 
+## Platform support
+
+Runtime supervision is tested on Linux and uses POSIX nonblocking pipes and
+process-group signals. Windows is not currently supported.
+
 ## Run locally
 
 Nim 2.2.10 or newer, Node.js, npm, SQLite development libraries, and a C compiler are required.
@@ -68,6 +73,35 @@ Environment variables:
 
 The Prologue standard async backend is selected in `config.nims` so request handlers and Metronome share one async dispatcher. This keeps live scheduler introspection and lifecycle actions consistent.
 
+## Command execution and lifecycle
+
+Each job has a **Command timeout (ms)**, defaulting to `60000` and accepting
+`1..86400000`. Existing databases gain this setting automatically. The deadline
+starts when the child process launches. On timeout, the runtime sends SIGTERM
+to the command's process group, waits 200ms, then sends SIGKILL and reaps the
+shell. Run history records `timeout` and any captured output.
+
+The runtime uses nonblocking pipes with four execution slots and one active
+execution per job, including pending delays. Busy manual triggers return HTTP
+409; excess scheduled launches are skipped with a warning in the logs. stdin
+is closed, and combined stdout/stderr is limited to 16000 bytes while remaining
+output is drained. Commands must remain in their process group for descendant
+cleanup to apply.
+
+**Pre-run delay** applies to scheduled and manual executions before the command
+timeout starts. **DSL preview: async callback** only changes the illustrative
+snippet; dashboard commands always use nonblocking child processes.
+
+Pause leaves active commands running. Stop, configuration replacement, and
+graceful shutdown cancel active commands and pending delays, recording
+`cancelled`. Stopped jobs reject pause/resume and manual triggers. Open the
+editor and choose **Save and restart** to create a running revision; one-shots
+require a future date and time. Saving a paused job keeps it paused.
+
+Ctrl+C (SIGINT) runs Prologue's shutdown hook. Embedders should `await
+stopRuntime()` before releasing services or changing the database; it stops and
+awaits every owned fire loop, including replacements, and reaps commands.
+
 ## Request security
 
 All state-changing requests require a CSRF token bound to an HMAC-SHA256 signed
@@ -91,6 +125,23 @@ provide authentication: retain the localhost/access-control restrictions above.
 
 ## Examples
 
+[`examples/runtime_safety.nim`](examples/runtime_safety.nim) demonstrates
+timeouts, dispatcher responsiveness, stopped-job guards, replacement,
+cancellation, and shutdown using a temporary database:
+
+```bash
+nim c --out:build/examples/runtime_safety examples/runtime_safety.nim
+./build/examples/runtime_safety
+```
+
+![Runtime timeout, restart, and cancellation demonstration](assets/runtime-safety.gif)
+
+[Source recording](docs/recordings/runtime-safety.cast). Capture with Asciinema
+3.2.1 at 80 columns × 12 rows, using the command in the recording header.
+Render with Agg 1.9.0, `--text-font-family 'DejaVu Sans Mono' --font-size 18
+--line-height 1.4 --renderer swash --theme github-dark --idle-time-limit 1
+--last-frame-duration 2`.
+
 [`examples/csrf_client.nim`](examples/csrf_client.nim) is a standard-library Nim
 client that fetches the job editor's cookie and token, then pauses the selected
 job. Run it against a local dashboard:
@@ -104,7 +155,7 @@ The client sends the same `X-CSRF-Token` header as the dashboard's HTMX controls
 Ordinary HTML clients can instead submit the `csrf_token` form field with the
 session cookie.
 
-## Security verification and documentation
+## Development and documentation
 
 `nimble test` includes the CSRF/port suite in `tests/test_security.nim`, exercising
 the production middleware and routes alongside the existing database, runtime,
@@ -113,4 +164,13 @@ and UI suites. To run just the security suite or generate its API documentation:
 ```bash
 nimble c -r --out:build/tests/test_security tests/test_security.nim
 nim doc --outdir:build/docs src/security.nim
+```
+
+Runtime regressions cover timeouts, process-group cleanup, output limits,
+execution capacity, cancellation, lifecycle transitions, and error handlers on
+new and replaced beaters. Run them or generate the runtime API documentation:
+
+```bash
+nimble c -r --out:build/tests/test_runtime tests/test_runtime.nim
+nim doc --outdir:build/docs src/runtime.nim
 ```

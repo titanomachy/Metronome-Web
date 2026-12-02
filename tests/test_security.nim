@@ -1,4 +1,4 @@
-import std/[asyncdispatch, net, os, strtabs, strutils, unittest, uri]
+import std/[asyncdispatch, net, options, os, strtabs, strutils, times, unittest, uri]
 import prologue
 import prologue/mocking
 import cookiejar
@@ -73,8 +73,7 @@ suite "Dashboard CSRF policy on production routes":
     let session = app.browser()
 
   teardown:
-    appScheduler.stopAll()
-    waitFor sleepAsync(150)
+    waitFor stopRuntime()
     removeDatabase()
 
   test "every mutation rejects missing tokens before changing jobs or history":
@@ -160,6 +159,53 @@ suite "Dashboard CSRF policy on production routes":
         fields = [("name", "x"), ("execution_command", "")])
       check response.response.code == Http400
       check response.response.body.contains("value=\"" & session.token & "\"")
+
+  test "job timeouts validate and persist through the production editor routes":
+    for timeout in ["0", "-1", "86400001", "invalid", "9999999999999999999999"]:
+      let response = app.request(HttpPost, "/jobs/tick", session.cookie, session.token,
+        fields = [("scheduler_type", "interval"), ("execution_command", "printf test"),
+          ("execution_timeout_ms", timeout)])
+      check response.response.code == Http400
+      check response.response.body.contains("Command timeout must be")
+      check getJob("tick").executionTimeoutMs == DefaultCommandTimeoutMs
+    let response = app.request(HttpPost, "/jobs/tick", session.cookie, session.token,
+      fields = [("scheduler_type", "interval"), ("execution_command", "printf test"),
+        ("execution_timeout_ms", "250")])
+    check response.response.code == Http303
+    check getJob("tick").executionTimeoutMs == 250
+
+  test "saving stopped jobs explicitly restarts them while invalid saves stay stopped":
+    check stopJob("tick")
+    let editor = app.request(HttpGet, "/jobs/tick/edit", session.cookie)
+    check editor.response.body.contains("SAVE AND RESTART")
+    let invalid = app.request(HttpPost, "/jobs/tick", session.cookie, session.token,
+      fields = [("scheduler_type", "interval"), ("execution_command", "")])
+    check invalid.response.code == Http400
+    check invalid.response.body.contains("SAVE AND RESTART")
+    check runtimeState(getJob("tick")) == jsStopped
+    let saved = app.request(HttpPost, "/jobs/tick", session.cookie, session.token,
+      fields = [("scheduler_type", "interval"), ("interval_value", "1"),
+        ("interval_unit", "hours"), ("execution_command", "printf restarted")])
+    check saved.response.code == Http303
+    check getJob("tick").state == jsRunning
+    check runtimeState(getJob("tick")) == jsRunning
+    check nextRun("tick").isSome
+
+  test "stopped one-shots require a future schedule before save restarts them":
+    let past = (now().utc - initDuration(minutes = 5)).format(OneShotDateTimeFormat)
+    var job = Job(id: "restart-one-shot", kind: jkOneShot,
+      expression: past & " UTC", state: jsStopped, executionCommand: "printf once")
+    insertJob(job)
+    registerJob(job, startImmediately = true)
+    for (date, code) in [(past, Http400),
+        ((now().utc + initDuration(minutes = 5)).format(OneShotDateTimeFormat), Http303)]:
+      let response = app.request(HttpPost, "/jobs/" & job.id, session.cookie, session.token,
+        fields = [("scheduler_type", "one-shot"), ("run_at", date),
+          ("run_at_timezone", "UTC"), ("execution_command", "printf once")])
+      check response.response.code == code
+      check getJob(job.id).state == (if code == Http400: jsStopped else: jsRunning)
+    check runtimeState(getJob(job.id)) == jsRunning
+    check nextRun(job.id).isSome
 
   test "HTMX actions can repeat and refreshed controls retain their header":
     for action in ["pause", "resume", "pause"]:
