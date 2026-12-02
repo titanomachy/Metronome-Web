@@ -11,7 +11,7 @@ requires "nim >= 2.2.10"
 requires "prologue >= 0.6.10"
 requires "karax >= 1.5.0"
 requires "db_connector >= 0.1.0"
-requires "metronome >= 0.5.0"
+requires "metronome >= 0.5.2"
 
 task dev, "Run the dashboard in development mode":
   exec "nimble c -r src/metronome_web.nim"
@@ -23,3 +23,4 @@ task test, "Run the persistence, scheduler runtime, and UI tests":
   exec "nimble c -r --out:/tmp/metronome-web-db-test tests/test_database.nim"
   exec "nimble c -r --out:/tmp/metronome-web-runtime-test tests/test_runtime.nim"
   exec "nimble c -r --out:/tmp/metronome-web-ui-test tests/test_ui.nim"
+  exec "nimble c -r --out:build/tests/test_security tests/test_security.nim"

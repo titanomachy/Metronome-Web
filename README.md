@@ -62,8 +62,55 @@ nimble test        # exercise SQLite persistence
 Environment variables:
 
 - `HOST` — bind address, default `127.0.0.1`
-- `PORT` — HTTP port, default `8080`
+- `PORT` — HTTP port (`1..65535`); invalid, overflowing, or out-of-range values fall back to `8080`
 - `METRONOME_DB` — SQLite path, default `metronome.db`
 - `PROLOGUE_DEBUG` — set to `true` for Prologue debug mode
 
 The Prologue standard async backend is selected in `config.nims` so request handlers and Metronome share one async dispatcher. This keeps live scheduler introspection and lifecycle actions consistent.
+
+## Request security
+
+All state-changing requests require a CSRF token bound to an HMAC-SHA256 signed
+browser-session cookie. The dashboard supplies hidden `csrf_token` fields for
+forms and `X-CSRF-Token` headers for HTMX job controls, including refreshed
+controls. Cookies are host-only, `HttpOnly`, `SameSite=Strict`, and `Secure` when
+served through an HTTPS proxy. Reload open pages after a server restart, which
+invalidates their sessions.
+
+Requests with a conflicting `Origin`, fallback `Referer`, or `Sec-Fetch-Site`
+are rejected with HTTP 403 before a job can be changed or executed. Clients
+without these browser headers still need the cookie and token. Tokens are
+excluded from GET preview parameters, and responses use `Cache-Control:
+no-store` and `Referrer-Policy: same-origin`. This follows the token and origin
+checks described in the [OWASP CSRF guidance](https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html).
+
+An HTTPS reverse proxy must preserve `Host` and overwrite `X-Forwarded-Proto`
+with the actual client protocol. Origin checks use the scheme, hostname, and
+effective port; forwarded host headers are ignored. CSRF protection does not
+provide authentication: retain the localhost/access-control restrictions above.
+
+## Examples
+
+[`examples/csrf_client.nim`](examples/csrf_client.nim) is a standard-library Nim
+client that fetches the job editor's cookie and token, then pauses the selected
+job. Run it against a local dashboard:
+
+```bash
+nim c --out:build/examples/csrf_client examples/csrf_client.nim
+./build/examples/csrf_client --url:http://127.0.0.1:8080 --job:tick
+```
+
+The client sends the same `X-CSRF-Token` header as the dashboard's HTMX controls.
+Ordinary HTML clients can instead submit the `csrf_token` form field with the
+session cookie.
+
+## Security verification and documentation
+
+`nimble test` includes the CSRF/port suite in `tests/test_security.nim`, exercising
+the production middleware and routes alongside the existing database, runtime,
+and UI suites. To run just the security suite or generate its API documentation:
+
+```bash
+nimble c -r --out:build/tests/test_security tests/test_security.nim
+nim doc --outdir:build/docs src/security.nim
+```

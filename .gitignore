@@ -1,4 +1,5 @@
 /.nimcache/
+/build/
 /metronome_web
 /metronome.db
 /metronome.db-shm
@@ -11,3 +12,4 @@ npm-debug.log*
 nimble.develop
 nimble.paths
 Design/
+TODO.md

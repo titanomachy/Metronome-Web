@@ -1,0 +1,231 @@
+import std/[asyncdispatch, net, os, strtabs, strutils, unittest, uri]
+import prologue
+import prologue/mocking
+import cookiejar
+import metronome except newSettings
+
+import ../src/[database, metronome_web, models, runtime, security]
+
+const
+  TestDb = "/tmp/metronome-web-security-test.db"
+  Origin = "http://127.0.0.1:8080"
+  Mutations = ["/jobs", "/jobs/tick", "/jobs/tick/action?action=pause",
+    "/playground/deploy"]
+
+proc request(app: Prologue; verb: HttpMethod; path: string;
+    cookie = ""; token = ""; fields: openArray[(string, string)] = [];
+    headers: openArray[(string, string)] = []): Context =
+  var jar = initCookieJar()
+  if cookie.len > 0:
+    jar.parse(cookie)
+  var form = initFormPart()
+  for (name, value) in fields:
+    form[name] = value
+  if token.len > 0:
+    form[CsrfFieldName] = token
+  let requestHeaders = newHttpHeaders()
+  let url = parseUri(path)
+  let query = newStringTable()
+  for (key, value) in decodeQuery(url.query):
+    query[key] = value
+  for (name, value) in headers:
+    requestHeaders.add(name, value)
+  if not requestHeaders.hasKey("Host"):
+    requestHeaders["Host"] = "127.0.0.1:8080"
+  result = app.runOnce(initMockingRequest(verb, requestHeaders, url,
+    cookies = jar, formParams = form, queryParams = query))
+
+proc browser(app: Prologue): tuple[cookie, token: string] =
+  let page = app.request(HttpGet, "/new")
+  doAssert page.response.code == Http200
+  result.token = page.csrfToken()
+  result.cookie = page.response.headers.getTables()["set-cookie"][0].split(';')[0]
+  doAssert page.response.body.contains("value=\"" & result.token & "\"")
+
+proc removeDatabase() =
+  for suffix in ["", "-shm", "-wal"]:
+    if fileExists(TestDb & suffix):
+      removeFile(TestDb & suffix)
+
+suite "HTTP server port configuration":
+  test "valid port boundaries survive conversion":
+    for port in [1, 8080, 65535]:
+      check configuredPort($port) == Port(port)
+
+  test "invalid and overflowing port values fall back before Port conversion":
+    for value in ["", "invalid", "0", "-1", "65536", "-65536",
+        "999999999999999999999999999999999999"]:
+      check configuredPort(value) == Port(8080)
+    putEnv("PORT", "65536")
+    check newDashboardApp().gScope.settings.port == Port(8080)
+    delEnv("PORT")
+
+suite "Dashboard CSRF policy on production routes":
+  setup:
+    putEnv("METRONOME_DB", TestDb)
+    removeDatabase()
+    initDatabase()
+    initRuntime()
+    let app = newDashboardApp()
+    # Keep middleware and handlers identical to production, suppressing only
+    # socket writes. This must precede CSRF, which may reject before routing.
+    app.middlewares.insert(mockingMiddleware(), 0)
+    let session = app.browser()
+
+  teardown:
+    appScheduler.stopAll()
+    waitFor sleepAsync(150)
+    removeDatabase()
+
+  test "every mutation rejects missing tokens before changing jobs or history":
+    let jobCount = listJobs().len
+    let logCount = recentLogs(1000).len
+    let runCount = recentRuns(1000).len
+    for path in Mutations:
+      let response = app.request(HttpPost, path, session.cookie,
+        fields = [("name", "csrf-attack"), ("execution_command", "echo unsafe")],
+        headers = [("Origin", Origin)])
+      check response.response.code == Http403
+    check listJobs().len == jobCount
+    check getJob("tick").state == jsRunning
+    check recentLogs(1000).len == logCount
+    check recentRuns(1000).len == runCount
+
+  test "every mutation rejects cross-origin requests even with a valid token":
+    let logCount = recentLogs(1000).len
+    for path in Mutations:
+      let response = app.request(HttpPost, path, session.cookie, session.token,
+        headers = [("Origin", "https://attacker.example")])
+      check response.response.code == Http403
+    check getJob("tick").state == jsRunning
+    check recentLogs(1000).len == logCount
+
+  test "tokens require the original signed browser session":
+    let other = app.browser()
+    for cookie in ["", other.cookie, session.cookie & "tampered"]:
+      for path in Mutations:
+        check app.request(HttpPost, path, cookie, session.token).response.code == Http403
+    check other.token != session.token
+
+  test "malformed tokens and cookies are rejected without server errors":
+    for token in ["invalid", repeat('0', 64), session.token & "extra"]:
+      check app.request(HttpPost, Mutations[2], session.cookie, token).response.code == Http403
+    for cookie in [CsrfSessionName & "=invalid", CsrfSessionName & "=."]:
+      check app.request(HttpPost, Mutations[2], cookie, session.token).response.code == Http403
+
+  test "origin comparison includes scheme, host, and effective port":
+    for origin in ["null", "http://127.0.0.1:8081", "https://127.0.0.1:8080",
+        "http://127.0.0.1:8080.attacker.example", "http://127.0.0.1:8080/",
+        "http://user@127.0.0.1:8080", "http://127.0.0.1:999999999999999999999",
+        "http://127.0.0.1:8080 http://attacker.example"]:
+      check app.request(HttpPost, Mutations[2], session.cookie, session.token,
+        headers = [("Origin", origin)]).response.code == Http403
+
+  test "unsafe fetch metadata and duplicate origin headers fail closed":
+    for site in ["cross-site", "same-site", "invalid"]:
+      check app.request(HttpPost, Mutations[2], session.cookie, session.token,
+        headers = [("Origin", Origin), ("Sec-Fetch-Site", site)]).response.code == Http403
+    check app.request(HttpPost, Mutations[2], session.cookie, session.token,
+      headers = [("Origin", Origin), ("Origin", Origin)]).response.code == Http403
+
+  test "Referer is a fallback and cannot override an invalid Origin":
+    for headers in [@[("Referer", "https://attacker.example/new")],
+        @[("Origin", "null"), ("Referer", Origin & "/new")]]:
+      check app.request(HttpPost, Mutations[2], session.cookie, session.token,
+        headers = headers).response.code == Http403
+    check app.request(HttpPost, Mutations[2], session.cookie, session.token,
+      headers = [("Referer", Origin & "/jobs/tick?tab=logs")]).response.code == Http200
+    check getJob("tick").state == jsPaused
+
+  test "form submissions create and edit jobs with their session token":
+    let created = app.request(HttpPost, "/jobs", session.cookie, session.token,
+      fields = [("name", "csrf-valid"), ("scheduler_type", "interval"),
+        ("interval_value", "1"), ("interval_unit", "hours"),
+        ("execution_command", "printf 'created'")],
+      headers = [("Origin", Origin), ("Sec-Fetch-Site", "same-origin")])
+    check created.response.code == Http303
+    check jobExists("csrf-valid")
+    let edited = app.request(HttpPost, "/jobs/csrf-valid", session.cookie, session.token,
+      fields = [("scheduler_type", "interval"), ("interval_value", "2"),
+        ("interval_unit", "hours"), ("execution_command", "printf 'edited'")],
+      headers = [("Origin", Origin)])
+    check edited.response.code == Http303
+    check getJob("csrf-valid").intervalSeconds == 7200
+    check getJob("csrf-valid").executionCommand == "printf 'edited'"
+    discard stopJob("csrf-valid")
+
+  test "validation error pages retain tokens for corrected submissions":
+    for path in ["/jobs", "/jobs/tick"]:
+      let response = app.request(HttpPost, path, session.cookie, session.token,
+        fields = [("name", "x"), ("execution_command", "")])
+      check response.response.code == Http400
+      check response.response.body.contains("value=\"" & session.token & "\"")
+
+  test "HTMX actions can repeat and refreshed controls retain their header":
+    for action in ["pause", "resume", "pause"]:
+      let response = app.request(HttpPost, "/jobs/tick/action?action=" & action,
+        session.cookie, headers = [(CsrfHeaderName, session.token),
+          ("Origin", Origin), ("HX-Request", "true")])
+      check response.response.code == Http200
+      check response.response.body.contains("hx-headers=")
+      check response.response.body.contains(CsrfHeaderName)
+      check response.response.body.contains(session.token)
+      check response.response.body.contains("hx-swap-oob=\"outerHTML\"")
+    check getJob("tick").state == jsPaused
+
+  test "token-protected clients work without browser origin headers":
+    check app.request(HttpPost, Mutations[2], session.cookie, session.token).response.code == Http200
+
+  test "TLS proxy origin checks require preserved Host and HTTPS protocol":
+    check app.request(HttpPost, Mutations[2], session.cookie, session.token,
+      headers = [("Origin", "https://127.0.0.1:8080"),
+        ("X-Forwarded-Proto", "https")]).response.code == Http200
+
+  test "origin comparison normalizes host casing, default ports, and IPv6":
+    for (host, origin) in [("LOCALHOST", "http://localhost:80"),
+        ("localhost:80", "http://LOCALHOST"), ("[::1]:8080", "http://[::1]:8080")]:
+      let response = app.request(HttpPost, "/jobs/tick/action?action=pause",
+        session.cookie, session.token, headers = [("Host", host), ("Origin", origin)])
+      check response.response.code == Http200
+      discard resumeJob("tick")
+
+  test "GET recovers a malformed cookie and HTTPS sessions carry Secure":
+    let response = app.request(HttpGet, "/new", CsrfSessionName & "=invalid",
+      headers = [("X-Forwarded-Proto", "https")])
+    check response.response.code == Http200
+    check response.csrfToken().len == 64
+    let cookie = response.response.headers.getTables()["set-cookie"][0]
+    check cookie.contains("; Secure")
+
+  test "tokens supplied only in query strings are rejected":
+    let response = app.request(HttpPost, Mutations[2] & "&csrf_token=" & session.token,
+      session.cookie)
+    check response.response.code == Http403
+
+  test "playground deployment accepts a valid token":
+    let response = app.request(HttpPost, "/playground/deploy", session.cookie, session.token,
+      headers = [("Origin", Origin)])
+    check response.response.code == Http200
+    check recentLogs(1, "ingest_logs").len == 1
+    waitFor sleepAsync(150)
+
+  test "all mutation pages render tokens and keep them out of preview URLs":
+    for path in ["/new", "/jobs/tick/edit", "/jobs", "/jobs/tick", "/playground"]:
+      let response = app.request(HttpGet, path, session.cookie)
+      check response.response.code == Http200
+      check response.response.body.contains(session.token)
+      check response.response.headers.getTables()["cache-control"] == @["no-store"]
+      check response.response.headers.getTables()["referrer-policy"] == @["same-origin"]
+      if path in ["/new", "/jobs/tick/edit"]:
+        check response.response.body.contains("hx-params=\"not csrf_token\"")
+    let page = app.request(HttpGet, "/new")
+    let cookie = page.response.headers.getTables()["set-cookie"][0]
+    check cookie.contains("HttpOnly")
+    check cookie.contains("SameSite=Strict")
+    check cookie.contains("Path=/")
+
+  test "server restart invalidates old signed sessions":
+    let restarted = newDashboardApp()
+    restarted.middlewares.insert(mockingMiddleware(), 0)
+    check restarted.request(HttpPost, Mutations[2], session.cookie,
+      session.token).response.code == Http403

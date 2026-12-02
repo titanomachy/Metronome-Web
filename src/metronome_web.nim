@@ -4,7 +4,7 @@ import prologue
 import prologue/middlewares/staticfile
 import karax/vdom
 
-import database, models, runtime, system_metrics, ui
+import database, models, runtime, security, system_metrics, ui
 
 proc parseIntOr(value: string; fallback = 0): int =
   try:
@@ -43,7 +43,8 @@ proc jobsOverview(ctx: Context) {.async, gcsafe.} =
     ctx.getQueryParams("q", "").strip(),
     ctx.getQueryParams("status", "all").strip().toLowerAscii(),
     ctx.getQueryParams("kind", "all").strip().toLowerAscii(),
-    max(1, ctx.getQueryParams("page", "1").parseIntOr(1))
+    max(1, ctx.getQueryParams("page", "1").parseIntOr(1)),
+    ctx.csrfToken()
   ))
 
 proc jobDetail(ctx: Context) {.async, gcsafe.} =
@@ -51,10 +52,10 @@ proc jobDetail(ctx: Context) {.async, gcsafe.} =
   if not jobExists(id):
     resp htmlResponse(notFoundPage("No job named '" & id & "' is registered."), Http404)
   else:
-    resp htmlResponse(jobPage(getJob(id)))
+    resp htmlResponse(jobPage(getJob(id), ctx.csrfToken()))
 
 proc newJob(ctx: Context) {.async, gcsafe.} =
-  resp htmlResponse(newJobPage())
+  resp htmlResponse(newJobPage(csrf = ctx.csrfToken()))
 
 proc intervalFromForm(ctx: Context): tuple[value, unit: string; seconds: int] =
   let submittedValue = ctx.getFormParams("interval_value", "").strip()
@@ -143,7 +144,7 @@ proc createJob(ctx: Context) {.async, gcsafe.} =
       error = "Metronome rejected this schedule: " & exc.msg
 
   if error.len > 0:
-    resp htmlResponse(newJobPage(job, error), Http400)
+    resp htmlResponse(newJobPage(job, error, ctx.csrfToken()), Http400)
   else:
     insertJob(job)
     registerJob(job, startImmediately = true)
@@ -155,7 +156,7 @@ proc editJob(ctx: Context) {.async, gcsafe.} =
   if not jobExists(id):
     resp htmlResponse(notFoundPage("No job named '" & id & "' is registered."), Http404)
   else:
-    resp htmlResponse(editJobPage(getJob(id)))
+    resp htmlResponse(editJobPage(getJob(id), csrf = ctx.csrfToken()))
 
 proc saveJobChanges(ctx: Context) {.async, gcsafe.} =
   let id = ctx.getPathParams("id", "")
@@ -173,7 +174,7 @@ proc saveJobChanges(ctx: Context) {.async, gcsafe.} =
       error = "Metronome rejected this schedule: " & exc.msg
 
   if error.len > 0:
-    resp htmlResponse(editJobPage(job, error), Http400)
+    resp htmlResponse(editJobPage(job, error, ctx.csrfToken()), Http400)
   else:
     updateJob(job)
     replaceJob(job)
@@ -202,7 +203,7 @@ proc jobAction(ctx: Context) {.async, gcsafe.} =
     let job = getJob(id)
     let status = jobStatus(job)
     status.setAttr("hx-swap-oob", "outerHTML")
-    resp htmlResponse($jobControls(job) & $status)
+    resp htmlResponse($jobControls(job, ctx.csrfToken()) & $status)
 
 proc dashboardPartial(ctx: Context) {.async, gcsafe.} =
   resp htmlResponse($dashboardContent())
@@ -238,7 +239,7 @@ proc previewPartial(ctx: Context) {.async, gcsafe.} =
   ))
 
 proc playground(ctx: Context) {.async, gcsafe.} =
-  resp htmlResponse(playgroundPage())
+  resp htmlResponse(playgroundPage(ctx.csrfToken()))
 
 proc deployPlayground(ctx: Context) {.async, gcsafe.} =
   addLog("ingest_logs", "info", "Playground configuration deployed to Cluster-01.")
@@ -248,19 +249,22 @@ proc deployPlayground(ctx: Context) {.async, gcsafe.} =
 proc notFound(ctx: Context) {.async, gcsafe.} =
   resp htmlResponse(notFoundPage("The requested dashboard route does not exist."), Http404)
 
-proc main() {.async.} =
-  initDatabase()
-  initRuntime()
-  initSystemMetrics()
+proc configuredPort*(value: string): Port =
+  ## Invalid, overflowing, or out-of-range PORT values fall back to 8080.
+  let number = value.parseIntOr(8080)
+  Port(if number in 1..65535: number else: 8080)
 
-  let portNumber = getEnv("PORT", "8080").parseIntOr(8080)
+proc newDashboardApp*(): Prologue =
+  ## Assemble the production middleware and routes without starting services.
   let settings = prologue.newSettings(
     appName = "Metronome Precision",
     address = getEnv("HOST", "127.0.0.1"),
-    port = Port(portNumber),
+    port = configuredPort(getEnv("PORT", "8080")),
+    secretKey = newCsrfToken(),
     debug = getEnv("PROLOGUE_DEBUG", "false") == "true"
   )
   var app = newApp(settings = settings)
+  app.use(csrfProtection())
   app.use(staticFileMiddleware("public", "node_modules/htmx.org/dist"))
   app.addRoute("/app.css", redirectTo("public/app.css"), HttpGet)
   app.addRoute("/app.js", redirectTo("public/app.js"), HttpGet)
@@ -283,7 +287,13 @@ proc main() {.async.} =
   app.addRoute("/playground", playground, HttpGet)
   app.addRoute("/playground/deploy", deployPlayground, HttpPost)
   app.addRoute("/{path}$", notFound, HttpGet)
-  await app.runAsync()
+  result = app
+
+proc main() {.async.} =
+  initDatabase()
+  initRuntime()
+  initSystemMetrics()
+  await newDashboardApp().runAsync()
 
 when isMainModule:
   waitFor main()

@@ -1,8 +1,8 @@
-import std/[options, strformat, strutils, tables, times, uri]
+import std/[json, options, strformat, strutils, tables, times, uri]
 
 import karax/[karaxdsl, vdom]
 
-import database, models, runtime
+import database, models, runtime, security
 
 const
   VersionLabel = "HEAD"
@@ -472,27 +472,34 @@ proc kindFilterSelect(selectedKind: string): VNode =
   result.setAttr("aria-label", "Filter by scheduler type")
   result.setAttr("data-auto-submit", "true")
 
-proc inventoryAction(jobId, action, iconName, title, tone: string): VNode =
+proc csrfField(csrf: string): VNode =
+  buildHtml(input(`type` = "hidden", name = CsrfFieldName, value = csrf))
+
+proc csrfHeaders(csrf: string): string =
+  $(%* {CsrfHeaderName: csrf})
+
+proc inventoryAction(jobId, action, iconName, title, tone, csrf: string): VNode =
   result = buildHtml(form(class = "inventory-action-form", `method` = "post",
       action = "/jobs/" & jobId & "/action?action=" & action & "&return=jobs")):
+    csrfField(csrf)
     button(class = "inventory-action " & tone, `type` = "submit", title = title):
       icon(iconName)
 
-proc inventoryActions(job: Job): VNode =
+proc inventoryActions(job: Job; csrf: string): VNode =
   let state = runtimeState(job)
   result = buildHtml(tdiv(class = "inventory-actions")):
     if state == jsPaused:
-      inventoryAction(job.id, "resume", "play_arrow", "Resume", "action-running")
+      inventoryAction(job.id, "resume", "play_arrow", "Resume", "action-running", csrf)
     elif state == jsRunning:
-      inventoryAction(job.id, "pause", "pause", "Pause", "action-paused")
+      inventoryAction(job.id, "pause", "pause", "Pause", "action-paused", csrf)
     a(class = "inventory-action action-edit", href = "/jobs/" & job.id & "/edit",
         title = "Edit"):
       icon("edit_square")
     if state != jsStopped:
-      inventoryAction(job.id, "trigger", "bolt", "Run now", "action-running")
+      inventoryAction(job.id, "trigger", "bolt", "Run now", "action-running", csrf)
 
 proc jobsInventory*(query = ""; statusFilter = "all"; kindFilter = "all";
-    requestedPage = 1): VNode =
+    requestedPage = 1; csrf = ""): VNode =
   let selectedStatus = if statusFilter in ["running", "paused", "failed"]:
       statusFilter else: "all"
   let selectedKind = if kindFilter in ["cron", "interval", "timer", "one-shot"]:
@@ -570,7 +577,7 @@ proc jobsInventory*(query = ""; statusFilter = "all"; kindFilter = "all";
                       icon(resultTone.iconName)
                       text resultTone.label
                   td:
-                    inventoryActions(job)
+                    inventoryActions(job, csrf)
       tdiv(class = "inventory-pagination"):
         p:
           if filtered.len == 0:
@@ -594,9 +601,9 @@ proc jobsInventory*(query = ""; statusFilter = "all"; kindFilter = "all";
               text "Next"
 
 proc jobsPage*(query = ""; statusFilter = "all"; kindFilter = "all";
-    page = 1): string =
+    page = 1; csrf = ""): string =
   document("Jobs Inventory", "jobs",
-    jobsInventory(query, statusFilter, kindFilter, page),
+    jobsInventory(query, statusFilter, kindFilter, page, csrf),
     searchForm = "jobs-filter-form", searchValue = query,
     topbarTitle = "Scheduler Dashboard")
 
@@ -613,9 +620,10 @@ proc actionButton(label, iconName, action, jobId, className: string; confirm = "
     attrs.add(("hx-confirm", confirm))
   discard result.setAttrs(attrs)
 
-proc jobControls*(job: Job): VNode =
+proc jobControls*(job: Job; csrf = ""): VNode =
   let state = runtimeState(job)
-  result = buildHtml(tdiv(class = "job-controls", id = "job-controls")):
+  result = buildHtml(tdiv(class = "job-controls", id = "job-controls",
+      `hx-headers` = csrfHeaders(csrf))):
     if state == jsPaused:
       actionButton("Resume", "play_arrow", "resume", job.id, "control-button control-resume")
     elif state == jsRunning:
@@ -704,7 +712,7 @@ proc metricCard(iconName, label, value, tone: string): VNode =
       strong:
         text value
 
-proc jobPage*(job: Job): string =
+proc jobPage*(job: Job; csrf = ""): string =
   let totals = runTotals(job.id)
   let successRate = if totals.total == 0: 100.0 else: 100.0 * float(totals.total - totals.failed) / float(totals.total)
   let body = buildHtml(tdiv(class = "page-canvas detail-page")):
@@ -720,7 +728,7 @@ proc jobPage*(job: Job): string =
         h1:
           text job.id
         jobStatus(job)
-      jobControls(job)
+      jobControls(job, csrf)
     section(class = "detail-top-grid"):
       configCard(job)
       predictedTimeline(job)
@@ -881,7 +889,7 @@ proc jobPreview*(name, schedulerType, minute, hour, dom, month, dow: string;
       asyncEnabled, throttle, intervalValue, intervalUnit, timerExpression,
       oneShotValue, oneShotTimezone, executionCommand, workingDirectory))
 
-proc jobEditorPage(job: Job; isEditing: bool; error = ""): string =
+proc jobEditorPage(job: Job; isEditing: bool; error = ""; csrf = ""): string =
   let
     pageTitle = if isEditing: "Edit " & job.id else: "Create New Execution Job"
     pageIntro = if isEditing:
@@ -928,8 +936,10 @@ proc jobEditorPage(job: Job; isEditing: bool; error = ""): string =
           text error
       form(id = "job-form", action = formAction, `method` = "post",
           `hx-get` = "/partials/job-preview",
+          `hx-params` = "not csrf_token",
           `hx-trigger` = "input changed delay:200ms, change",
           `hx-target` = "#dsl-preview", `hx-swap` = "outerHTML"):
+        csrfField(csrf)
         label(class = "field-label"):
           span:
             text "JOB IDENTITY"
@@ -1139,14 +1149,14 @@ proc jobEditorPage(job: Job; isEditing: bool; error = ""): string =
         text "Copy DSL Snippet"
   document(pageTitle, "jobs", body, false)
 
-proc newJobPage*(error = ""): string =
-  jobEditorPage(Job(kind: jkCron, intervalSeconds: 60, asyncEnabled: true), false, error)
+proc newJobPage*(error = ""; csrf = ""): string =
+  jobEditorPage(Job(kind: jkCron, intervalSeconds: 60, asyncEnabled: true), false, error, csrf)
 
-proc newJobPage*(job: Job; error = ""): string =
-  jobEditorPage(job, false, error)
+proc newJobPage*(job: Job; error = ""; csrf = ""): string =
+  jobEditorPage(job, false, error, csrf)
 
-proc editJobPage*(job: Job; error = ""): string =
-  jobEditorPage(job, true, error)
+proc editJobPage*(job: Job; error = ""; csrf = ""): string =
+  jobEditorPage(job, true, error, csrf)
 
 const PlaygroundCode* = """import metronome, os
 
@@ -1237,11 +1247,12 @@ proc playgroundResult*(deployed = false): VNode =
         for height in [8, 18, 14, 24, 9, 38, 14, 19, 31, 10, 22, 48]:
           heightBar(height, "px")
 
-proc playgroundPage*(): string =
+proc playgroundPage*(csrf = ""): string =
   let body = buildHtml(tdiv(class = "playground-layout")):
     form(class = "editor-pane", id = "playground-form",
         `hx-post` = "/playground/deploy", `hx-target` = "#playground-result",
         `hx-swap` = "outerHTML"):
+      csrfField(csrf)
       tdiv(class = "editor-tabs"):
         span:
           text "Pulse in 1.7s"
