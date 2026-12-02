@@ -188,7 +188,47 @@ panel and updates canonical `run_at` before HTMX serializes a preview or the
 form is submitted. The script is required for changing schedule types and
 combining one-shot date and time inputs.
 
+## Interactive controls and DSL previews
+
+**Copy DSL Snippet** copies the current preview and keeps its icon while showing
+success or failure in the label. Clipboard access requires localhost or HTTPS
+and browser permission. If access fails, select and copy the code manually.
+
+Previews include the imports needed for Metronome 0.5.2, with Nim string escaping
+before HTML rendering. They declare `clusterJobs`; call `clusterJobs.serve()` in
+your own program to start it. The illustrative `execCmdEx` callback is synchronous;
+dashboard commands use the timeout and cancellation runtime described above.
+
+Editor breadcrumbs return to **Jobs Inventory**. Inventory row actions retain
+the search, status, scheduler type, and page. Detail pages hide the dashboard's
+activity search. Icon-only topbar controls have accessible names.
+
+The Playground's **Deploy All Jobs** button submits its editor form with CSRF
+protection. Deployment remains a demo hook that triggers the existing
+`ingest_logs` job; it does not evaluate the editor text. A missing demo job
+returns HTTP 404. The sample code can also compile as a standalone scheduler.
+
 ## Examples
+
+[`examples/interactive_controls.nim`](examples/interactive_controls.nim) exports
+the four DSL previews and Playground sample to `build/examples/snippets/`, then
+checks navigation and control markup using an in-memory database:
+
+```bash
+nim c --out:build/examples/interactive_controls examples/interactive_controls.nim
+./build/examples/interactive_controls
+nim check build/examples/snippets/interval.nim
+```
+
+![Exporting DSL examples and checking interactive control markup](assets/interactive-controls.gif)
+
+[Source recording](docs/recordings/interactive-controls.cast). Capture with
+Asciinema 3.2.1 at 80 columns × 12 rows, using the command in the recording
+header (copy the compiled example to `/tmp/metronome-web-interactive-controls-demo`).
+Render with Agg 1.9.0, `--text-font-family 'DejaVu Sans Mono' --font-size 18
+--line-height 1.4 --renderer swash --theme github-dark --idle-time-limit 1
+--last-frame-duration 2`. The verified GIF has 10 frames at 889 × 328 pixels;
+its first and last frames have no blank flashes, clipping, or cursor remnants.
 
 [`examples/dashboard_accuracy.nim`](examples/dashboard_accuracy.nim) demonstrates
 per-job history, pending/stopped badges, inventory filters, UTC forecasts, and
@@ -276,6 +316,14 @@ Ordinary HTML clients can instead submit the `csrf_token` form field with the
 session cookie.
 
 ## Development and documentation
+
+`nimble test` compile-checks the actual text extracted from every DSL schedule
+preview with async and thread callbacks, escaped literals, numeric interval
+fallbacks, and the Playground sample. These checks do not execute the snippets;
+generated sources and their isolated compiler cache stay in `build/tests/`.
+Focused HTTP regressions check inventory redirects, query encoding, and missing
+Playground demo jobs. Browser checks cover clipboard success/failure, overlapping
+clicks, icon preservation, timer presets, and real HTMX Playground submission.
 
 UI regressions cover per-job history beyond 80 busy executions, pending/stopped
 badges and filters, paused history after resume, UTC dates across daylight-saving

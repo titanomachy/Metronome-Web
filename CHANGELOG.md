@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Category 06 — Interactive controls, DSL preview, playground, and accessibility fixes
+
+- Preserve the copy icon and original label, handle unavailable or denied
+  clipboard access, and ignore stale results from overlapping copy clicks.
+- Hide activity search on job detail pages, return editor breadcrumbs to `/jobs`,
+  and preserve inventory search, filters, and pagination after row actions.
+  Read inventory query values once to preserve literal plus and percent escapes.
+- Generate compilable Metronome declarations with the required imports and
+  Nim/HTML escaping for all string literals; normalize interval numeric syntax.
+- Attach the Playground deploy button to its form, replace the sample with
+  Metronome 0.5.2 DSL, and return 404 before writes/execution when `ingest_logs`
+  is absent. Deployment continues to use the existing demo hook.
+- Use standard hyphenated data/ARIA attributes and name icon-only topbar controls.
+- Add compiler, UI, HTTP, and Chromium regressions, generated UI API docs, and
+  an export example with a reproducible terminal recording and GIF.
+
 ### Category 05 — Dashboard, inventory, and job detail UI accuracy
 
 - Fetch each job's latest retained run for dashboard activity, preventing busy

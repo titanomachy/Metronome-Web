@@ -1,4 +1,4 @@
-document.addEventListener('DOMContentLoaded', () => {
+document.addEventListener('DOMContentLoaded', async () => {
   const result = document.createElement('pre');
   result.id = 'browser-test-result';
   document.body.append(result);
@@ -6,12 +6,30 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!condition) throw new Error(message);
   };
   try {
+    if (location.pathname === '/playground') {
+      const form = document.querySelector('#playground-form');
+      const deploy = document.querySelector('.deploy-all');
+      check(deploy.form === form, 'Deploy button is not attached to its form');
+      let request;
+      form.addEventListener('htmx:configRequest', (event) => {
+        request = event.detail;
+        event.preventDefault();
+      });
+      form.elements.code.value += '\n# edited sample';
+      deploy.click();
+      check(request?.verb === 'post' && request.path === '/playground/deploy',
+        'Deploy did not submit through HTMX');
+      check(request.parameters.csrf_token === 'browser-test-token', 'Deploy omitted CSRF token');
+      check(request.parameters.code.endsWith('# edited sample'), 'Deploy omitted editor text');
+      result.textContent = 'PASS';
+      return;
+    }
     const form = document.querySelector('#job-form');
     const field = (name) => form.elements[name];
     const controls = 'input, select, textarea, button';
     const checkPanels = (selected) => {
-      form.querySelectorAll('[data_type_panel]').forEach((panel) => {
-        const active = panel.getAttribute('data_type_panel') === selected;
+      form.querySelectorAll('[data-type-panel]').forEach((panel) => {
+        const active = panel.getAttribute('data-type-panel') === selected;
         panel.querySelectorAll(controls).forEach((control) => {
           check(control.disabled !== active, `Incorrect disabled state: ${control.name}`);
         });
@@ -62,6 +80,10 @@ document.addEventListener('DOMContentLoaded', () => {
       check(!('minute' in values) && !('run_at' in values), 'Inactive fields leaked');
       values = select('timer');
       check('oncalendar' in values && !('interval_value' in values), 'Timer panel was stale');
+      const preset = form.querySelector('[data-timer-value="daily Europe/Amsterdam"]');
+      check(preset && preset.dataset.timerValue === 'daily Europe/Amsterdam', 'Preset data attribute missing');
+      preset.click();
+      check(field('oncalendar').value === 'daily Europe/Amsterdam', 'Timer preset did not update its input');
       select('one-shot');
       field('run_date').value = '2030-07-14';
       field('run_time').value = '23:15';
@@ -82,6 +104,52 @@ document.addEventListener('DOMContentLoaded', () => {
       check(new FormData(form).get('run_at') === '2030-07-14T13:30', 'Submit used stale run_at');
       values = select('cron');
       check('minute' in values && !('run_at' in values), 'Switch back to cron leaked one-shot');
+
+      const copy = document.querySelector('[data-copy-target]');
+      const label = copy.querySelector('[data-copy-label]');
+      const icon = copy.querySelector('.material-symbols-outlined');
+      const originalLabel = label.textContent;
+      const pending = [];
+      const unhandled = [];
+      window.addEventListener('unhandledrejection', (event) => unhandled.push(event.reason));
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: {
+        writeText: (text) => new Promise((resolve, reject) => pending.push({ text, resolve, reject })),
+      } });
+      // Reinitialization after HTMX swaps must not register extra handlers.
+      document.dispatchEvent(new Event('htmx:afterSwap'));
+      copy.click();
+      document.querySelector('#dsl-preview').textContent = 'updated preview';
+      copy.click();
+      check(pending.length === 2, 'Copy handler registered more than once');
+      check(pending[1].text === 'updated preview', 'Copy used an old preview');
+      pending[1].resolve();
+      await Promise.resolve();
+      check(label.textContent === 'Copied to clipboard', 'Copy success feedback missing');
+      pending[0].reject(new Error('older click denied'));
+      await Promise.resolve();
+      check(label.textContent === 'Copied to clipboard', 'Older promise overwrote latest feedback');
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      check(label.textContent === originalLabel, 'Repeated clicks corrupted the original label');
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined });
+      copy.click();
+      check(label.textContent === 'Copy failed; try again', 'Unavailable clipboard was not handled');
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: {
+        writeText: () => { throw new Error('clipboard denied'); },
+      } });
+      copy.click();
+      check(label.textContent === 'Copy failed; try again', 'Synchronous clipboard error escaped');
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: {
+        writeText: () => Promise.reject(new Error('clipboard rejected')),
+      } });
+      copy.click();
+      await Promise.resolve();
+      check(label.textContent === 'Copy failed; try again', 'Clipboard rejection was not handled');
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      check(label.textContent === originalLabel, 'Failure feedback did not reset');
+      check(copy.querySelector('.material-symbols-outlined') === icon &&
+        icon.textContent === 'content_copy', 'Copy destroyed the icon');
+      check(copy.querySelector('[data-copy-label]') === label, 'Copy replaced the label node');
+      check(unhandled.length === 0, 'Clipboard error became an unhandled rejection');
     }
     result.textContent = 'PASS';
   } catch (error) {

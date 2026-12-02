@@ -1,4 +1,4 @@
-import std/[asyncdispatch, json, net, options, os, strutils, tables]
+import std/[asyncdispatch, json, net, options, os, strtabs, strutils, tables]
 
 import prologue
 import prologue/middlewares/staticfile
@@ -38,14 +38,19 @@ proc systemLoadApi(ctx: Context) {.async, gcsafe.} =
     "samples": samples
   })
 
+proc inventoryFilters(ctx: Context): tuple[query, status, kind: string; page: int] =
+  # Prologue's request parser has already URL-decoded this table. Its
+  # getQueryParams() decodes again, corrupting literal '+' and percent escapes.
+  let params = ctx.request.queryParams
+  (params.getOrDefault("q", "").strip(),
+    params.getOrDefault("status", "all").strip().toLowerAscii(),
+    params.getOrDefault("kind", "all").strip().toLowerAscii(),
+    max(1, params.getOrDefault("page", "1").parseIntOr(1)))
+
 proc jobsOverview(ctx: Context) {.async, gcsafe.} =
-  resp htmlResponse(jobsPage(
-    ctx.getQueryParams("q", "").strip(),
-    ctx.getQueryParams("status", "all").strip().toLowerAscii(),
-    ctx.getQueryParams("kind", "all").strip().toLowerAscii(),
-    max(1, ctx.getQueryParams("page", "1").parseIntOr(1)),
-    ctx.csrfToken()
-  ))
+  let filters = ctx.inventoryFilters()
+  resp htmlResponse(jobsPage(filters.query, filters.status, filters.kind,
+    filters.page, ctx.csrfToken()))
 
 proc jobDetail(ctx: Context) {.async, gcsafe.} =
   let id = ctx.getPathParams("id", "")
@@ -231,7 +236,9 @@ proc jobAction(ctx: Context) {.async, gcsafe.} =
   if not succeeded:
     resp htmlResponse("<p class=\"form-error\">The requested action could not be applied.</p>", Http409)
   elif ctx.getQueryParams("return", "") == "jobs":
-    resp redirect("/jobs", Http303)
+    let filters = ctx.inventoryFilters()
+    resp redirect(jobsHref(filters.query, filters.status, filters.kind,
+      filters.page), Http303)
   else:
     let job = getJob(id)
     let status = jobStatus(job)
@@ -272,6 +279,12 @@ proc playground(ctx: Context) {.async, gcsafe.} =
   resp htmlResponse(playgroundPage(ctx.csrfToken()))
 
 proc deployPlayground(ctx: Context) {.async, gcsafe.} =
+  # Existing databases may have removed demo jobs. Check before the log's
+  # foreign-key insert and before scheduling any asynchronous execution.
+  if not jobExists("ingest_logs"):
+    resp htmlResponse("<div id=\"playground-result\" class=\"form-error\" role=\"alert\">" &
+      "Playground demo job 'ingest_logs' is not registered.</div>", Http404)
+    return
   addLog("ingest_logs", "info", "Playground configuration deployed to Cluster-01.")
   asyncCheck executeJob("ingest_logs")
   resp htmlResponse($playgroundResult(true))

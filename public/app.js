@@ -235,8 +235,8 @@
     const form = document.querySelector('#job-form');
     if (form) {
       const selected = form.querySelector('input[name="scheduler_type"]:checked')?.value || 'cron';
-      form.querySelectorAll('[data_type_panel]').forEach((panel) => {
-        const type = panel.getAttribute('data_type_panel');
+      form.querySelectorAll('[data-type-panel]').forEach((panel) => {
+        const type = panel.getAttribute('data-type-panel');
         const isActive = type === selected;
         panel.classList.toggle('schedule-panel-active', isActive);
         panel.querySelectorAll('input, select, textarea, button').forEach((control) => {
@@ -271,28 +271,45 @@
       const output = document.querySelector('#throttle-output');
       if (throttle && output) output.textContent = `${throttle.value}ms`;
 
-      form.querySelectorAll('[data_timer_value]').forEach((button) => {
+      form.querySelectorAll('[data-timer-value]').forEach((button) => {
         if (button.dataset.timerPresetReady) return;
         button.dataset.timerPresetReady = 'true';
         button.addEventListener('click', () => {
           const input = form.elements.oncalendar;
           if (!input) return;
-          input.value = button.getAttribute('data_timer_value');
+          input.value = button.getAttribute('data-timer-value');
           input.dispatchEvent(new Event('input', { bubbles: true }));
         });
       });
     }
 
-    document.querySelectorAll('[data_copy_target]').forEach((button) => {
+    document.querySelectorAll('[data-copy-target]').forEach((button) => {
       if (button.dataset.copyReady) return;
+      const label = button.querySelector('[data-copy-label]');
+      if (!label) return;
       button.dataset.copyReady = 'true';
+      const originalLabel = label.textContent;
+      let resetTimer;
+      let latestRequest = 0;
       button.addEventListener('click', async () => {
-        const target = document.getElementById(button.getAttribute('data_copy_target'));
+        const target = document.getElementById(button.dataset.copyTarget);
         if (!target) return;
-        await navigator.clipboard.writeText(target.textContent || '');
-        const original = button.textContent;
-        button.textContent = 'Copied to clipboard';
-        window.setTimeout(() => { button.textContent = original; }, 1400);
+        const request = ++latestRequest;
+        window.clearTimeout(resetTimer);
+        try {
+          if (!navigator.clipboard?.writeText) throw new Error('Clipboard unavailable');
+          await navigator.clipboard.writeText(target.textContent || '');
+          if (request !== latestRequest) return;
+          label.textContent = 'Copied to clipboard';
+        } catch {
+          if (request !== latestRequest) return;
+          label.textContent = 'Copy failed; try again';
+        }
+        // Only the latest click may update or restore feedback. Keep the
+        // original label and icon nodes intact across overlapping promises.
+        resetTimer = window.setTimeout(() => {
+          if (request === latestRequest) label.textContent = originalLabel;
+        }, 1400);
       });
     });
 

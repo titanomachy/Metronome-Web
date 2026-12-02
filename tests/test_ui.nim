@@ -1,4 +1,4 @@
-import std/[htmlparser, os, sequtils, strtabs, strutils, tables, unittest, xmltree]
+import std/[htmlparser, os, sequtils, strtabs, strutils, tables, unittest, uri, xmltree]
 import karax/vdom
 
 import ../src/[database, models, ui]
@@ -19,6 +19,68 @@ suite "Metronome dashboard UI":
 
   teardown:
     removeTestDatabase()
+
+  test "detail hides activity search and editor breadcrumbs return to inventory":
+    let detail = parseHtml(jobPage(getJob("tick")))
+    check not detail.findAll("input").anyIt(it.attr("type") == "search")
+    for html in [newJobPage(), editJobPage(getJob("tick"))]:
+      let breadcrumb = parseHtml(html).findAll("div").filterIt(
+        it.attr("class") == "breadcrumb")
+      require breadcrumb.len == 1
+      let links = breadcrumb[0].findAll("a")
+      require links.len == 1
+      check links[0].innerText == "JOBS"
+      check links[0].attr("href") == "/jobs"
+
+  test "inventory actions retain filters and the displayed pagination page":
+    for index in 1 .. 30:
+      insertJob(Job(id: "paged-" & $index, kind: jkInterval,
+        intervalSeconds: 3600, expression: "every 1 hours", state: jsRunning))
+    let page = parseHtml(jobsPage("paged-", "running", "interval", 2))
+    let actions = page.findAll("form").filterIt(
+      it.attr("class") == "inventory-action-form")
+    require actions.len == 10
+    for form in actions:
+      let query = parseUri(form.attr("action")).query
+      let params = newStringTable()
+      for (key, value) in decodeQuery(query): params[key] = value
+      check params["q"] == "paged-"
+      check params["status"] == "running"
+      check params["kind"] == "interval"
+      check params["page"] == "2"
+      check params["return"] == "jobs"
+    let clamped = parseHtml(jobsPage("tick", "all", "all", 99))
+    check clamped.findAll("form").anyIt(it.attr("action").contains("page=1"))
+
+  test "HTML exposes standard data attributes and accessible controls":
+    for html in [dashboardPage(), jobPage(getJob("tick")), newJobPage(), playgroundPage()]:
+      check not html.contains("aria_label=")
+      check not html.contains("data_type_panel=")
+      check not html.contains("data_timer_value=")
+      check not html.contains("data_copy_target=")
+      let header = parseHtml(html).findAll("header")
+      require header.len == 1
+      let buttons = header[0].findAll("button")
+      require buttons.len == 2
+      for button in buttons:
+        check button.attr("aria-label").len > 0
+    let editor = parseHtml(newJobPage())
+    let copy = editor.findAll("button").filterIt(it.attr("data-copy-target") == "dsl-preview")
+    require copy.len == 1
+    check copy[0].findAll("span").anyIt(it.innerText == "content_copy")
+    check copy[0].findAll("span").anyIt(it.attrs.hasKey("data-copy-label") and
+      it.attr("aria-live") == "polite" and it.innerText == "Copy DSL Snippet")
+    check editor.findAll("div").anyIt(it.attr("aria-label") == "Timer schedule presets")
+
+  test "playground deploy button belongs to its form and sample is ordinary Nim text":
+    let page = parseHtml(playgroundPage("test-token"))
+    let button = page.findAll("button").filterIt(it.attr("class").contains("deploy-all"))
+    require button.len == 1
+    check button[0].attr("type") == "submit"
+    check button[0].attr("form") == "playground-form"
+    check page.findAll("textarea")[0].innerText == PlaygroundCode
+    check not PlaygroundCode.contains("\\\"")
+    check PlaygroundCode.contains("scheduler playgroundJobs:")
 
   test "dashboard keeps each job's latest run beyond the global activity window":
     addRun("warm-cache", "failed", "Quiet job failed", "2026-01-02T03:04:05", 1)
@@ -214,15 +276,15 @@ suite "Metronome dashboard UI":
     let page = newJobPage()
     check page.contains(">TIMER</strong>")
     check not page.contains(">ONCALENDAR</strong>")
-    check page.contains("data_type_panel=\"timer\"")
+    check page.contains("data-type-panel=\"timer\"")
     check page.contains("name=\"oncalendar\"")
-    check page.contains("data_timer_value=\"daily Europe/Amsterdam\"")
+    check page.contains("data-timer-value=\"daily Europe/Amsterdam\"")
     check page.contains("Metronome newTimer")
-    check page.contains("data_type_panel=\"interval\"")
+    check page.contains("data-type-panel=\"interval\"")
     check page.contains("name=\"interval_value\"")
     check page.contains("name=\"interval_unit\"")
     check page.contains("Metronome initTimeInterval")
-    check page.contains("data_type_panel=\"one-shot\"")
+    check page.contains("data-type-panel=\"one-shot\"")
     check page.contains("type=\"date\"")
     check page.contains("name=\"run_date\"")
     check page.contains("name=\"run_time\"")
@@ -281,7 +343,7 @@ suite "Metronome dashboard UI":
         of jkOneShot: "2030-07-14T23:15 UTC"
       let page = parseHtml(editJobPage(job))
       for panel in page.findAll("section"):
-        let panelType = panel.attr("data_type_panel")
+        let panelType = panel.attr("data-type-panel")
         if panelType.len == 0: continue
         for tag in ["input", "select", "textarea", "button"]:
           for control in panel.findAll(tag):

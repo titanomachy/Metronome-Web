@@ -4,6 +4,7 @@ import prologue
 import prologue/mocking
 import cookiejar
 import metronome except newSettings
+import db_connector/db_sqlite
 
 import ../src/[database, metronome_web, models, runtime, security]
 
@@ -371,6 +372,54 @@ suite "Dashboard CSRF policy on production routes":
     check response.response.code == Http200
     check recentLogs(1, "ingest_logs").len == 1
     waitFor sleepAsync(150)
+
+  test "inventory row actions redirect with encoded filters and pagination":
+    let query = "tick &status=stopped?#+%/é"
+    let response = app.request(HttpPost, "/jobs/tick/action?" &
+      encodeQuery([("action", "pause"), ("return", "jobs"), ("q", query),
+        ("status", "running"), ("kind", "interval"), ("page", "2"),
+        ("next", "https://attacker.example/")]), session.cookie, session.token)
+    check response.response.code == Http303
+    let target = parseUri(response.response.headers.getTables()["location"][0])
+    check target.path == "/jobs"
+    check target.hostname == ""
+    let params = newStringTable()
+    for (key, value) in decodeQuery(target.query): params[key] = value
+    check params.len == 4
+    check params["q"] == query
+    check params["status"] == "running"
+    check params["kind"] == "interval"
+    check params["page"] == "2"
+    check getJob("tick").state == jsPaused
+    let inventory = app.request(HttpGet, $target, session.cookie)
+    let search = parseHtml(inventory.response.body).findAll("input").filterIt(
+      it.attr("name") == "q")
+    require search.len == 1
+    check search[0].attr("value") == query
+
+  test "inventory action page values fall back safely before redirect":
+    for page in ["-1", "0", "invalid", "9999999999999999999999999999"]:
+      let response = app.request(HttpPost,
+        "/jobs/tick/action?action=pause&return=jobs&page=" & page,
+        session.cookie, session.token)
+      check response.response.code == Http303
+      check response.response.headers.getTables()["location"][0].endsWith("page=1")
+      discard resumeJob("tick")
+
+  test "playground without its demo job returns 404 before logging or execution":
+    waitFor stopRuntime()
+    let db = open(TestDb, "", "", "")
+    db.exec(sql"DELETE FROM runs WHERE job_id = 'ingest_logs'")
+    db.exec(sql"DELETE FROM logs WHERE job_id = 'ingest_logs'")
+    db.exec(sql"DELETE FROM jobs WHERE id = 'ingest_logs'")
+    db.close()
+    let before = recentLogs(1000).len
+    let response = app.request(HttpPost, "/playground/deploy", session.cookie, session.token)
+    check response.response.code == Http404
+    check response.response.body.contains("demo job 'ingest_logs' is not registered")
+    waitFor sleepAsync(10)
+    check recentLogs(1000).len == before
+    check recentRuns(1, "ingest_logs").len == 0
 
   test "all mutation pages render tokens and keep them out of preview URLs":
     for path in ["/new", "/jobs/tick/edit", "/jobs", "/jobs/tick", "/playground"]:

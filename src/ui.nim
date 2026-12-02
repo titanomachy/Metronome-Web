@@ -117,7 +117,7 @@ proc topbar(title: string; showSearch = true; searchForm = "";
             input(`type` = "search", name = "q", placeholder = "Search jobs or logs...",
               `hx-get` = "/partials/activity", `hx-target` = "#activity-body",
               `hx-trigger` = "input changed delay:250ms", `hx-swap` = "outerHTML")
-      button(class = "icon-button", `type` = "button"):
+      button(class = "icon-button", `type` = "button", `aria-label` = "Notifications"):
         icon("notifications")
       tdiv(class = "admin-block"):
         tdiv:
@@ -125,7 +125,7 @@ proc topbar(title: string; showSearch = true; searchForm = "";
             text "Admin User"
           small:
             text "SRE Engine"
-        button(class = "avatar", `type` = "button"):
+        button(class = "avatar", `type` = "button", `aria-label` = "Account"):
           icon("account_circle")
 
 proc globalFooter(): VNode =
@@ -456,9 +456,13 @@ proc displayInventoryNextRun(job: Job): string =
   else:
     "Pending"
 
-proc jobsHref(query, statusFilter, kindFilter: string; page: int): string =
-  "/jobs?q=" & encodeUrl(query) & "&status=" & encodeUrl(statusFilter) &
-    "&kind=" & encodeUrl(kindFilter) & "&page=" & $page
+proc inventoryQuery(query, statusFilter, kindFilter: string; page: int): string =
+  encodeQuery([("q", query), ("status", statusFilter),
+    ("kind", kindFilter), ("page", $page)])
+
+proc jobsHref*(query, statusFilter, kindFilter: string; page: int): string =
+  ## Local inventory URL, preserving only its four supported query parameters.
+  "/jobs?" & inventoryQuery(query, statusFilter, kindFilter, page)
 
 proc statusFilterLink(label, value, query, selectedStatus,
     selectedKind: string): VNode =
@@ -498,25 +502,27 @@ proc csrfField(csrf: string): VNode =
 proc csrfHeaders(csrf: string): string =
   $(%* {CsrfHeaderName: csrf})
 
-proc inventoryAction(jobId, action, iconName, title, tone, csrf: string): VNode =
+proc inventoryAction(jobId, action, iconName, title, tone, csrf,
+    returnQuery: string): VNode =
   result = buildHtml(form(class = "inventory-action-form", `method` = "post",
-      action = "/jobs/" & jobId & "/action?action=" & action & "&return=jobs")):
+      action = "/jobs/" & jobId & "/action?action=" & action &
+        "&return=jobs&" & returnQuery)):
     csrfField(csrf)
     button(class = "inventory-action " & tone, `type` = "submit", title = title):
       icon(iconName)
 
-proc inventoryActions(job: Job; csrf: string): VNode =
+proc inventoryActions(job: Job; csrf, returnQuery: string): VNode =
   let state = runtimeState(job)
   result = buildHtml(tdiv(class = "inventory-actions")):
     if state == jsPaused:
-      inventoryAction(job.id, "resume", "play_arrow", "Resume", "action-running", csrf)
+      inventoryAction(job.id, "resume", "play_arrow", "Resume", "action-running", csrf, returnQuery)
     elif state == jsRunning:
-      inventoryAction(job.id, "pause", "pause", "Pause", "action-paused", csrf)
+      inventoryAction(job.id, "pause", "pause", "Pause", "action-paused", csrf, returnQuery)
     a(class = "inventory-action action-edit", href = "/jobs/" & job.id & "/edit",
         title = "Edit"):
       icon("edit_square")
     if state != jsStopped:
-      inventoryAction(job.id, "trigger", "bolt", "Run now", "action-running", csrf)
+      inventoryAction(job.id, "trigger", "bolt", "Run now", "action-running", csrf, returnQuery)
 
 proc jobsInventory*(query = ""; statusFilter = "all"; kindFilter = "all";
     requestedPage = 1; csrf = ""): VNode =
@@ -539,6 +545,7 @@ proc jobsInventory*(query = ""; statusFilter = "all"; kindFilter = "all";
   let page = min(max(requestedPage, 1), pageCount)
   let startIndex = (page - 1) * JobsPerPage
   let endIndex = min(startIndex + JobsPerPage, filtered.len)
+  let returnQuery = inventoryQuery(query, selectedStatus, selectedKind, page)
 
   result = buildHtml(tdiv(class = "page-canvas jobs-page", id = "jobs-inventory-data")):
     section(class = "jobs-overview-header"):
@@ -599,7 +606,7 @@ proc jobsInventory*(query = ""; statusFilter = "all"; kindFilter = "all";
                       icon(resultTone.iconName)
                       text resultTone.label
                   td:
-                    inventoryActions(job, csrf)
+                    inventoryActions(job, csrf, returnQuery)
       tdiv(class = "inventory-pagination"):
         p:
           if filtered.len == 0:
@@ -773,7 +780,7 @@ proc jobPage*(job: Job; csrf = ""): string =
       metricCard("error", "FAILURES", $totals.failed, "metric-red")
       metricCard("history", "TOTAL RUNS", $totals.total, "")
     logsPanel(job.id)
-  document(job.id, "jobs", body)
+  document(job.id, "jobs", body, false)
 
 proc notFoundPage*(message: string): string =
   let body = buildHtml(tdiv(class = "page-canvas centered-state")):
@@ -809,7 +816,7 @@ proc disableInactiveScheduleControls(node: VNode; inactive = false) =
   # Render real disabled attributes before JS/HTMX initializes, including hidden
   # canonical values and preset buttons. Disabled required fields cannot block
   # native submission and are excluded from form serialization.
-  let disabled = if node.getAttr("data_type_panel").len > 0:
+  let disabled = if node.getAttr("data-type-panel").len > 0:
     not node.class.contains("schedule-panel-active") else: inactive
   if disabled and node.kind in {VNodeKind.input, VNodeKind.select,
       VNodeKind.textarea, VNodeKind.button}:
@@ -854,7 +861,7 @@ proc intervalUnitOption(value, labelText, selectedUnit: string): VNode =
 
 proc timerPreset(labelText, expression: string): VNode =
   result = buildHtml(button(class = "timer-preset", `type` = "button",
-      data_timer_value = expression)):
+      `data-timer-value` = expression)):
     text labelText
 
 proc escapeMarkup(value: string): string =
@@ -874,6 +881,8 @@ proc escapeNimString(value: string): string =
     of '\n': result.add("\\n")
     of '\r': result.add("\\r")
     of '\t': result.add("\\t")
+    of '\x00'..'\x08', '\x0B', '\x0C', '\x0E'..'\x1F', '\x7F':
+      result.add("\\x" & toHex(ord(character), 2))
     else: result.add(character)
 
 proc dslMarkup(name, schedulerType, minute, hour, dom, month, dow: string;
@@ -884,34 +893,38 @@ proc dslMarkup(name, schedulerType, minute, hour, dom, month, dow: string;
     oneShotTimezone = "Europe/Amsterdam";
     executionCommand = "echo 'job completed'";
     workingDirectory = ""): string =
-  let safeName = (if name.len > 0: name else: "unnamed-job").escapeMarkup()
+  let safeName = (if name.len > 0: name else: "unnamed-job").escapeNimString().escapeMarkup()
   let safeCommand = executionCommand.escapeNimString().escapeMarkup()
   let safeWorkingDirectory = workingDirectory.escapeNimString().escapeMarkup()
   let safeIntervalUnit = if intervalUnit in ["seconds", "minutes", "hours", "days"]:
       intervalUnit else: "seconds"
-  let safeIntervalValue = if intervalValue.len > 0 and
-      intervalValue.allCharsInSet({'0'..'9'}): intervalValue else: "60"
+  var safeIntervalValue = "60"
+  try:
+    if intervalValue.parseInt > 0:
+      safeIntervalValue = $intervalValue.parseInt
+  except ValueError:
+    discard
   var
     scheduleLine: string
-    imports = "metronome, osproc"
+    imports = "metronome, osproc, asyncdispatch, options, times"
     setup = ""
   case schedulerType
   of "interval":
     scheduleLine = &"every({safeIntervalUnit}={safeIntervalValue}"
   of "timer":
     imports.add ", metronome/timers"
-    scheduleLine = "timer(onCalendar=\"" & timerExpression.escapeMarkup() & "\""
+    scheduleLine = "timer(onCalendar=\"" & timerExpression.escapeNimString().escapeMarkup() & "\""
   of "one-shot":
-    imports.add ", metronome/timezones, times"
+    imports.add ", metronome/timezones"
     setup = "\n\n<span class=\"syntax-keyword\">let</span> " &
       "<span class=\"syntax-name\">runAt</span> = parse(" &
-      "<span class=\"syntax-string\">\"" & oneShotValue.escapeMarkup() & "\"</span>, " &
+      "<span class=\"syntax-string\">\"" & oneShotValue.escapeNimString().escapeMarkup() & "\"</span>, " &
       "<span class=\"syntax-string\">\"yyyy-MM-dd'T'HH:mm\"</span>, " &
       "namedTimezone(<span class=\"syntax-string\">\"" &
-      oneShotTimezone.escapeMarkup() & "\"</span>))"
+      oneShotTimezone.escapeNimString().escapeMarkup() & "\"</span>))"
     scheduleLine = "at(time=runAt"
   else:
-    scheduleLine = &"cron(minute=\"{minute.escapeMarkup()}\", hour=\"{hour.escapeMarkup()}\", day_of_month=\"{dom.escapeMarkup()}\", month=\"{month.escapeMarkup()}\", day_of_week=\"{dow.escapeMarkup()}\""
+    scheduleLine = &"cron(minute=\"{minute.escapeNimString().escapeMarkup()}\", hour=\"{hour.escapeNimString().escapeMarkup()}\", day_of_month=\"{dom.escapeNimString().escapeMarkup()}\", month=\"{month.escapeNimString().escapeMarkup()}\", day_of_week=\"{dow.escapeNimString().escapeMarkup()}\""
   scheduleLine.add &", id=\"{safeName}\", async={($asyncEnabled).toLowerAscii()})"
   result = "<span class=\"syntax-keyword\">import</span> " & imports & setup & "\n\n" &
     "<span class=\"syntax-keyword\">scheduler</span> <span class=\"syntax-name\">clusterJobs</span>:\n" &
@@ -932,6 +945,8 @@ proc jobPreview*(name, schedulerType, minute, hour, dom, month, dow: string;
     oneShotTimezone = "Europe/Amsterdam";
     executionCommand = "echo 'job completed'";
     workingDirectory = ""): VNode =
+  ## Highlighted, copyable Metronome 0.5.2 scheduler declaration. String literals
+  ## are Nim-escaped before HTML escaping. No scheduler or command is started.
   result = buildHtml(pre(id = "dsl-preview", class = "dsl-code")):
     verbatim(dslMarkup(name, schedulerType, minute, hour, dom, month, dow,
       asyncEnabled, throttle, intervalValue, intervalUnit, timerExpression,
@@ -983,7 +998,7 @@ proc jobEditorPage(job: Job; isEditing: bool; error = ""; csrf = "";
   let body = buildHtml(tdiv(class = "new-job-layout")):
     section(class = "new-job-form-pane"):
       tdiv(class = "breadcrumb"):
-        a(href = "/"):
+        a(href = "/jobs"):
           text "JOBS"
         span:
           text (if isEditing: "/ " & job.id.toUpperAscii() & " / EDIT" else: "/ NEW JOB")
@@ -1018,7 +1033,7 @@ proc jobEditorPage(job: Job; isEditing: bool; error = ""; csrf = "";
             schedulerOption("timer", "TIMER", "calendar_month", job.kind == jkTimer)
             schedulerOption("interval", "INTERVAL", "sync_alt", job.kind == jkInterval)
             schedulerOption("one-shot", "ONE-SHOT", "bolt", job.kind == jkOneShot)
-        section(class = schedulePanelClass(job.kind == jkCron), data_type_panel = "cron"):
+        section(class = schedulePanelClass(job.kind == jkCron), `data-type-panel` = "cron"):
           tdiv(class = "schedule-panel-heading"):
             tdiv:
               icon("schedule")
@@ -1037,7 +1052,7 @@ proc jobEditorPage(job: Job; isEditing: bool; error = ""; csrf = "";
               text "CRON EXPRESSION PREVIEW"
             code:
               text cronValues.join(" ")
-        section(class = schedulePanelClass(job.kind == jkTimer), data_type_panel = "timer"):
+        section(class = schedulePanelClass(job.kind == jkTimer), `data-type-panel` = "timer"):
           tdiv(class = "schedule-panel-heading"):
             tdiv:
               icon("calendar_month")
@@ -1045,7 +1060,7 @@ proc jobEditorPage(job: Job; isEditing: bool; error = ""; csrf = "";
                 text "Timer schedule"
             span:
               text "Metronome newTimer"
-          tdiv(class = "timer-presets", aria_label = "Timer schedule presets"):
+          tdiv(class = "timer-presets", `aria-label` = "Timer schedule presets"):
             timerPreset("Hourly", "hourly Europe/Amsterdam")
             timerPreset("Daily", "daily Europe/Amsterdam")
             timerPreset("Weekdays", "Mon..Fri *-*-* 09:00:00 Europe/Amsterdam")
@@ -1063,7 +1078,7 @@ proc jobEditorPage(job: Job; isEditing: bool; error = ""; csrf = "";
               text timerValue
           p(class = "schedule-help"):
             text "Format: [weekday] year-month-day hour:minute:second [timezone]. Shorthands such as hourly, daily, weekly, and monthly are supported."
-        section(class = schedulePanelClass(job.kind == jkInterval), data_type_panel = "interval"):
+        section(class = schedulePanelClass(job.kind == jkInterval), `data-type-panel` = "interval"):
           tdiv(class = "schedule-panel-heading"):
             tdiv:
               icon("sync_alt")
@@ -1092,7 +1107,7 @@ proc jobEditorPage(job: Job; isEditing: bool; error = ""; csrf = "";
               text "Every " & interval.value & " " & interval.unit
           p(class = "schedule-help"):
             text "Intervals are converted to an exact duration and scheduled with Metronome's initTimeInterval and initBeater APIs."
-        section(class = schedulePanelClass(job.kind == jkOneShot), data_type_panel = "one-shot"):
+        section(class = schedulePanelClass(job.kind == jkOneShot), `data-type-panel` = "one-shot"):
           tdiv(class = "schedule-panel-heading"):
             tdiv:
               icon("bolt")
@@ -1212,9 +1227,10 @@ proc jobEditorPage(job: Job; isEditing: bool; error = ""; csrf = "";
         strong:
           statusDot()
           text "READY TO COMPILE"
-      button(class = "copy-button", `type` = "button", data_copy_target = "dsl-preview"):
+      button(class = "copy-button", `type` = "button", `data-copy-target` = "dsl-preview"):
         icon("content_copy")
-        text "Copy DSL Snippet"
+        span(`data-copy-label` = "", role = "status", `aria-live` = "polite"):
+          text "Copy DSL Snippet"
   disableInactiveScheduleControls(body)
   document(pageTitle, "jobs", body, false)
 
@@ -1231,25 +1247,22 @@ proc editJobPage*(job: Job; error = ""; csrf = "";
   ## Render a saved job or an invalid submission without discarding editor input.
   jobEditorPage(job, true, error, csrf, submitted)
 
-const PlaygroundCode* = """import metronome, os
+const PlaygroundCode* = """import std/[asyncdispatch, options, times]
+import metronome, metronome/timezones
 
-# Define a robust distributed scheduler
-let scheduler = newMetronome(\"prod-cluster-west\")
+# Standalone sample; the dashboard deployment button triggers the demo job only.
+scheduler playgroundJobs:
+  every(seconds=5, jitter=initTimeInterval(milliseconds=500),
+      id="ingest_logs", async=true):
+    echo "Flushing log buffer to S3..."
 
-# 1. High-frequency Job with Interval Jitter
-scheduler.job(\"ingest_logs\"):
-  interval 5.seconds
-  jitter 500.ms
-  handler proc() =
-    echo \"Flushing log buffer to S3...\"
+  cron(minute="0", hour="9", day_of_week="1-5",
+      timezone=namedTimezone("America/Los_Angeles"),
+      id="daily_report", async=true):
+    echo "Generating financial report..."
 
-# 2. Timezone-aware Cron with Error Handling
-scheduler.job(\"daily_report\"):
-  cron \"0 9 * * 1-5\"
-  timezone \"America/Los_Angeles\"
-  handler proc() = generateFinancials()
-
-scheduler.start()"""
+when isMainModule:
+  playgroundJobs.serve()"""
 
 proc playgroundResult*(deployed = false): VNode =
   result = buildHtml(tdiv(class = "visualizer-content", id = "playground-result")):
@@ -1357,7 +1370,7 @@ proc playgroundPage*(csrf = ""): string =
           statusDot()
           text "LIVE CONNECTION"
       playgroundResult()
-      button(class = "primary-button deploy-all", `type` = "submit"):
+      button(class = "primary-button deploy-all", `type` = "submit", form = "playground-form"):
         icon("play_arrow")
         text "Deploy All Jobs"
   document("Scheduler Playground", "playground", body, false)

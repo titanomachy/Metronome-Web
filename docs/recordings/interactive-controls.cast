@@ -1,0 +1,13 @@
+{"version":3,"term":{"cols":80,"rows":12},"timestamp":1796246635,"command":"sh -c 'printf \"\\033[?25l\"; exec /tmp/metronome-web-interactive-controls-demo'","title":"Metronome Web: interactive controls and DSL export"}
+[0.002, "o", "\u001b[?25l"]
+[0.002, "o", "Metronome Web: interactive controls and copyable DSL\r\n"]
+[0.400, "o", "  Exported interval scheduler: build/examples/snippets/interval.nim\r\n"]
+[0.400, "o", "  Exported cron scheduler: build/examples/snippets/cron.nim\r\n"]
+[0.401, "o", "  Exported timer scheduler: build/examples/snippets/timer.nim\r\n"]
+[0.400, "o", "  Exported one-shot scheduler: build/examples/snippets/one_shot.nim\r\n"]
+[0.400, "o", "  Exported standalone playground.nim (starts jobs only when run).\r\n"]
+[0.409, "o", "  Navigation: inventory breadcrumbs, filters, and page are preserved.\r\n"]
+[0.401, "o", "  Controls: standard data attributes and an attached Deploy button.\r\n"]
+[0.400, "o", "No dashboard commands executed. Inspect or compile the exported files.\r\n"]
+[0.400, "o", "Run nimble testBrowser for clipboard and real HTMX interaction checks.\r\n"]
+[0.402, "x", "0"]
