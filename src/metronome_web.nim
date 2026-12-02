@@ -299,6 +299,10 @@ proc configuredPort*(value: string): Port =
 
 proc newDashboardApp*(): Prologue =
   ## Assemble the production middleware and routes without starting services.
+  ## Initialize storage and the runtime separately before serving requests.
+  ## Handler tests can prepend Prologue's mockingMiddleware to suppress socket
+  ## writes while retaining CSRF and production routing. Shutdown awaits the
+  ## runtime; the caller must closeDatabase after all requests/tasks finish.
   let settings = prologue.newSettings(
     appName = "Metronome Precision",
     address = getEnv("HOST", "127.0.0.1"),

@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### Category 07 — HTTP test coverage, repository hygiene, and documentation alignment
+
+- Add production-route integration tests for page rendering, all schedule
+  types, persisted creation/editing settings, validation without partial writes,
+  paused edits, HTMX controls and status swaps, action conflicts, manual
+  execution, the six-hour load JSON API, Playground results, and 404 responses.
+- Share request/session helpers with the security suite, keeping CSRF and
+  production middleware active. Use isolated in-memory storage and drain the
+  runtime after every HTTP test.
+- Remove the stale `tests/test_database` executable; direct server/example
+  output to `build/` and all six test suites to `build/tests/`.
+- Align README requirements, the Nimble test description, and UI/startup labels
+  with Metronome >= 0.5.2. Share a `0.5.2+` supported-baseline label, including
+  node version badges, without claiming runtime version detection.
+- Document the suite layout and application factory, and add an isolated HTTP
+  example with a source Asciinema recording and verified animated README GIF.
+
 ### Category 06 — Interactive controls, DSL preview, playground, and accessibility fixes
 
 - Preserve the copy icon and original label, handle unavailable or denied

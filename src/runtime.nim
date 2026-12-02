@@ -361,7 +361,8 @@ proc initRuntime*() =
   runtimeStarted = true
   for beater in beaters.values:
     startBeater(beater)
-  addLog("", "info", "Metronome HEAD scheduler initialized on Cluster-01.")
+  addLog("", "info", "Metronome " & MetronomeVersionLabel &
+    " scheduler initialized on Cluster-01.")
 
 proc stopRuntime*(): Future[void] {.async.} =
   ## Stop every owned fire loop, cancel commands and pending delays, and await

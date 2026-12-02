@@ -1,4 +1,6 @@
 const
+  MetronomeVersionLabel* = "0.5.2+"
+    ## Supported scheduler baseline, not a detected runtime library version.
   DefaultCommandTimeoutMs* = 60_000
   MaxCommandTimeoutMs* = 86_400_000
 

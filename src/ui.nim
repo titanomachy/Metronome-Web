@@ -5,7 +5,7 @@ import karax/[karaxdsl, vdom]
 import database, models, runtime, security
 
 const
-  VersionLabel = "HEAD"
+  VersionLabel = MetronomeVersionLabel
   ClusterLabel = "Cluster-01"
   RegionLabel = "Region-West"
   # Keep the normal inventory on one page while retaining pagination for
@@ -357,7 +357,7 @@ proc nodesCard(): VNode =
             statusDot()
             text "node-us-west-" & suffix
           code:
-            text "HEAD-rel"
+            text "v" & VersionLabel
 
 proc nextFireSummary(jobs: seq[Job]): tuple[value, caption: string] =
   var earliest = none(DateTime)

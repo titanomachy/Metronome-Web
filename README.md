@@ -6,8 +6,6 @@
 
 A functional example scheduler dashboard for [Metronome](https://github.com/titanomachy/Metronome).
 
-The example is for showing the core functionality of the Metronome library.
-
 Jobs can run a program or shell command on their scheduled fire time or through
 the **Trigger Now** action. Configure the command and, optionally, its working
 directory in the job editor. The process runs with the same operating-system
@@ -18,11 +16,9 @@ Commands are trusted administrator input and are evaluated by the host system
 shell. Keep the dashboard bound to localhost or protect it with authentication
 and network access controls before exposing it to another machine.
 
-There are already many job schedulers around in other languages, but the Metronome library is exclusively made for the Nim programming language.
-
 The application uses:
 
-- Metronome 0.5.0 or newer for interval, cron, OnCalendar, and one-shot scheduling
+- Metronome 0.5.2 or newer for interval, cron, OnCalendar, and one-shot scheduling
 - Karax for server-rendered frontend components
 - Prologue for HTTP routing and static assets
 - HTMX for live search, refreshes, lifecycle actions, DSL previews, and playground deployment
@@ -51,7 +47,7 @@ npm install
 npm run build:css
 nimble build
 
-./metronome_web
+./build/metronome_web
 ```
 
 Then open <http://127.0.0.1:8080>.
@@ -61,7 +57,8 @@ Then open <http://127.0.0.1:8080>.
 ```bash
 npm run watch:css  # rebuild Tailwind while editing
 nimble typecheck   # compile-check the application
-nimble test        # exercise SQLite persistence
+nimble test        # run persistence, runtime, UI, DSL, security, and HTTP tests
+nimble testBrowser # verify real HTMX and browser interactions in Chromium
 ```
 
 Environment variables:
@@ -210,6 +207,28 @@ returns HTTP 404. The sample code can also compile as a standalone scheduler.
 
 ## Examples
 
+[`examples/http_routes.nim`](examples/http_routes.nim) exercises the production
+handlers with an in-memory database and no HTTP listener. It creates and edits
+a job, checks validation and 404 responses, inspects the HTMX status swap and
+load API, and runs a harmless Playground `printf` command:
+
+```bash
+nim c --out:build/examples/http_routes examples/http_routes.nim
+./build/examples/http_routes
+```
+
+![Production HTTP handlers with an isolated database](assets/http-routes.gif)
+
+[Source recording](docs/recordings/http-routes.cast). Capture with Asciinema
+3.2.1 at 80 columns × 12 rows, using the command in the recording header
+(copy the compiled example to `/tmp/metronome-web-http-routes-demo`). Render
+with Agg 1.9.0, `--text-font-family 'DejaVu Sans Mono' --font-size 18
+--line-height 1.4 --renderer swash --theme github-dark --idle-time-limit 1
+--last-frame-duration 2`.
+
+The verified HTTP example GIF has 9 frames at 889 × 328 pixels; its first and
+last frames have no blank flashes, clipping, or cursor remnants.
+
 [`examples/interactive_controls.nim`](examples/interactive_controls.nim) exports
 the four DSL previews and Playground sample to `build/examples/snippets/`, then
 checks navigation and control markup using an in-memory database:
@@ -317,6 +336,37 @@ session cookie.
 
 ## Development and documentation
 
+`nimble test` runs the following suites; `nimble testBrowser` runs separately
+and requires Node.js and Chromium. Server and example binaries stay in `build/`,
+test binaries in `build/tests/`, and compiler intermediates in `.nimcache/`.
+These paths are ignored by Git; tests do not compile executables into `tests/`.
+
+| Suite | Coverage |
+| --- | --- |
+| [`test_database.nim`](tests/test_database.nim) | SQLite upgrades, retention, UTC cutoffs, and restart persistence |
+| [`test_runtime.nim`](tests/test_runtime.nim) | Scheduling, timeouts, cancellation, capacity, and lifecycle |
+| [`test_ui.nim`](tests/test_ui.nim) | Rendered status, timestamps, navigation, and form markup |
+| [`test_dsl.nim`](tests/test_dsl.nim) | Compilation of copied DSL and Playground snippets |
+| [`test_security.nim`](tests/test_security.nim) | CSRF, port configuration, editor validation, and inventory redirects |
+| [`test_http.nim`](tests/test_http.nim) | Production pages, saves, validation, actions, load JSON, Playground, and 404s |
+
+The HTTP and security suites share request/session helpers in
+[`tests/http_helpers.nim`](tests/http_helpers.nim). They keep production routing
+and middleware, suppressing only socket writes with Prologue's mocking layer.
+The HTTP suite uses in-memory SQLite, pauses seeded schedules, and drains the
+runtime before closing storage. These are handler integration checks; the
+browser suite provides separate real HTMX interaction coverage.
+
+```bash
+nimble c -r --out:build/tests/test_http tests/test_http.nim
+nim doc --outdir:build/docs src/metronome_web.nim
+```
+
+The UI and startup log label the supported scheduler baseline as **0.5.2+**,
+matching `requires "metronome >= 0.5.2"`; this is not runtime version detection.
+This fixes plan retains the existing Prologue, SQLite connector, and Tailwind
+CLI integrations. Migrating to other stack libraries is outside its scope.
+
 `nimble test` compile-checks the actual text extracted from every DSL schedule
 preview with async and thread callbacks, escaped literals, numeric interval
 fallbacks, and the Playground sample. These checks do not execute the snippets;
@@ -386,3 +436,8 @@ new and replaced beaters. Run them or generate the runtime API documentation:
 nimble c -r --out:build/tests/test_runtime tests/test_runtime.nim
 nim doc --outdir:build/docs src/runtime.nim
 ```
+
+## Attribution and license
+
+Metronome Web is distributed under the [MIT license](LICENSE).
+Third-party packages retain their own licenses.

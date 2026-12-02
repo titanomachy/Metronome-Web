@@ -1,0 +1,251 @@
+## Handler integration tests use production middleware/routes and isolated storage.
+## Compile/run: nimble c -r --out:build/tests/test_http tests/test_http.nim
+import std/[asyncdispatch, htmlparser, json, os, sequtils,
+  strutils, times, unittest, xmltree]
+import prologue
+import prologue/mocking
+
+import ../src/[database, metronome_web, models, runtime, security]
+import http_helpers
+
+const JobFields = [("name", "http-job"), ("scheduler_type", "interval"),
+  ("interval_value", "1"), ("interval_unit", "hours"),
+  ("execution_command", "printf 'http test'")]
+
+proc elementById(html, id: string): XmlNode =
+  let page = parseHtml(html)
+  for element in page.findAll("div") & page.findAll("span"):
+    if element.attr("id") == id:
+      return element
+  raise newException(ValueError, "Missing response element: " & id)
+
+proc waitForRun(jobId: string): Future[bool] {.async.} =
+  for _ in 0 ..< 100:
+    if recentRuns(1, jobId).len > 0:
+      return true
+    await sleepAsync(10)
+
+suite "Production HTTP routes and handlers":
+  setup:
+    let previousDb = getEnv("METRONOME_DB")
+    let hadDb = existsEnv("METRONOME_DB")
+    putEnv("METRONOME_DB", ":memory:")
+    initDatabase()
+    # Keep seeded beaters idle: only explicit HTTP triggers may execute commands.
+    for existing in listJobs():
+      var job = existing
+      job.state = jsPaused
+      if job.id == "ingest_logs":
+        job.executionCommand = "printf 'playground http test'"
+      updateJob(job)
+    initRuntime()
+    let app = newDashboardApp()
+    app.middlewares.insert(mockingMiddleware(), 0)
+    let session = app.browser()
+
+  teardown:
+    waitFor stopRuntime()
+    closeDatabase()
+    if hadDb: putEnv("METRONOME_DB", previousDb)
+    else: delEnv("METRONOME_DB")
+
+  test "pages and runtime log show the supported Metronome baseline":
+    for path in ["/", "/jobs", "/new", "/jobs/tick", "/playground"]:
+      let html = app.request(HttpGet, path, session.cookie).response.body
+      check html.contains("v0.5.2+")
+      check not html.contains("HEAD")
+    check recentLogs(1000).anyIt(
+      it.message == "Metronome 0.5.2+ scheduler initialized on Cluster-01.")
+
+  test "page routes render HTML and the expected content":
+    for (path, marker) in [("/", "Recent Job Activity"),
+        ("/jobs", "Jobs Inventory"), ("/logs", "RUNTIME LOGS"),
+        ("/new", "job-form"), ("/jobs/tick", "job-controls"),
+        ("/jobs/tick/edit", "job-form"), ("/playground", "playground-form")]:
+      let response = app.request(HttpGet, path, session.cookie)
+      check response.response.code == Http200
+      check response.response.headers["content-type"][0].startsWith("text/html")
+      check response.response.body.contains(marker)
+
+  test "creation persists execution settings and redirects to the live detail":
+    let response = app.request(HttpPost, "/jobs", session.cookie, session.token,
+      fields = @JobFields & @[("async_enabled", "true"), ("throttle_ms", "25"),
+        ("execution_timeout_ms", "2500"), ("working_directory", getCurrentDir())])
+    require response.response.code == Http303
+    check response.response.headers["location"] == @["/jobs/http-job"]
+    let job = getJob("http-job")
+    check job.kind == jkInterval
+    check job.expression == "every 1 hours"
+    check job.intervalSeconds == 3600
+    check job.executionCommand == "printf 'http test'"
+    check job.workingDirectory == getCurrentDir()
+    check job.executionTimeoutMs == 2500
+    check job.asyncEnabled
+    check job.throttleMs == 25
+    check job.state == jsRunning
+    check runtimeState(job) == jsRunning
+    check recentRuns(1, job.id).len == 0
+    let detail = app.request(HttpGet, response.response.headers["location"][0], session.cookie)
+    check detail.response.code == Http200
+    check parseHtml(detail.response.body).innerText.contains(job.executionCommand)
+
+  test "all schedule types create jobs using the same editor endpoint":
+    let future = (now().utc + initDuration(days = 2)).format(OneShotDateTimeFormat)
+    for (kind, fields) in [
+        (jkCron, @[("minute", "15"), ("hour", "9"), ("dom", "*"),
+          ("month", "*"), ("dow", "MON-FRI")]),
+        (jkTimer, @[("oncalendar", "daily Europe/Amsterdam")]),
+        (jkOneShot, @[("run_at", future), ("run_at_timezone", "UTC")])]:
+      let id = "http-" & $kind
+      let response = app.request(HttpPost, "/jobs", session.cookie, session.token,
+        fields = @[("name", id), ("scheduler_type", $kind),
+          ("execution_command", "printf scheduled")] & fields)
+      require response.response.code == Http303
+      check response.response.headers["location"] == @["/jobs/" & id]
+      check getJob(id).kind == kind
+      check runtimeState(getJob(id)) == jsRunning
+
+  test "invalid identities and duplicates leave jobs and history unchanged":
+    let jobsBefore = listJobs()
+    let logsBefore = recentLogs(1000).len
+    for id in ["x", repeat('a', 65), "bad/name", "bad name", "tick"]:
+      var fields = @JobFields
+      fields[0] = ("name", id)
+      let response = app.request(HttpPost, "/jobs", session.cookie, session.token, fields)
+      check response.response.code == Http400
+      check response.response.body.contains("form-error")
+      check response.response.body.contains(session.token)
+    check listJobs() == jobsBefore
+    check recentLogs(1000).len == logsBefore
+
+  test "invalid execution settings never persist on create or edit":
+    let jobsBefore = listJobs()
+    let logsBefore = recentLogs(1000).len
+    for path in ["/jobs", "/jobs/tick"]:
+      for invalid in [("execution_command", ""),
+          ("execution_command", repeat('x', 4097)),
+          ("working_directory", repeat('x', 1025)),
+          ("working_directory", "/dev/null/not-a-directory"),
+          ("execution_timeout_ms", "0")]:
+        var fields = @JobFields
+        fields.keepItIf(it[0] != invalid[0])
+        fields.add(invalid)
+        let response = app.request(HttpPost, path, session.cookie, session.token, fields)
+        check response.response.code == Http400
+        check response.response.body.contains("form-error")
+        check response.response.body.contains(session.token)
+    check listJobs() == jobsBefore
+    check recentLogs(1000).len == logsBefore
+
+  test "editing replaces configuration while preserving identity and paused state":
+    let original = getJob("tick")
+    let response = app.request(HttpPost, "/jobs/tick", session.cookie, session.token,
+      fields = [("name", "ignored-rename"), ("scheduler_type", "cron"),
+        ("minute", "5"), ("hour", "8"), ("dom", "*"), ("month", "*"),
+        ("dow", "MON-FRI"), ("execution_command", "printf edited"),
+        ("execution_timeout_ms", "750")])
+    require response.response.code == Http303
+    check response.response.headers["location"] == @["/jobs/tick"]
+    let edited = getJob("tick")
+    check edited.kind == jkCron
+    check edited.expression == "5 8 * * MON-FRI"
+    check edited.executionCommand == "printf edited"
+    check edited.executionTimeoutMs == 750
+    check edited.description == original.description
+    check edited.createdAt == original.createdAt
+    check edited.state == jsPaused
+    check runtimeState(edited) == jsPaused
+    check not jobExists("ignored-rename")
+
+  test "HTMX lifecycle actions swap controls and status independently":
+    for (action, state) in [("resume", jsRunning), ("pause", jsPaused), ("stop", jsStopped)]:
+      let response = app.request(HttpPost, "/jobs/tick/action?action=" & action,
+        session.cookie, headers = [("HX-Request", "true"), (CsrfHeaderName, session.token)])
+      require response.response.code == Http200
+      let controls = elementById(response.response.body, "job-controls")
+      let status = elementById(response.response.body, "job-status")
+      check controls.attr("hx-swap-oob") == ""
+      check controls.attr("hx-headers").contains(session.token)
+      check status.attr("hx-swap-oob") == "outerHTML"
+      check status.innerText.toLowerAscii().contains($state)
+      check getJob("tick").state == state
+      check runtimeState(getJob("tick")) == state
+      if state == jsStopped:
+        check not controls.findAll("button").anyIt(it.attr("hx-post").len > 0)
+
+  test "unknown and stopped-job actions return conflict without false transitions":
+    require stopJob("tick")
+    let logsBefore = recentLogs(1000).len
+    for action in ["pause", "resume", "trigger", "invalid", ""]:
+      let response = app.request(HttpPost, "/jobs/tick/action?action=" & action,
+        session.cookie, session.token)
+      check response.response.code == Http409
+      check response.response.body.contains("could not be applied")
+    check getJob("tick").state == jsStopped
+    check recentLogs(1000).len == logsBefore
+
+  test "manual HTTP triggers persist command results and reject busy repeats":
+    require app.request(HttpPost, "/jobs", session.cookie, session.token,
+      fields = @JobFields & @[("throttle_ms", "100")]).response.code == Http303
+    let runsBefore = recentRuns(1000).len
+    let response = app.request(HttpPost, "/jobs/http-job/action?action=trigger",
+      session.cookie, headers = [("HX-Request", "true"), (CsrfHeaderName, session.token)])
+    check response.response.code == Http200
+    check response.response.body.contains("id=\"job-controls\"")
+    check app.request(HttpPost, "/jobs/http-job/action?action=trigger",
+      session.cookie, session.token).response.code == Http409
+    require waitFor waitForRun("http-job")
+    let run = recentRuns(1, "http-job")[0]
+    check run.status == "success"
+    check run.message.contains("http test")
+    check recentRuns(1000).len == runsBefore + 1
+
+  test "load API has a stable JSON shape when no samples exist":
+    let response = app.request(HttpGet, "/api/system-load")
+    require response.response.code == Http200
+    check response.response.headers["content-type"][0].startsWith("application/json")
+    check parseJson(response.response.body) == %* {
+      "windowHours": 6, "sampleIntervalSeconds": 60, "cpuCount": 0, "samples": []}
+
+  test "load API filters six hours orders samples and emits explicit UTC":
+    let reference = now().utc
+    let older = (reference - initDuration(hours = 2)).format("yyyy-MM-dd'T'HH:mm:ss")
+    let newer = (reference - initDuration(minutes = 5)).format("yyyy-MM-dd'T'HH:mm:ss")
+    for (time, load, cpus) in [(newer, 0.75, 8), (older, 0.25, 4),
+        ((reference - initDuration(hours = 6, minutes = 30)).format("yyyy-MM-dd'T'HH:mm:ss"), 9.0, 16)]:
+      addSystemLoadSample(SystemLoadSample(sampledAt: time, oneMinute: load,
+        fiveMinutes: load + 1, fifteenMinutes: load + 2, cpuCount: cpus))
+    let response = app.request(HttpGet, "/api/system-load")
+    require response.response.code == Http200
+    check parseJson(response.response.body) == %* {
+      "windowHours": 6, "sampleIntervalSeconds": 60, "cpuCount": 8,
+      "samples": [
+        {"time": older & "Z", "oneMinute": 0.25, "fiveMinutes": 1.25, "fifteenMinutes": 2.25},
+        {"time": newer & "Z", "oneMinute": 0.75, "fiveMinutes": 1.75, "fifteenMinutes": 2.75}]}
+
+  test "playground demo returns its fragment and completes only the demo command":
+    let runsBefore = recentRuns(1000).len
+    let response = app.request(HttpPost, "/playground/deploy", session.cookie, session.token,
+      fields = [("code", "This is illustrative text, not executable Nim or shell.")])
+    require response.response.code == Http200
+    check response.response.headers["content-type"][0].startsWith("text/html")
+    check response.response.body.contains("id=\"playground-result\"")
+    require waitFor waitForRun("ingest_logs")
+    let run = recentRuns(1, "ingest_logs")[0]
+    check run.status == "success"
+    check run.message.contains("playground http test")
+    check recentRuns(1000).len == runsBefore + 1
+    check recentLogs(20, "ingest_logs").anyIt(it.message.contains("Playground configuration deployed"))
+
+  test "missing pages and unknown jobs return HTTP 404":
+    for path in ["/missing", "/missing/nested/path", "/jobs/missing", "/jobs/missing/edit"]:
+      let response = app.request(HttpGet, path, session.cookie)
+      check response.response.code == Http404
+      check response.response.headers["content-type"][0].startsWith("text/html")
+    let jobsBefore = listJobs()
+    let logsBefore = recentLogs(1000).len
+    for path in ["/jobs/missing", "/jobs/missing/action?action=pause"]:
+      check app.request(HttpPost, path, session.cookie, session.token,
+        fields = JobFields).response.code == Http404
+    check listJobs() == jobsBefore
+    check recentLogs(1000).len == logsBefore

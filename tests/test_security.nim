@@ -2,47 +2,17 @@ import std/[asyncdispatch, htmlparser, net, options, os, sequtils, strtabs,
   strutils, times, unittest, uri, xmltree]
 import prologue
 import prologue/mocking
-import cookiejar
 import metronome except newSettings
 import db_connector/db_sqlite
 
 import ../src/[database, metronome_web, models, runtime, security]
+import http_helpers
 
 const
   TestDb = "/tmp/metronome-web-security-test.db"
   Origin = "http://127.0.0.1:8080"
   Mutations = ["/jobs", "/jobs/tick", "/jobs/tick/action?action=pause",
     "/playground/deploy"]
-
-proc request(app: Prologue; verb: HttpMethod; path: string;
-    cookie = ""; token = ""; fields: openArray[(string, string)] = [];
-    headers: openArray[(string, string)] = []): Context =
-  var jar = initCookieJar()
-  if cookie.len > 0:
-    jar.parse(cookie)
-  var form = initFormPart()
-  for (name, value) in fields:
-    form[name] = value
-  if token.len > 0:
-    form[CsrfFieldName] = token
-  let requestHeaders = newHttpHeaders()
-  let url = parseUri(path)
-  let query = newStringTable()
-  for (key, value) in decodeQuery(url.query):
-    query[key] = value
-  for (name, value) in headers:
-    requestHeaders.add(name, value)
-  if not requestHeaders.hasKey("Host"):
-    requestHeaders["Host"] = "127.0.0.1:8080"
-  result = app.runOnce(initMockingRequest(verb, requestHeaders, url,
-    cookies = jar, formParams = form, queryParams = query))
-
-proc browser(app: Prologue): tuple[cookie, token: string] =
-  let page = app.request(HttpGet, "/new")
-  doAssert page.response.code == Http200
-  result.token = page.csrfToken()
-  result.cookie = page.response.headers.getTables()["set-cookie"][0].split(';')[0]
-  doAssert page.response.body.contains("value=\"" & result.token & "\"")
 
 proc removeDatabase() =
   closeDatabase()

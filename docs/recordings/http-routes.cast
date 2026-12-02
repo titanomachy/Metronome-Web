@@ -1,0 +1,12 @@
+{"version":3,"term":{"cols":80,"rows":12},"timestamp":1796247053,"command":"sh -c 'printf \"\\033[?25l\"; exec /tmp/metronome-web-http-routes-demo'","title":"Metronome Web: production HTTP handlers"}
+[0.003, "o", "\u001b[?25l"]
+[0.007, "o", "Metronome Web: production HTTP handlers (in-memory database)\r\n"]
+[0.400, "o", "  Create job: HTTP 303, settings persisted, detail redirect returned.\r\n"]
+[0.401, "o", "  Pause action: controls + out-of-band status swap; live state paused.\r\n"]
+[0.400, "o", "  Edit job: HTTP 303, paused lifecycle preserved after replacement.\r\n"]
+[0.403, "o", "  Invalid editor: HTTP 400, rejected identity never persisted.\r\n"]
+[0.400, "o", "  Missing job and route: HTTP 404.\r\n"]
+[0.401, "o", "  Load API: HTTP 200, six-hour JSON window with an empty sample array.\r\n"]
+[0.412, "o", "  Playground: HTTP 200, demo printf completed and result persisted.\r\n"]
+[0.400, "o", "No HTTP listener or disk database; all runtime tasks are drained on exit.\r\n"]
+[0.401, "x", "0"]
