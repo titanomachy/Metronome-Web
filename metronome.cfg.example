@@ -1,0 +1,20 @@
+# Metronome Web configuration (std/parsecfg format)
+#
+# Copy this file to `metronome.cfg` in the working directory, or pass a custom
+# path via `--config=/path/to/metronome.cfg` or `METRONOME_CONFIG=...`.
+#
+# Precedence (highest to lowest):
+#   CLI flags > environment variables > this config file > built-in defaults
+
+[server]
+host = "127.0.0.1"
+port = 8080
+debug = false
+
+[database]
+path = "metronome.db"
+history_days = 7
+history_rows = 10000
+
+[auth]
+file = ""

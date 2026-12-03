@@ -220,7 +220,7 @@ suite "Metronome dashboard UI":
       let activeItemEnd = page.find("</a>", activeItem)
       let activeItemLabel = page.find(">Jobs</span>", activeItem)
       let playgroundItem = page.find("href=\"/playground\"")
-      let configurationItem = page.find("href=\"#\"")
+      let configurationItem = page.find("href=\"/config\"")
       let configurationItemEnd = page.find("</a>", configurationItem)
       let configurationItemLabel = page.find(">Configuration</span>", configurationItem)
 

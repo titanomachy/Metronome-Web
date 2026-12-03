@@ -1,6 +1,7 @@
 /.nimcache/
 /build/
 /metronome_web
+/metronome.cfg
 /metronome.db
 /metronome.db-shm
 /metronome.db-wal

@@ -61,8 +61,42 @@ nimble test        # run persistence, runtime, UI, DSL, security, and HTTP tests
 nimble testBrowser # verify real HTMX and browser interactions in Chromium
 ```
 
+## Configuration
+
+Metronome Web supports a `std/parsecfg` configuration file (`metronome.cfg`), environment variables, and command-line flags. You can also view the active configuration and edit/save `metronome.cfg` from the **Configuration** sidebar item (`/config`; saving requires the `admin` role and takes effect on restart). Settings are resolved in this precedence order (highest to lowest):
+
+1. **CLI flags**: `--config`, `--host`, `--port`, `--db`, `--auth-file`, `--debug`, `--help`
+2. **Environment variables**
+3. **Configuration file**: `./metronome.cfg` (loaded automatically if present, or set via `--config` / `METRONOME_CONFIG`)
+4. **Built-in defaults**
+
+Copy [metronome.cfg.example](metronome.cfg.example) to `metronome.cfg` to keep persistent local settings:
+
+```ini
+[server]
+host = "127.0.0.1"
+port = 8091
+debug = false
+
+[database]
+path = "metronome.db"
+history_days = 7
+history_rows = 10000
+
+[auth]
+file = ""
+```
+
+Or override on the command line:
+
+```bash
+./build/metronome_web --port=8091
+./build/metronome_web --config=/path/to/metronome.cfg
+```
+
 Environment variables:
 
+- `METRONOME_CONFIG` — path to a `.cfg` configuration file (set to empty `""` to disable auto-loading `./metronome.cfg`)
 - `HOST` — IPv4 loopback bind address (`127.0.0.1` or `localhost`)
 - `PORT` — HTTP port (`1..65535`); invalid, overflowing, or out-of-range values fall back to `8080`
 - `METRONOME_DB` — SQLite path, default `metronome.db`

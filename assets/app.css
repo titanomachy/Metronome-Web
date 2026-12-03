@@ -343,6 +343,13 @@
   .new-job-form-pane > h1 { @apply mb-2 mt-7 text-3xl font-semibold; }
   .page-intro { @apply mb-9 mt-0 max-w-2xl text-[#b9caca]; }
   .form-error { @apply mb-5 flex items-center gap-2 rounded-sm border border-red/40 bg-red/10 p-3 text-sm text-red; }
+  .form-success { @apply mb-5 flex items-center gap-2 rounded-sm border border-green/40 bg-green/10 p-3 text-sm text-green; }
+  .form-notice { @apply mb-5 flex items-center gap-2 rounded-sm border border-yellow/40 bg-yellow/10 p-3 text-sm text-yellow; }
+  .config-form { @apply mt-6 max-w-3xl space-y-6; }
+  .config-summary-grid { @apply grid grid-cols-1 gap-4 sm:grid-cols-2; }
+  .config-summary-item { @apply flex flex-col gap-1 rounded-sm border border-border bg-terminal px-4 py-3; }
+  .config-summary-item span { @apply font-mono text-[10px] font-bold uppercase tracking-wider text-muted; }
+  .config-summary-item code { @apply break-all font-mono text-xs text-white; }
   #job-form { @apply max-w-3xl space-y-7; }
   .field-label { @apply flex flex-col gap-2; }
   .field-label > span, #job-form legend { @apply font-mono text-[11px] font-bold tracking-wider text-[#dce4e4]; }

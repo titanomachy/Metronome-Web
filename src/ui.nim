@@ -2,7 +2,7 @@ import std/[json, nativesockets, options, os, strformat, strutils, tables, times
 
 import karax/[karaxdsl, vdom]
 
-import access, database, models, playground, runtime, security
+import access, config, database, models, playground, runtime, security
 
 export PlaygroundCode
 
@@ -89,7 +89,7 @@ proc sidebar(active: string; role: Role): VNode =
       if role == admin:
         navItem("Playground", "code", "/playground", active)
     tdiv(class = "sidebar-meta"):
-      navItem("Configuration", "settings", "#", active)
+      navItem("Configuration", "settings", "/config", active)
       a(class = "nav-item", href = "https://titanomachy.github.io/Metronome/metronome.html"):
         icon("menu_book")
         span:
@@ -1330,3 +1330,211 @@ proc playgroundPage*(csrf = ""; code = PlaygroundCode; jobs: seq[Job] = @[];
         icon("play_arrow")
         text "Deploy All Jobs"
   document("Scheduler Playground", "playground", body, false)
+
+proc hostOption(value, labelText, selected: string): VNode =
+  if value.toLowerAscii() == selected.toLowerAscii():
+    buildHtml(option(value = value, selected = "")):
+      text labelText
+  else:
+    buildHtml(option(value = value)):
+      text labelText
+
+proc configSummaryItem(labelText, valueText: string): VNode =
+  buildHtml(tdiv(class = "config-summary-item")):
+    span:
+      text labelText
+    code:
+      text valueText
+
+proc configPage*(activeCfg, formCfg: AppConfig; targetPath: string;
+    fileExistsOnDisk: bool; csrf = ""; role = admin; error = "";
+    saved = false;
+    submitted: Table[string, string] = default(Table[string, string])): string =
+  let hostVal = submitted.getOrDefault("host", formCfg.host)
+  let portVal = submitted.getOrDefault("port", $int(formCfg.port))
+  let dbPathVal = submitted.getOrDefault("db_path", formCfg.dbPath)
+  let daysVal = submitted.getOrDefault("history_days", $formCfg.historyDays)
+  let rowsVal = submitted.getOrDefault("history_rows", $formCfg.historyRows)
+  let authFileVal = submitted.getOrDefault("auth_file", formCfg.authFile)
+  let debugChecked =
+    if submitted.hasKey("debug"): submitted["debug"] == "true"
+    else: formCfg.debug
+
+  var previewCfg = formCfg
+  if role != admin and previewCfg.authFile.len > 0:
+    previewCfg.authFile = "<configured>"
+
+  let activeSource =
+    if activeCfg.configPath.len > 0: activeCfg.configPath
+    else: "Built-in defaults / environment"
+  let activeAuthLabel =
+    if activeCfg.authFile.len > 0:
+      if role == admin: activeCfg.authFile else: "Account file configured"
+    else:
+      "Loopback admin (no auth file)"
+  let activeListen = normalizedHost(activeCfg.host) & ":" & $int(activeCfg.port)
+  let needsRestart = fileExistsOnDisk and not configsMatch(activeCfg, formCfg)
+
+  let body = buildHtml(tdiv(class = "new-job-layout")):
+    tdiv(class = "new-job-form-pane"):
+      tdiv(class = "breadcrumb"):
+        a(href = "/"):
+          text "DASHBOARD"
+        span:
+          text "/"
+        strong:
+          text "CONFIGURATION"
+      h1:
+        text "Server Configuration"
+      p(class = "page-intro"):
+        text "Manage the std/parsecfg file (" & targetPath &
+          "). Precedence on startup: CLI flags > environment variables > config file > built-in defaults."
+      if error.len > 0:
+        p(class = "form-error", role = "alert"):
+          icon("error")
+          text error
+      elif saved:
+        p(class = "form-success", role = "status"):
+          icon("check_circle")
+          text "Saved to " & targetPath &
+            ". Restart Metronome Web to apply server and database changes."
+      elif needsRestart:
+        p(class = "form-notice", role = "status"):
+          icon("info")
+          text "Saved values in " & targetPath &
+            " differ from the running process. Restart Metronome Web to apply them."
+
+      section(class = "execution-panel"):
+        tdiv(class = "schedule-panel-heading"):
+          tdiv:
+            icon("dns")
+            strong:
+              text "Active runtime"
+          span:
+            text (if needsRestart: "Restart pending" else: "In sync")
+        tdiv(class = "config-summary-grid"):
+          configSummaryItem("LISTEN ADDRESS", activeListen)
+          configSummaryItem("CONFIG SOURCE", activeSource)
+          configSummaryItem("DATABASE", activeCfg.dbPath)
+          configSummaryItem("HISTORY RETENTION",
+            $activeCfg.historyDays & " days / " & $activeCfg.historyRows & " rows")
+          configSummaryItem("AUTHENTICATION", activeAuthLabel)
+          configSummaryItem("PROLOGUE DEBUG",
+            if activeCfg.debug: "Enabled" else: "Disabled")
+
+      if role == admin:
+        form(id = "config-form", class = "config-form", `method` = "post",
+            action = "/config"):
+          csrfField(csrf)
+          section(class = "execution-panel"):
+            tdiv(class = "schedule-panel-heading"):
+              tdiv:
+                icon("lan")
+                strong:
+                  text "Server"
+              span:
+                text "[server]"
+            tdiv(class = "interval-builder"):
+              label(class = "field-label"):
+                span:
+                  text "BIND HOST"
+                select(name = "host"):
+                  hostOption("127.0.0.1", "127.0.0.1 (IPv4 loopback)", hostVal)
+                  hostOption("localhost", "localhost (normalized to 127.0.0.1)", hostVal)
+                small:
+                  text "Loopback only. Place a TLS reverse proxy in front for remote access."
+              label(class = "field-label"):
+                span:
+                  text "HTTP PORT"
+                input(`type` = "number", name = "port", value = portVal,
+                  min = "1", max = "65535", required = "")
+                small:
+                  text "1..65535 (default 8080)."
+            label(class = "toggle-card"):
+              tdiv:
+                strong:
+                  text "Prologue debug mode"
+                span:
+                  text "Enables verbose HTTP diagnostics in Prologue."
+              if debugChecked:
+                input(`type` = "checkbox", name = "debug", value = "true", checked = "")
+              else:
+                input(`type` = "checkbox", name = "debug", value = "true")
+          section(class = "execution-panel"):
+            tdiv(class = "schedule-panel-heading"):
+              tdiv:
+                icon("database")
+                strong:
+                  text "Database & History"
+              span:
+                text "[database]"
+            label(class = "field-label"):
+              span:
+                text "SQLITE DATABASE PATH"
+              input(`type` = "text", name = "db_path", value = dbPathVal,
+                required = "", autocomplete = "off", placeholder = "metronome.db")
+              small:
+                text "Relative to the working directory or an absolute file path."
+            tdiv(class = "interval-builder"):
+              label(class = "field-label"):
+                span:
+                  text "HISTORY RETENTION (DAYS)"
+                input(`type` = "number", name = "history_days", value = daysVal,
+                  min = "1", required = "")
+                small:
+                  text "Default 7 days."
+              label(class = "field-label"):
+                span:
+                  text "MAX HISTORY ROWS"
+                input(`type` = "number", name = "history_rows", value = rowsVal,
+                  min = "1", required = "")
+                small:
+                  text "Default 10000 rows per table."
+          section(class = "execution-panel"):
+            tdiv(class = "schedule-panel-heading"):
+              tdiv:
+                icon("shield")
+                strong:
+                  text "Authentication"
+              span:
+                text "[auth]"
+            label(class = "field-label"):
+              span:
+                text "ACCOUNT CONFIGURATION FILE (OPTIONAL)"
+              input(`type` = "text", name = "auth_file", value = authFileVal,
+                autocomplete = "off",
+                placeholder = "Leave empty for loopback-only admin access")
+              small:
+                text "Path to an existing JSON account file (equivalent to METRONOME_AUTH_FILE)."
+          tdiv(class = "form-actions"):
+            button(class = "primary-button deploy-button", `type` = "submit"):
+              icon("save")
+              text "Save to " & targetPath
+            a(class = "ghost-button cancel-button", href = "/"):
+              text "CANCEL"
+      else:
+        p(class = "schedule-help"):
+          text "Administrator role is required to edit and save " & targetPath & "."
+
+    aside(class = "dsl-pane"):
+      tdiv(class = "dsl-header"):
+        span:
+          icon("settings")
+          text targetPath.extractFilename().toUpperAscii()
+        tdiv(class = "window-dots"):
+          span(class = "window-red")
+          span(class = "window-yellow")
+          span(class = "window-green")
+      pre(class = "dsl-code", id = "config-preview"):
+        text renderConfigFile(previewCfg)
+      tdiv(class = "dsl-status"):
+        span:
+          text "CONFIG FILE"
+        strong:
+          statusDot(if fileExistsOnDisk: "dot dot-running" else: "dot dot-stopped")
+          text (if fileExistsOnDisk: "SAVED ON DISK" else: "NOT YET CREATED")
+      button(class = "copy-button", `type` = "button", `data-copy-target` = "config-preview"):
+        icon("content_copy")
+        span(`data-copy-label` = "", role = "status", `aria-live` = "polite"):
+          text "Copy Config File"
+  document("Configuration", "configuration", body, showSearch = false, role = role)

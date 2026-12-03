@@ -5,7 +5,9 @@ import prologue/middlewares/staticfile
 import karax/vdom
 import posix
 
-import access, database, models, playground, runtime, security, system_metrics, ui
+import access, config, database, models, playground, runtime, security, system_metrics, ui
+
+export config.configuredPort, config.AppConfig, config.loadAppConfig, config.envAppConfig
 
 type SigAtomic {.importc: "sig_atomic_t", header: "<signal.h>".} = cint
 
@@ -266,6 +268,87 @@ proc previewPartial(ctx: Context) {.async, gcsafe.} =
 proc playgroundView(ctx: Context) {.async, gcsafe.} =
   resp htmlResponse(playgroundPage(ctx.csrfToken()))
 
+proc configView(ctx: Context) {.async, gcsafe.} =
+  let activeCfg = activeAppConfig()
+  let targetPath = targetConfigPath(activeCfg)
+  let hasFile = fileExists(targetPath)
+  var
+    formCfg = activeCfg
+    error = ""
+  if hasFile:
+    try:
+      formCfg = loadConfigFileOnly(targetPath)
+    except CatchableError as exc:
+      error = "Could not parse " & targetPath & ": " & exc.msg
+  let saved = error.len == 0 and ctx.queryParam("saved", "") == "1"
+  resp htmlResponse(configPage(activeCfg, formCfg, targetPath, hasFile,
+    ctx.csrfToken(), ctx.requestRole(), error = error, saved = saved))
+
+proc saveConfig(ctx: Context) {.async, gcsafe.} =
+  let activeCfg = activeAppConfig()
+  let targetPath = targetConfigPath(activeCfg)
+  let hasFile = fileExists(targetPath)
+  let
+    rawHost = ctx.getFormParams("host", activeCfg.host).strip()
+    rawPort = ctx.getFormParams("port", $int(activeCfg.port)).strip()
+    rawDebug = ctx.getFormParams("debug", "")
+    rawDbPath = ctx.getFormParams("db_path", activeCfg.dbPath).strip()
+    rawDays = ctx.getFormParams("history_days", $activeCfg.historyDays).strip()
+    rawRows = ctx.getFormParams("history_rows", $activeCfg.historyRows).strip()
+    rawAuthFile = ctx.getFormParams("auth_file", "").strip()
+  var submitted = {
+    "host": rawHost,
+    "port": rawPort,
+    "debug": (if rawDebug == "true": "true" else: "false"),
+    "db_path": rawDbPath,
+    "history_days": rawDays,
+    "history_rows": rawRows,
+    "auth_file": rawAuthFile
+  }.toTable
+
+  var
+    candidate = activeCfg
+    error = ""
+  candidate.configPath = targetPath
+  candidate.host = rawHost
+  candidate.debug = rawDebug == "true"
+  candidate.dbPath = rawDbPath
+  candidate.authFile = rawAuthFile
+
+  try:
+    let portNum = rawPort.parseInt
+    if portNum notin 1..65535:
+      raise newException(ValueError, "")
+    candidate.port = Port(portNum)
+  except ValueError:
+    error = "Port must be an integer between 1 and 65535."
+
+  if error.len == 0:
+    try:
+      candidate.historyDays = rawDays.parseInt
+    except ValueError:
+      error = "History retention days must be a positive integer."
+
+  if error.len == 0:
+    try:
+      candidate.historyRows = rawRows.parseInt
+    except ValueError:
+      error = "Max history rows must be a positive integer."
+
+  if error.len == 0:
+    try:
+      writeAppConfig(candidate, targetPath)
+    except CatchableError as exc:
+      error = exc.msg
+
+  if error.len > 0:
+    resp htmlResponse(configPage(activeCfg, candidate, targetPath, hasFile,
+      ctx.csrfToken(), ctx.requestRole(), error = error, submitted = submitted),
+      Http400)
+  else:
+    addLog("", "info", "Server configuration saved to '" & targetPath & "'.")
+    resp redirect("/config?saved=1", Http303)
+
 proc respondPlayground(ctx: Context; code: string; status: HttpCode;
     jobs: seq[Job] = @[]; error = "") =
   if ctx.request.getHeaderOrDefault("HX-Request") == @["true"]:
@@ -364,32 +447,27 @@ proc notFound(ctx: Context) {.async, gcsafe.} =
   resp htmlResponse(notFoundPage("The requested dashboard route does not exist.",
     ctx.requestRole()), Http404)
 
-proc configuredPort*(value: string): Port =
-  ## Invalid, overflowing, or out-of-range PORT values fall back to 8080.
-  let number = value.parseIntOr(8080)
-  Port(if number in 1..65535: number else: 8080)
-
 proc acceptWhileRunning(ctx: Context) {.async, gcsafe.} =
   if terminationRequested != 0:
     resp htmlResponse("<p>The scheduler is shutting down.</p>", Http503)
   else:
     await switch(ctx)
 
-proc newDashboardApp*(installShutdownHook = true): Prologue =
+proc newDashboardApp*(cfg: AppConfig; installShutdownHook = true): Prologue =
   ## Assemble the production middleware and routes without starting services.
   ## Initialize storage and the runtime separately before serving requests.
   ## Handler tests can prepend Prologue's mockingMiddleware to suppress socket
   ## writes while retaining CSRF and production routing. Shutdown awaits the
   ## runtime; the caller must closeDatabase after all requests/tasks finish.
-  let host = getEnv("HOST", "127.0.0.1")
-  let address = if host.toLowerAscii() == "localhost": "127.0.0.1" else: host
-  let auth = accessControl(address)
+  let address = normalizedHost(cfg.host)
+  let auth = accessControl(address, some(cfg.authFile))
+  setActiveConfig(cfg)
   let settings = prologue.newSettings(
     appName = "Metronome Precision",
     address = address,
-    port = configuredPort(getEnv("PORT", "8080")),
+    port = cfg.port,
     secretKey = newCsrfToken(),
-    debug = getEnv("PROLOGUE_DEBUG", "false") == "true"
+    debug = cfg.debug
   )
   let shutdown = if installShutdownHook:
     @[prologue.Event(async: true, asyncHandler: stopRuntime)]
@@ -422,11 +500,16 @@ proc newDashboardApp*(installShutdownHook = true): Prologue =
   app.addRoute("/partials/job-preview", previewPartial, HttpGet)
   app.addRoute("/playground", playgroundView, HttpGet, middlewares = [requireRole(admin)])
   app.addRoute("/playground/deploy", deployPlayground, HttpPost, middlewares = [requireRole(admin)])
+  app.addRoute("/config", configView, HttpGet)
+  app.addRoute("/config", saveConfig, HttpPost, middlewares = [requireRole(admin)])
   app.addRoute("/jobs/{id}/delete", confirmDeletion, HttpGet, middlewares = [requireRole(admin)])
   app.addRoute("/jobs/{id}/delete", removeJob, HttpPost, middlewares = [requireRole(admin)])
   app.addRoute("/terminal", terminal, HttpPost)
   app.addRoute("/{path}$", notFound, HttpGet)
   result = app
+
+proc newDashboardApp*(installShutdownHook = true): Prologue =
+  newDashboardApp(envAppConfig(), installShutdownHook = installShutdownHook)
 
 proc requestTermination(signal: cint) {.noconv.} =
   # Async-signal-safe: write the flag and wake the dispatcher via the self-pipe.
@@ -465,7 +548,22 @@ proc waitForTermination(readFd: cint) {.async.} =
   await done
 
 proc main() {.async.} =
-  let app = newDashboardApp(installShutdownHook = false)
+  let cfg =
+    try:
+      loadAppConfig(commandLineParams())
+    except CatchableError as exc:
+      stderr.writeLine("Configuration error: " & exc.msg)
+      stderr.writeLine("Run with --help for usage.")
+      quit(1)
+  if cfg.showHelp:
+    echo usageText()
+    return
+  let app =
+    try:
+      newDashboardApp(cfg, installShutdownHook = false)
+    except CatchableError as exc:
+      stderr.writeLine("Configuration error: " & exc.msg)
+      quit(1)
   var signalPipe: array[2, cint]
   if posix.pipe(signalPipe) != 0:
     raiseOSError(osLastError())
@@ -478,7 +576,7 @@ proc main() {.async.} =
     discard posix.close(signalPipe[1])
   discard posix.signal(SIGINT, requestTermination)
   discard posix.signal(SIGTERM, requestTermination)
-  initDatabase()
+  initDatabase(cfg.dbPath, cfg.historyDays, cfg.historyRows)
   try:
     initRuntime()
     initSystemMetrics()

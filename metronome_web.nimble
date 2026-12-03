@@ -22,12 +22,13 @@ task dev, "Run the dashboard in development mode":
 task typecheck, "Compile-check the application":
   exec "nimble c --compileOnly src/metronome_web.nim"
 
-task test, "Run persistence, runtime, UI, DSL, security, and HTTP tests":
+task test, "Run persistence, runtime, UI, DSL, security, config, and HTTP tests":
   exec "nimble c -r --out:build/tests/test_database tests/test_database.nim"
   exec "nimble c -r --out:build/tests/test_runtime tests/test_runtime.nim"
   exec "nimble c -r --out:build/tests/test_ui tests/test_ui.nim"
   exec "nimble c -r --out:build/tests/test_dsl tests/test_dsl.nim"
   exec "nimble c -r --out:build/tests/test_security tests/test_security.nim"
+  exec "nimble c -r --out:build/tests/test_config tests/test_config.nim"
   exec "nimble c -r --out:build/tests/test_http tests/test_http.nim"
 
 task testBrowser, "Verify editor serialization with real HTMX in headless Chromium":

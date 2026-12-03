@@ -1,5 +1,5 @@
 ## HTTP Basic with random, per-account access tokens and role checks.
-import std/[base64, json, os, strtabs, strutils, tables]
+import std/[base64, json, options, os, strtabs, strutils, tables]
 import nimcrypto/sha2
 import prologue
 
@@ -85,12 +85,12 @@ proc hasValidHost(ctx: Context; isLocal: var bool): bool =
   except ValueError:
     false
 
-proc accessControl*(address: string): HandlerAsync =
+proc accessControl*(address: string; authFile = none(string)): HandlerAsync =
   ## The backend only listens on loopback. A TLS proxy may forward requests
   ## with the public Host and an overwritten X-Forwarded-Proto header.
   if address != "127.0.0.1":
     raise newException(ValueError, "Set HOST to 127.0.0.1 or localhost and use a TLS reverse proxy for remote access")
-  let path = getEnv("METRONOME_AUTH_FILE")
+  let path = if authFile.isSome: authFile.get() else: getEnv("METRONOME_AUTH_FILE")
   let accounts = if path.len > 0: loadAccounts(path) else: initTable[string, Account]()
   result = proc(ctx: Context) {.async.} =
     var local = false

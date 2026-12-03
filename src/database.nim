@@ -14,10 +14,14 @@ const
 var
   managedDb {.threadvar.}: DbConn
   managedDbPath {.threadvar.}: string
+  configuredDbPath {.threadvar.}: string
   retentionDays, retentionRows {.threadvar.}: int
 
 proc dbPath*(): string =
-  getEnv("METRONOME_DB", DefaultDbPath)
+  if configuredDbPath.len > 0:
+    configuredDbPath
+  else:
+    getEnv("METRONOME_DB", DefaultDbPath)
 
 proc closeDatabase*() =
   ## Release this dispatcher's connection; repeated calls are safe. First await
@@ -300,13 +304,16 @@ proc seedDemoData(db: DbConn) =
     db.exec(sql"INSERT INTO logs(job_id, level, message, created_at) VALUES (?, ?, ?, ?)",
       jobId, level, message, current)
 
-proc initDatabase*() =
+proc initDatabase*(path = ""; historyDays = 0; historyRows = 0) =
   ## Reopen a managed connection, atomically upgrade/seed, and prune history.
   ## Only a database without user tables is seeded, including empty SQLite
   ## files. Existing schemas with no remaining jobs/history stay empty.
   ## Await runtime shutdown before reinitializing a live database.
-  let days = positiveSetting("METRONOME_HISTORY_DAYS", HistoryRetentionDays)
-  let rows = positiveSetting("METRONOME_HISTORY_ROWS", MaxHistoryRows)
+  let days = if historyDays > 0: historyDays
+             else: positiveSetting("METRONOME_HISTORY_DAYS", HistoryRetentionDays)
+  let rows = if historyRows > 0: historyRows
+             else: positiveSetting("METRONOME_HISTORY_ROWS", MaxHistoryRows)
+  configuredDbPath = path
   closeDatabase()
   let db = databaseConnection()
   retentionDays = days
