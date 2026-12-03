@@ -7,7 +7,7 @@ import prologue
 import prologue/mocking
 import cookiejar
 
-import ../src/[database, metronome_web, models, runtime, security]
+import ../src/[database, metronome_web, models, runtime, security, ui]
 
 proc show(message: string) =
   echo message
@@ -23,11 +23,10 @@ proc demo() =
     if hadDb: putEnv("METRONOME_DB", previousDb)
     else: delEnv("METRONOME_DB")
   initDatabase()
-  # Pause every seeded schedule and replace the Playground command with printf.
+  # Keep seeded schedules idle while exercising the handlers.
   for existing in listJobs():
     var job = existing
     job.state = jsPaused
-    if job.id == "ingest_logs": job.executionCommand = "printf playground-demo"
     updateJob(job)
   initRuntime()
   let app = newDashboardApp()
@@ -76,14 +75,15 @@ proc demo() =
   doAssert load.response.code == Http200
   doAssert parseJson(load.response.body)["samples"].len == 0
   show("  Load API: HTTP 200, six-hour JSON window with an empty sample array.")
-  doAssert post("/playground/deploy").response.code == Http200
+  doAssert post("/playground/deploy", [("code", PlaygroundCode)]).response.code == Http200
+  doAssert triggerJob("playground-ingest")
   for _ in 0 ..< 100:
-    if recentRuns(1, "ingest_logs").len > 0: break
+    if recentRuns(1, "playground-ingest").len > 0: break
     waitFor sleepAsync(10)
-  let runs = recentRuns(1, "ingest_logs")
+  let runs = recentRuns(1, "playground-ingest")
   doAssert runs.len == 1 and runs[0].status == "success"
-  doAssert runs[0].message.contains("playground-demo")
-  show("  Playground: HTTP 200, demo printf completed and result persisted.")
+  doAssert runs[0].message == "Log buffer processed"
+  show("  Playground: HTTP 200, deployed job completed and result persisted.")
   show("No HTTP listener or disk database; all runtime tasks are drained on exit.")
 
 when isMainModule:

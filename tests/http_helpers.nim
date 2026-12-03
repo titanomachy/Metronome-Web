@@ -29,9 +29,10 @@ proc request*(app: Prologue; verb: HttpMethod; path: string;
   app.runOnce(initMockingRequest(verb, requestHeaders, url,
     cookies = jar, formParams = form, queryParams = query))
 
-proc browser*(app: Prologue): tuple[cookie, token: string] =
-  let page = app.request(HttpGet, "/new")
-  doAssert page.response.code == Http200
+proc browser*(app: Prologue; headers: openArray[(string, string)] = [];
+    path = "/new"): tuple[cookie, token: string] =
+  let page = app.request(HttpGet, path, headers = headers)
+  doAssert page.response.code == Http200, $page.response.code & ": " & page.response.body
   result.token = page.csrfToken()
   result.cookie = page.response.headers.getTables()["set-cookie"][0].split(';')[0]
   doAssert page.response.body.contains("value=\"" & result.token & "\"")

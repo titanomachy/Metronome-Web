@@ -2,7 +2,7 @@ import std/[asyncdispatch, options, os, sequtils, strutils, times, unittest]
 import metronome
 import db_connector/db_sqlite
 
-import ../src/[database, models, runtime]
+import ../src/[database, models, runtime, system_metrics]
 
 const TestDb = "/tmp/metronome-web-runtime-test.db"
 
@@ -380,3 +380,10 @@ suite "Metronome dashboard runtime":
     check runs[0].status == "failed"
     check runs[0].message.contains("status 7")
     check runs[0].message.contains("report failed")
+
+  test "system metrics stop and restart cleanly without errors":
+    initSystemMetrics()
+    stopSystemMetrics()
+    initSystemMetrics()
+    stopSystemMetrics()
+    check recentSystemLoad(6).len >= 2

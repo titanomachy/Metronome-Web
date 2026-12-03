@@ -3,8 +3,15 @@ import std/[asyncdispatch, json, net, options, os, strtabs, strutils, tables]
 import prologue
 import prologue/middlewares/staticfile
 import karax/vdom
+import posix
 
-import database, models, runtime, security, system_metrics, ui
+import access, database, models, playground, runtime, security, system_metrics, ui
+
+type SigAtomic {.importc: "sig_atomic_t", header: "<signal.h>".} = cint
+
+var
+  terminationRequested {.volatile.}: SigAtomic
+  signalWakeFd {.volatile.}: cint = -1
 
 proc parseIntOr(value: string; fallback = 0): int =
   try:
@@ -12,11 +19,15 @@ proc parseIntOr(value: string; fallback = 0): int =
   except ValueError:
     fallback
 
+proc queryParam(ctx: Context; name: string; fallback = ""): string =
+  # Prologue's request parser already URL-decodes the query table.
+  ctx.request.queryParams.getOrDefault(name, fallback)
+
 proc home(ctx: Context) {.async, gcsafe.} =
-  resp htmlResponse(dashboardPage())
+  resp htmlResponse(dashboardPage(ctx.csrfToken(), ctx.requestRole()))
 
 proc logsOverview(ctx: Context) {.async, gcsafe.} =
-  resp htmlResponse(logsPage())
+  resp htmlResponse(logsPage(ctx.csrfToken(), ctx.requestRole()))
 
 proc systemLoadApi(ctx: Context) {.async, gcsafe.} =
   let history = recentSystemLoad(6)
@@ -39,25 +50,22 @@ proc systemLoadApi(ctx: Context) {.async, gcsafe.} =
   })
 
 proc inventoryFilters(ctx: Context): tuple[query, status, kind: string; page: int] =
-  # Prologue's request parser has already URL-decoded this table. Its
-  # getQueryParams() decodes again, corrupting literal '+' and percent escapes.
-  let params = ctx.request.queryParams
-  (params.getOrDefault("q", "").strip(),
-    params.getOrDefault("status", "all").strip().toLowerAscii(),
-    params.getOrDefault("kind", "all").strip().toLowerAscii(),
-    max(1, params.getOrDefault("page", "1").parseIntOr(1)))
+  (ctx.queryParam("q").strip(),
+    ctx.queryParam("status", "all").strip().toLowerAscii(),
+    ctx.queryParam("kind", "all").strip().toLowerAscii(),
+    max(1, ctx.queryParam("page", "1").parseIntOr(1)))
 
 proc jobsOverview(ctx: Context) {.async, gcsafe.} =
   let filters = ctx.inventoryFilters()
   resp htmlResponse(jobsPage(filters.query, filters.status, filters.kind,
-    filters.page, ctx.csrfToken()))
+    filters.page, ctx.csrfToken(), ctx.requestRole()))
 
 proc jobDetail(ctx: Context) {.async, gcsafe.} =
   let id = ctx.getPathParams("id", "")
   if not jobExists(id):
-    resp htmlResponse(notFoundPage("No job named '" & id & "' is registered."), Http404)
+    resp htmlResponse(notFoundPage("No job named '" & id & "' is registered.", ctx.requestRole()), Http404)
   else:
-    resp htmlResponse(jobPage(getJob(id), ctx.csrfToken()))
+    resp htmlResponse(jobPage(getJob(id), ctx.csrfToken(), ctx.requestRole()))
 
 proc newJob(ctx: Context) {.async, gcsafe.} =
   resp htmlResponse(newJobPage(csrf = ctx.csrfToken()))
@@ -71,22 +79,9 @@ proc intervalFromForm(ctx: Context): tuple[value, unit: string; seconds: int] =
   if result.unit notin ["seconds", "minutes", "hours", "days"]:
     result.unit = "seconds"
 
-  let multiplier = case result.unit
-    of "minutes": 60
-    of "hours": 3_600
-    of "days": 86_400
-    else: 1
-  var amount: int
-  try:
-    amount = result.value.parseInt()
-  except ValueError:
-    raise newException(ValueError, "Interval value must be a positive whole number")
-  # Metronome measures cadence in milliseconds, so bound that multiplication
-  # too; a value that only fits in seconds can overflow during fireTime().
-  if amount <= 0 or amount > (high(int) div 1000) div multiplier:
-    raise newException(ValueError, "Interval value must be positive and fit in milliseconds")
-  result.value = $amount
-  result.seconds = amount * multiplier
+  let interval = intervalAmount(result.value, result.unit)
+  result.value = $interval.amount
+  result.seconds = interval.seconds
 
 proc submittedEditorFields(ctx: Context): Table[string, string] =
   # Raw editor values are presentation state only, never persisted or trusted.
@@ -139,26 +134,10 @@ proc jobFromForm(ctx: Context; id: string; state: JobState; description: string;
       "run_at_timezone", DefaultOneShotTimezone).strip()
     result.expression = runAt & " " & timezone
 
-proc executionConfigurationError(job: Job): string =
-  if job.executionTimeoutMs notin 1..MaxCommandTimeoutMs:
-    return "Command timeout must be between 1 and 86400000 milliseconds."
-  if job.executionCommand.len == 0:
-    return "Enter a program or shell command for this job to execute."
-  if job.executionCommand.len > 4096:
-    return "The execution command may not exceed 4096 characters."
-  if job.workingDirectory.len > 1024:
-    return "The working directory may not exceed 1024 characters."
-  if job.workingDirectory.len > 0 and not dirExists(job.workingDirectory):
-    return "The configured working directory does not exist on this server."
-
 proc createJob(ctx: Context) {.async, gcsafe.} =
   let id = ctx.getFormParams("name", "").strip()
-  var error = ""
-  if id.len < 2 or id.len > 64:
-    error = "Job identity must be between 2 and 64 characters."
-  elif not id.allCharsInSet({'a'..'z', 'A'..'Z', '0'..'9', '-', '_'}):
-    error = "Job identity may only contain letters, numbers, hyphens, and underscores."
-  elif jobExists(id):
+  var error = jobIdentityError(id)
+  if error.len == 0 and jobExists(id):
     error = "A job with this identity already exists."
 
   let job = jobFromForm(
@@ -185,14 +164,14 @@ proc createJob(ctx: Context) {.async, gcsafe.} =
 proc editJob(ctx: Context) {.async, gcsafe.} =
   let id = ctx.getPathParams("id", "")
   if not jobExists(id):
-    resp htmlResponse(notFoundPage("No job named '" & id & "' is registered."), Http404)
+    resp htmlResponse(notFoundPage("No job named '" & id & "' is registered.", ctx.requestRole()), Http404)
   else:
     resp htmlResponse(editJobPage(getJob(id), csrf = ctx.csrfToken()))
 
 proc saveJobChanges(ctx: Context) {.async, gcsafe.} =
   let id = ctx.getPathParams("id", "")
   if not jobExists(id):
-    resp htmlResponse(notFoundPage("No job named '" & id & "' is registered."), Http404)
+    resp htmlResponse(notFoundPage("No job named '" & id & "' is registered.", ctx.requestRole()), Http404)
     return
 
   let existing = getJob(id)
@@ -216,26 +195,27 @@ proc saveJobChanges(ctx: Context) {.async, gcsafe.} =
       job.state = jsRunning
     updateJob(job)
     replaceJob(job)
-    addLog(id, "info", "Job '" & id & "' configuration updated by Admin User.")
+    addLog(id, "info", "Job '" & id & "' configuration updated.")
     resp redirect("/jobs/" & id, Http303)
+
+proc applyJobAction(action, id: string): bool =
+  case action
+  of "pause": pauseJob(id)
+  of "resume": resumeJob(id)
+  of "stop": stopJob(id)
+  of "trigger": triggerJob(id)
+  else: false
 
 proc jobAction(ctx: Context) {.async, gcsafe.} =
   let id = ctx.getPathParams("id", "")
-  let action = ctx.getQueryParams("action", "")
+  let action = ctx.queryParam("action", "")
   if not jobExists(id):
     resp htmlResponse("<p class=\"form-error\">Unknown job.</p>", Http404)
     return
 
-  let succeeded = case action
-    of "pause": pauseJob(id)
-    of "resume": resumeJob(id)
-    of "stop": stopJob(id)
-    of "trigger": triggerJob(id)
-    else: false
-
-  if not succeeded:
+  if not applyJobAction(action, id):
     resp htmlResponse("<p class=\"form-error\">The requested action could not be applied.</p>", Http409)
-  elif ctx.getQueryParams("return", "") == "jobs":
+  elif ctx.queryParam("return", "") == "jobs":
     let filters = ctx.inventoryFilters()
     resp redirect(jobsHref(filters.query, filters.status, filters.kind,
       filters.page), Http303)
@@ -243,107 +223,268 @@ proc jobAction(ctx: Context) {.async, gcsafe.} =
     let job = getJob(id)
     let status = jobStatus(job)
     status.setAttr("hx-swap-oob", "outerHTML")
-    resp htmlResponse($jobControls(job, ctx.csrfToken()) & $status)
+    resp htmlResponse($jobControls(job, ctx.csrfToken(), ctx.requestRole()) & $status)
 
 proc activityPartial(ctx: Context) {.async, gcsafe.} =
-  resp htmlResponse($activityRows(ctx.getQueryParams("q", "").strip()))
+  resp htmlResponse($activityRows(ctx.queryParam("q", "").strip()))
 
 proc logsPartial(ctx: Context) {.async, gcsafe.} =
-  resp htmlResponse($logEntries(ctx.getQueryParams("job", "")))
+  resp htmlResponse($logEntries(ctx.queryParam("job", "")))
+
+proc serverStatusPartial(ctx: Context) {.async, gcsafe.} =
+  let identity = serverIdentity()
+  identity.setAttr("hx-swap-oob", "outerHTML")
+  resp htmlResponse($globalFooter() & $identity)
+
+proc schedulerRuntimePartial(ctx: Context) {.async, gcsafe.} =
+  resp htmlResponse($schedulerRuntimeCard())
 
 proc previewPartial(ctx: Context) {.async, gcsafe.} =
-  let name = ctx.getQueryParams("name", "")
-  let schedulerType = ctx.getQueryParams("scheduler_type", "cron")
-  let asyncEnabled = ctx.getQueryParams("async_enabled", "") == "true"
-  let throttle = ctx.getQueryParams("throttle_ms", "0").parseIntOr()
+  let name = ctx.queryParam("name", "")
+  let schedulerType = ctx.queryParam("scheduler_type", "cron")
+  let asyncEnabled = ctx.queryParam("async_enabled", "") == "true"
+  let throttle = ctx.queryParam("throttle_ms", "0").parseIntOr()
   resp htmlResponse($jobPreview(
     name,
     schedulerType,
-    ctx.getQueryParams("minute", "*"),
-    ctx.getQueryParams("hour", "*"),
-    ctx.getQueryParams("dom", "*"),
-    ctx.getQueryParams("month", "*"),
-    ctx.getQueryParams("dow", "*"),
+    ctx.queryParam("minute", "*"),
+    ctx.queryParam("hour", "*"),
+    ctx.queryParam("dom", "*"),
+    ctx.queryParam("month", "*"),
+    ctx.queryParam("dow", "*"),
     asyncEnabled,
     throttle,
-    ctx.getQueryParams("interval_value", "60"),
-    ctx.getQueryParams("interval_unit", "seconds"),
-    ctx.getQueryParams("oncalendar", "*-*-* 02:00:00 Europe/Amsterdam"),
-    ctx.getQueryParams("run_at", defaultOneShotInput()),
-    ctx.getQueryParams("run_at_timezone", DefaultOneShotTimezone),
-    ctx.getQueryParams("execution_command", ""),
-    ctx.getQueryParams("working_directory", "")
+    ctx.queryParam("interval_value", "60"),
+    ctx.queryParam("interval_unit", "seconds"),
+    ctx.queryParam("oncalendar", "*-*-* 02:00:00 Europe/Amsterdam"),
+    ctx.queryParam("run_at", defaultOneShotInput()),
+    ctx.queryParam("run_at_timezone", DefaultOneShotTimezone),
+    ctx.queryParam("execution_command", ""),
+    ctx.queryParam("working_directory", "")
   ))
 
-proc playground(ctx: Context) {.async, gcsafe.} =
+proc playgroundView(ctx: Context) {.async, gcsafe.} =
   resp htmlResponse(playgroundPage(ctx.csrfToken()))
 
+proc respondPlayground(ctx: Context; code: string; status: HttpCode;
+    jobs: seq[Job] = @[]; error = "") =
+  if ctx.request.getHeaderOrDefault("HX-Request") == @["true"]:
+    resp htmlResponse($playgroundResult(jobs, error), status)
+  else:
+    resp htmlResponse(playgroundPage(ctx.csrfToken(), code, jobs, error), status)
+
 proc deployPlayground(ctx: Context) {.async, gcsafe.} =
-  # Existing databases may have removed demo jobs. Check before the log's
-  # foreign-key insert and before scheduling any asynchronous execution.
-  if not jobExists("ingest_logs"):
-    resp htmlResponse("<div id=\"playground-result\" class=\"form-error\" role=\"alert\">" &
-      "Playground demo job 'ingest_logs' is not registered.</div>", Http404)
+  let code = ctx.getFormParams("code")
+  var jobs: seq[Job]
+  try:
+    jobs = parsePlayground(code)
+  except ValueError as exc:
+    ctx.respondPlayground(code, Http400, error = exc.msg)
     return
-  addLog("ingest_logs", "info", "Playground configuration deployed to Cluster-01.")
-  asyncCheck executeJob("ingest_logs")
-  resp htmlResponse($playgroundResult(true))
+  let conflict = deployJobs(jobs)
+  if conflict.len > 0:
+    ctx.respondPlayground(code, Http409, error = "Job " & conflict & " already exists.")
+    return
+  for job in jobs:
+    registerJob(job, startImmediately = true)
+  ctx.respondPlayground(code, Http200, jobs)
+
+proc confirmDeletion(ctx: Context) {.async, gcsafe.} =
+  let id = ctx.getPathParams("id")
+  if jobExists(id):
+    resp htmlResponse(deleteJobPage(id, ctx.csrfToken()))
+  else:
+    resp htmlResponse(notFoundPage("No job named '" & id & "' is registered."), Http404)
+
+proc removeJob(ctx: Context) {.async, gcsafe.} =
+  let id = ctx.getPathParams("id")
+  if id != ctx.getFormParams("confirm") or id.len == 0:
+    resp htmlResponse("<p>Confirm this deletion on the job page.</p>", Http400)
+  elif deleteJob(id):
+    resp redirect("/jobs", Http303)
+  else:
+    resp htmlResponse(notFoundPage("No job named '" & id & "' is registered."), Http404)
+
+proc terminalCommand(ctx: Context): tuple[output: string; status: HttpCode] =
+  let command = ctx.getFormParams("command")
+  if command.len > 128:
+    return ("Enter a command of at most 128 characters.", Http400)
+  var words = command.splitWhitespace()
+  if words.len > 0 and words[0] == "metronome-ctl":
+    words.delete(0)
+  if words.len notin 1..2:
+    return ("Usage: enter help to see the available commands.", Http400)
+  let action = words[0]
+  let id = if words.len == 2: words[1] else: ""
+  case action
+  of "help":
+    if id.len == 0:
+      var help = "help · list · status <job> · logs [job]"
+      if ctx.requestRole() >= operator:
+        help.add(" · pause <job> · resume <job> · stop <job> · trigger <job>")
+      return (help, Http200)
+  of "list":
+    if id.len == 0:
+      var lines: seq[string]
+      for job in listJobs():
+        lines.add(job.id & "  " & $runtimeState(job))
+      return ((if lines.len == 0: "No jobs registered." else: lines.join("\n")), Http200)
+  of "logs":
+    if id.len > 0 and not jobExists(id):
+      return ("Unknown job: " & id, Http404)
+    var lines: seq[string]
+    for entry in recentLogs(12, id):
+      lines.add(entry.createdAt & "Z  " & entry.level & "  " & entry.message)
+    return ((if lines.len == 0: "No log entries." else: lines.join("\n")), Http200)
+  of "status", "pause", "resume", "stop", "trigger":
+    if action != "status" and ctx.requestRole() < operator:
+      return ("Your role does not allow this command.", Http403)
+    if id.len == 0:
+      return ("Usage: " & action & " <job>", Http400)
+    if not jobExists(id):
+      return ("Unknown job: " & id, Http404)
+    if action == "status":
+      let job = getJob(id)
+      return (id & "  " & $runtimeState(job) & "  " & job.expression, Http200)
+    if applyJobAction(action, id):
+      return (action & " accepted for " & id & ".", Http200)
+    return ("The requested action could not be applied to " & id & ".", Http409)
+  else:
+    discard
+  ("Unknown command or arguments. Enter help.", Http400)
+
+proc terminal(ctx: Context) {.async, gcsafe.} =
+  let (output, status) = ctx.terminalCommand()
+  if ctx.request.getHeaderOrDefault("HX-Request") == @["true"]:
+    resp htmlResponse($terminalResult(output), status)
+  else:
+    resp htmlResponse(logsPage(ctx.csrfToken(), ctx.requestRole(), output), status)
 
 proc notFound(ctx: Context) {.async, gcsafe.} =
-  resp htmlResponse(notFoundPage("The requested dashboard route does not exist."), Http404)
+  resp htmlResponse(notFoundPage("The requested dashboard route does not exist.",
+    ctx.requestRole()), Http404)
 
 proc configuredPort*(value: string): Port =
   ## Invalid, overflowing, or out-of-range PORT values fall back to 8080.
   let number = value.parseIntOr(8080)
   Port(if number in 1..65535: number else: 8080)
 
-proc newDashboardApp*(): Prologue =
+proc acceptWhileRunning(ctx: Context) {.async, gcsafe.} =
+  if terminationRequested != 0:
+    resp htmlResponse("<p>The scheduler is shutting down.</p>", Http503)
+  else:
+    await switch(ctx)
+
+proc newDashboardApp*(installShutdownHook = true): Prologue =
   ## Assemble the production middleware and routes without starting services.
   ## Initialize storage and the runtime separately before serving requests.
   ## Handler tests can prepend Prologue's mockingMiddleware to suppress socket
   ## writes while retaining CSRF and production routing. Shutdown awaits the
   ## runtime; the caller must closeDatabase after all requests/tasks finish.
+  let host = getEnv("HOST", "127.0.0.1")
+  let address = if host.toLowerAscii() == "localhost": "127.0.0.1" else: host
+  let auth = accessControl(address)
   let settings = prologue.newSettings(
     appName = "Metronome Precision",
-    address = getEnv("HOST", "127.0.0.1"),
+    address = address,
     port = configuredPort(getEnv("PORT", "8080")),
     secretKey = newCsrfToken(),
     debug = getEnv("PROLOGUE_DEBUG", "false") == "true"
   )
-  var app = newApp(settings = settings, shutdown = @[
-    prologue.Event(async: true, asyncHandler: stopRuntime)
-  ])
-  app.use(csrfProtection())
+  let shutdown = if installShutdownHook:
+    @[prologue.Event(async: true, asyncHandler: stopRuntime)]
+  else: @[]
+  var app = newApp(settings = settings, shutdown = shutdown)
+  let shutdownGate: HandlerAsync = acceptWhileRunning
+  app.use(shutdownGate, auth, csrfProtection())
   app.use(staticFileMiddleware("public", "node_modules/htmx.org/dist"))
   app.addRoute("/app.css", redirectTo("public/app.css"), HttpGet)
   app.addRoute("/app.js", redirectTo("public/app.js"), HttpGet)
+  for font in ["inter", "jetbrains-mono", "material-symbols-outlined"]:
+    let path = "/fonts/" & font & ".woff2"
+    app.addRoute(path, redirectTo("public" & path, mimetype = "font/woff2", charset = ""), HttpGet)
   app.addRoute("/htmx.min.js", redirectTo("node_modules/htmx.org/dist/htmx.min.js"), HttpGet)
   app.addRoute("/echarts.min.js", redirectTo("node_modules/echarts/dist/echarts.min.js"), HttpGet)
   app.addRoute("/", home, HttpGet)
-  app.addRoute("/new", newJob, HttpGet)
+  app.addRoute("/new", newJob, HttpGet, middlewares = [requireRole(admin)])
   app.addRoute("/jobs", jobsOverview, HttpGet)
   app.addRoute("/logs", logsOverview, HttpGet)
   app.addRoute("/api/system-load", systemLoadApi, HttpGet)
-  app.addRoute("/jobs", createJob, HttpPost)
-  app.addRoute("/jobs/{id}/edit", editJob, HttpGet)
+  app.addRoute("/jobs", createJob, HttpPost, middlewares = [requireRole(admin)])
+  app.addRoute("/jobs/{id}/edit", editJob, HttpGet, middlewares = [requireRole(admin)])
   app.addRoute("/jobs/{id}", jobDetail, HttpGet)
-  app.addRoute("/jobs/{id}", saveJobChanges, HttpPost)
-  app.addRoute("/jobs/{id}/action", jobAction, HttpPost)
+  app.addRoute("/jobs/{id}", saveJobChanges, HttpPost, middlewares = [requireRole(admin)])
+  app.addRoute("/jobs/{id}/action", jobAction, HttpPost, middlewares = [requireRole(operator)])
   app.addRoute("/partials/activity", activityPartial, HttpGet)
   app.addRoute("/partials/logs", logsPartial, HttpGet)
+  app.addRoute("/partials/server-status", serverStatusPartial, HttpGet)
+  app.addRoute("/partials/scheduler-runtime", schedulerRuntimePartial, HttpGet)
   app.addRoute("/partials/job-preview", previewPartial, HttpGet)
-  app.addRoute("/playground", playground, HttpGet)
-  app.addRoute("/playground/deploy", deployPlayground, HttpPost)
+  app.addRoute("/playground", playgroundView, HttpGet, middlewares = [requireRole(admin)])
+  app.addRoute("/playground/deploy", deployPlayground, HttpPost, middlewares = [requireRole(admin)])
+  app.addRoute("/jobs/{id}/delete", confirmDeletion, HttpGet, middlewares = [requireRole(admin)])
+  app.addRoute("/jobs/{id}/delete", removeJob, HttpPost, middlewares = [requireRole(admin)])
+  app.addRoute("/terminal", terminal, HttpPost)
   app.addRoute("/{path}$", notFound, HttpGet)
   result = app
 
+proc requestTermination(signal: cint) {.noconv.} =
+  # Async-signal-safe: write the flag and wake the dispatcher via the self-pipe.
+  terminationRequested = 1
+  let fd = signalWakeFd
+  if fd >= 0:
+    var wake: byte = 1
+    discard posix.write(fd, addr wake, 1)
+
+proc configureSignalPipeEnd(fd: cint) =
+  let flags = fcntl(fd, F_GETFL)
+  if flags < 0 or fcntl(fd, F_SETFL, flags or O_NONBLOCK) < 0:
+    raiseOSError(osLastError())
+  let fdFlags = fcntl(fd, F_GETFD)
+  if fdFlags < 0 or fcntl(fd, F_SETFD, fdFlags or FD_CLOEXEC) < 0:
+    raiseOSError(osLastError())
+
+proc waitForTermination(readFd: cint) {.async.} =
+  if terminationRequested != 0:
+    return
+  let done = newFuture[void]("waitForTermination")
+  let asyncFd = AsyncFD(readFd)
+  register(asyncFd)
+  defer:
+    unregister(asyncFd)
+  addRead(asyncFd, proc(fd: AsyncFD): bool =
+    var buffer: array[16, byte]
+    while posix.read(cint(fd), addr buffer[0], buffer.len) > 0:
+      discard
+    if not done.finished:
+      done.complete()
+    true
+  )
+  if terminationRequested != 0 and not done.finished:
+    done.complete()
+  await done
+
 proc main() {.async.} =
+  let app = newDashboardApp(installShutdownHook = false)
+  var signalPipe: array[2, cint]
+  if posix.pipe(signalPipe) != 0:
+    raiseOSError(osLastError())
+  configureSignalPipeEnd(signalPipe[0])
+  configureSignalPipeEnd(signalPipe[1])
+  signalWakeFd = signalPipe[1]
+  defer:
+    signalWakeFd = -1
+    discard posix.close(signalPipe[0])
+    discard posix.close(signalPipe[1])
+  discard posix.signal(SIGINT, requestTermination)
+  discard posix.signal(SIGTERM, requestTermination)
   initDatabase()
-  initRuntime()
-  initSystemMetrics()
   try:
-    await newDashboardApp().runAsync()
+    initRuntime()
+    initSystemMetrics()
+    await (app.runAsync() or waitForTermination(signalPipe[0]))
   finally:
+    stopSystemMetrics()
     await stopRuntime()
     closeDatabase()
 

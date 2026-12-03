@@ -13,8 +13,8 @@ account and environment as Metronome Web; its stdout, stderr, duration, and exit
 status are persisted in the run history and runtime logs.
 
 Commands are trusted administrator input and are evaluated by the host system
-shell. Keep the dashboard bound to localhost or protect it with authentication
-and network access controls before exposing it to another machine.
+shell. The backend binds to loopback. A remote deployment uses named accounts
+and a TLS reverse proxy.
 
 The application uses:
 
@@ -63,9 +63,12 @@ nimble testBrowser # verify real HTMX and browser interactions in Chromium
 
 Environment variables:
 
-- `HOST` — bind address, default `127.0.0.1`
+- `HOST` — IPv4 loopback bind address (`127.0.0.1` or `localhost`)
 - `PORT` — HTTP port (`1..65535`); invalid, overflowing, or out-of-range values fall back to `8080`
 - `METRONOME_DB` — SQLite path, default `metronome.db`
+- `METRONOME_HISTORY_DAYS` — maximum history age for runs and logs, default `7`
+- `METRONOME_HISTORY_ROWS` — global row limit per history table, default `10000`
+- `METRONOME_AUTH_FILE` — path to the optional account configuration JSON
 - `PROLOGUE_DEBUG` — set to `true` for Prologue debug mode
 
 The Prologue standard async backend is selected in `config.nims` so request handlers and Metronome share one async dispatcher. This keeps live scheduler introspection and lifecycle actions consistent.
@@ -95,9 +98,18 @@ graceful shutdown cancel active commands and pending delays, recording
 editor and choose **Save and restart** to create a running revision; one-shots
 require a future date and time. Saving a paused job keeps it paused.
 
-Ctrl+C (SIGINT) runs Prologue's shutdown hook. Embedders should `await
-stopRuntime()` before releasing services or changing the database; it stops and
-awaits every owned fire loop, including replacements, and reaps commands.
+Ctrl+C (SIGINT) and SIGTERM use the same shutdown path in the server binary.
+They stop scheduling, cancel and reap commands, and close SQLite after final
+run results are written. Embedders should `await stopRuntime()` before releasing
+services or changing the database.
+
+Admins can choose **Delete** on a job's detail page and confirm the deletion.
+This removes the job, runs, counters, and associated logs atomically, cancels
+active work, and releases the job ID for reuse.
+
+The dashboard and Logs page provide a `metronome-ctl` input. Enter `help`,
+`list`, `status <job>`, or `logs [job]`. Operators and admins can also enter
+`pause <job>`, `resume <job>`, `stop <job>`, or `trigger <job>`.
 
 ## SQLite persistence
 
@@ -110,13 +122,16 @@ Timestamps use UTC `YYYY-MM-DDTHH:mm:ss`. Startup normalizes the space separator
 in older run timestamps. **FAILED (24H)** counts distinct jobs with `failed` or
 `timeout` executions starting at or after the exact UTC 24-hour cutoff.
 
-Runs and logs each retain at most **seven days and 10,000 rows**, globally across
-jobs. Runs expire by completion time and logs by creation time; the newest
-insertion IDs survive the row cap. Startup prunes both tables, and each history
-write prunes its table in the same transaction. Displayed totals and failure
-counts cover retained history; high-frequency jobs can evict rows within the
-24-hour window. Deleted rows free pages for reuse; existing database files do
-not automatically shrink.
+Runs and logs default to **seven days and 10,000 rows per table** across all
+jobs. Set the retention variables to positive integers before startup. Runs
+expire by completion time and logs by creation time. The newest insertion IDs
+survive the row cap. Startup prunes both tables, and each history write prunes
+its table in the same transaction. SQLite reuses freed pages.
+
+Per-job execution totals, failure totals, average duration, and the dashboard's
+24-hour failure count survive detail pruning and restarts. On upgrade, SQLite
+backfills these aggregates from the history still present. The job's history
+table and latest-result badges use retained details.
 
 The dispatcher reuses one SQLite connection, with foreign keys, a five-second
 busy timeout, and [WAL journaling](https://www.sqlite.org/wal.html). Per-job
@@ -138,16 +153,49 @@ invalidates their sessions.
 Requests with a conflicting `Origin`, fallback `Referer`, or `Sec-Fetch-Site`
 are rejected with HTTP 403 before a job can be changed or executed. Clients
 without these browser headers still need the cookie and token. Tokens are
-excluded from GET preview parameters, and responses use `Cache-Control:
-no-store` and `Referrer-Policy: same-origin`. This follows the token and origin
+excluded from GET preview parameters; dynamic responses use `Cache-Control:
+no-store` (static assets use `private, max-age=3600`) and `Referrer-Policy:
+same-origin`. This follows the token and origin
 checks described in the [OWASP CSRF guidance](https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html).
 
-An HTTPS reverse proxy must preserve `Host` and overwrite `X-Forwarded-Proto`
-with the actual client protocol. Origin checks use the scheme, hostname, and
-effective port; forwarded host headers are ignored. CSRF protection does not
-provide authentication: retain the localhost/access-control restrictions above.
+### User accounts and remote access
+
+Set `METRONOME_AUTH_FILE` to a JSON file with an entry per user. Generate a
+separate 64-character access token for each account with `openssl rand -hex 32`.
+Compute its SHA-256 digest from the token text with no trailing newline
+(`printf '%s' "$token" | sha256sum`). Store the digest in the file and give the
+original token to the user. It is the password in the browser's HTTP Basic
+prompt. Restart the server after changing the account file.
+
+```json
+{
+  "alice": {"role": "admin", "tokenSha256": "<64 hex digits>"},
+  "bob": {"role": "operator", "tokenSha256": "<64 hex digits>"},
+  "carol": {"role": "viewer", "tokenSha256": "<64 hex digits>"}
+}
+```
+
+Viewers can read jobs, telemetry, and logs. Operators can also pause, resume,
+stop, and trigger existing jobs. Admins can create, edit, delete, and deploy jobs
+from the Playground. CSRF protection applies to authenticated actions.
+
+For remote access, point a TLS reverse proxy at the loopback HTTP listener.
+Preserve the public `Host`, forward `Authorization`, and overwrite
+`X-Forwarded-Proto` with `https` on TLS requests. Use HTTPS for clients because
+HTTP Basic sends the token in every authenticated request. Direct localhost
+access works without accounts when the auth file is unset. [HTTP Basic specification](https://www.rfc-editor.org/rfc/rfc7617)
+
+Inter, JetBrains Mono, and Material Symbols Outlined are served as local WOFF2
+assets. The bundled Material Symbols font uses the dashboard's fixed outlined
+style at weight 400 and optical size 24. [Inter source](https://github.com/google/fonts/tree/main/ofl/inter) · [JetBrains Mono source](https://github.com/google/fonts/tree/main/ofl/jetbrainsmono) · [Material Symbols source](https://github.com/google/material-design-icons/tree/master/variablefont) · [Bundled licenses](public/fonts)
 
 ## Dashboard status and timestamps
+
+The header shows the dashboard server's hostname and process ID. The footer
+shows the SQLite filename and the time to read from the jobs table on the
+serving connection. The scheduler runtime card shows whether the local
+scheduler is running and how many execution slots are occupied, including
+pre-run delays. These panels refresh every five seconds.
 
 Recent Job Activity uses the latest retained run for every job, so frequent runs
 from one job cannot hide another job's history. Never-run jobs show **Pending**;
@@ -161,8 +209,8 @@ expressions keep their configured timezone. Stopped detail pages have no future
 timeline; paused pages retain hypothetical schedule forecasts.
 
 Logs refresh their entries every four seconds, preserving the terminal's scroll
-position and any focused command input. Dashboard summary cards are snapshots;
-reload the page to update counts and the next-fire countdown.
+position and any focused command input. Reload the page to update the dashboard's
+job counts and next-fire countdown.
 
 ## Schedule validation
 
@@ -172,9 +220,9 @@ surrounding whitespace is trimmed. Saves evaluate a fire time before writing
 the job. Unsupported `?` and nearest-weekday `W` tokens, including mixed lists,
 and unevaluable expressions such as zero steps return HTTP 400.
 
-Interval values must be positive whole numbers that fit the scheduler's
-millisecond duration after unit conversion. Empty, invalid, non-positive, or
-overflowing submissions return HTTP 400. Clients using the older
+Interval values must be positive whole numbers between 1 second and 365 days
+after unit conversion. Empty, invalid, non-positive, or out-of-range
+submissions return HTTP 400. Clients using the older
 `interval_seconds` parameter remain supported when `interval_value` is absent.
 
 Validation errors retain entered schedule fields, including incomplete
@@ -200,10 +248,14 @@ Editor breadcrumbs return to **Jobs Inventory**. Inventory row actions retain
 the search, status, scheduler type, and page. Detail pages hide the dashboard's
 activity search. Icon-only topbar controls have accessible names.
 
-The Playground's **Deploy All Jobs** button submits its editor form with CSRF
-protection. Deployment remains a demo hook that triggers the existing
-`ingest_logs` job; it does not evaluate the editor text. A missing demo job
-returns HTTP 404. The sample code can also compile as a standalone scheduler.
+The Playground validates the submitted `scheduler` block and deploys its jobs
+as one batch. Use `every` (seconds, minutes, hours, or days), `cron` (the five
+named fields), `timer(onCalendar=...)`, or
+`at(time=parse("YYYY-MM-DDTHH:mm", "yyyy-MM-dd'T'HH:mm", namedTimezone("UTC")))`.
+Give each job a unique `id` and a `discard execCmdEx("command")` body, with an
+optional `workingDir`. The app parses declarations directly and schedules the
+commands through its normal runtime. A malformed declaration or a duplicate
+ID leaves the batch unapplied.
 
 ## Examples
 
@@ -371,8 +423,8 @@ CLI integrations. Migrating to other stack libraries is outside its scope.
 preview with async and thread callbacks, escaped literals, numeric interval
 fallbacks, and the Playground sample. These checks do not execute the snippets;
 generated sources and their isolated compiler cache stay in `build/tests/`.
-Focused HTTP regressions check inventory redirects, query encoding, and missing
-Playground demo jobs. Browser checks cover clipboard success/failure, overlapping
+Focused HTTP regressions cover literal query encodings, batch deployment,
+confirmed deletion, terminal commands, and role permissions. Browser checks cover clipboard success/failure, overlapping
 clicks, icon preservation, timer presets, and real HTMX Playground submission.
 
 UI regressions cover per-job history beyond 80 busy executions, pending/stopped

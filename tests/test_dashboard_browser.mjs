@@ -8,7 +8,10 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 
 const execute = promisify(execFile);
-const paths = ['/', '/logs', '/jobs/tick', '/partials/logs', '/partials/logs?job=tick'];
+const telemetryPaths = ['/partials/server-status', '/partials/scheduler-runtime'];
+const failedPolls = new Set();
+const paths = ['/', '/logs', '/jobs/tick', '/partials/logs', '/partials/logs?job=tick',
+  ...telemetryPaths];
 const pages = Object.fromEntries(await Promise.all(paths.map(async (path) =>
   [path, (await execute('./build/tests/dashboard_fixture', [path])).stdout])));
 const scripts = Object.fromEntries(await Promise.all(Object.entries({
@@ -21,11 +24,17 @@ const server = createServer((request, response) => {
   if (scripts[request.url]) {
     response.setHeader('Content-Type', 'text/javascript');
     response.end(scripts[request.url]);
+  } else if (request.method === 'POST' && request.url === '/terminal') {
+    response.writeHead(404, { 'Content-Type': 'text/html' });
+    response.end('<pre id="terminal-result">Unknown job: missing</pre>');
   } else if (request.url === '/api/system-load') {
     response.setHeader('Content-Type', 'application/json');
     response.end(JSON.stringify({ windowHours: 6, cpuCount: 4, samples: [{
       time: new Date().toISOString(), oneMinute: 0.1, fiveMinutes: 0.2, fifteenMinutes: 0.3,
     }] }));
+  } else if (telemetryPaths.includes(request.url) && !failedPolls.has(request.url)) {
+    failedPolls.add(request.url);
+    response.writeHead(503).end();
   } else if (request.url.startsWith('/partials/')) {
     response.setHeader('Content-Type', 'text/html');
     response.end(pages[request.url]);
@@ -43,6 +52,7 @@ await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
 const profile = await mkdtemp(join(tmpdir(), 'metronome-dashboard-browser-'));
 try {
   for (const path of ['/', '/logs', '/jobs/tick']) {
+    failedPolls.clear();
     const { stdout } = await execute(process.env.CHROMIUM || 'chromium', [
       '--headless', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage',
       '--no-first-run', '--no-default-browser-check', `--user-data-dir=${profile}`,
@@ -52,7 +62,7 @@ try {
       maxBuffer: 2 * 1024 * 1024 });
     const result = stdout.match(/<pre id="browser-test-result">([\s\S]*?)<\/pre>/)?.[1];
     assert.equal(result, 'PASS', `Browser scenario ${path}: ${result || 'no result'}`);
-    console.log(`PASS browser dashboard ${path} (two polls, non-UTC timezone)`);
+    console.log(`PASS browser dashboard ${path} (polling recovery, non-UTC timezone)`);
   }
 } finally {
   await new Promise((resolve) => server.close(resolve));

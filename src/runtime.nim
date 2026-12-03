@@ -29,13 +29,13 @@ type
   CommandExecution = ref object
     jobId: string
     cancelled: bool
+    deleted: bool
 
   LiveBeater = object
     beater: Beater
     loop: Future[void]
 
 var
-  appScheduler* {.threadvar.}: Scheduler
   beaters {.threadvar.}: Table[string, Beater]
   runtimeStarted {.threadvar.}: bool
   runtimeStopping {.threadvar.}: bool
@@ -158,7 +158,7 @@ proc executeJob*(jobId: string): Future[void] {.async.} =
   defer:
     executions.keepItIf(it != execution)
   let started = timestamp()
-  addLog(jobId, "info", "Triggering '" & jobId & "' on Cluster-01.")
+  addLog(jobId, "info", "Triggering '" & jobId & "'.")
   if job.executionCommand.strip().len == 0:
     let message = "No execution command is configured for this job"
     addRun(jobId, "failed", message, started, 0)
@@ -173,6 +173,8 @@ proc executeJob*(jobId: string): Future[void] {.async.} =
     CommandResult(cancelled: true)
   else:
     await runCommand(job, execution)
+  if execution.deleted:
+    return
   let duration = int((getMonoTime() - startedAt).inMilliseconds)
 
   if commandResult.cancelled or commandResult.timedOut:
@@ -256,6 +258,8 @@ proc validateCronFields*(fields: openArray[string]): array[5, string] =
 proc buildBeater(job: Job): Beater =
   var owner: Beater
   let callback = proc(): Future[void] {.async, gcsafe.} =
+    if beaters.getOrDefault(job.id) != owner:
+      return
     await executeJob(job.id)
     # A replaced one-shot must not stop a newly saved revision of the job.
     if job.kind == jkOneShot and beaters.getOrDefault(job.id) == owner:
@@ -325,16 +329,13 @@ proc registerJob*(job: Job; startImmediately = false) {.gcsafe.} =
       return
     let beater = buildBeater(job)
     beaters[job.id] = beater
-    appScheduler.register(beater)
     # Paused beaters still need a live fire loop so a later resume can wake
     # them. The loop idles inside Metronome until the beater becomes running.
     if runtimeStarted and startImmediately:
       startBeater(beater)
 
 proc replaceJob*(job: Job) {.gcsafe.} =
-  ## Replace a live beater after its persisted configuration changes. Metronome's
-  ## scheduler does not unregister IDs, so the replacement is owned by our lookup
-  ## table while the old, stopped beater remains inert in the scheduler.
+  ## Replace the registered beater while its stopped loop drains.
   {.cast(gcsafe).}:
     let replacement = buildBeater(job)
     if beaters.hasKey(job.id):
@@ -352,25 +353,19 @@ proc initRuntime*() =
   runtimeStopping = false
   liveBeaters.setLen(0)
   beaters = initTable[string, Beater]()
-  appScheduler = initScheduler(metronome.newSettings(
-    appName = "Metronome Precision",
-    errorHandler = handleRuntimeError
-  ))
   for job in listJobs():
     registerJob(job)
   runtimeStarted = true
   for beater in beaters.values:
     startBeater(beater)
   addLog("", "info", "Metronome " & MetronomeVersionLabel &
-    " scheduler initialized on Cluster-01.")
+    " scheduler initialized.")
 
 proc stopRuntime*(): Future[void] {.async.} =
   ## Stop every owned fire loop, cancel commands and pending delays, and await
   ## process reaping and persistence. Safe to call repeatedly before closing DBs.
   runtimeStopping = true
   runtimeStarted = false
-  if appScheduler != nil:
-    appScheduler.stopAll()
   for beater in beaters.values:
     beater.stop()
   for entry in liveBeaters:
@@ -382,6 +377,10 @@ proc stopRuntime*(): Future[void] {.async.} =
   while executions.len > 0 or liveBeaters.anyIt(it.beater.runningCount > 0):
     await sleepAsync(ProcessPollMs)
   liveBeaters.setLen(0)
+
+proc schedulerStatus*(): tuple[running: bool; occupiedSlots: int] =
+  ## Reserved slots include pre-run delays and executions still being reaped.
+  (runtimeStarted, executions.len)
 
 proc runtimeState*(job: Job): JobState =
   if not beaters.hasKey(job.id):
@@ -425,7 +424,7 @@ proc pauseJob*(id: string): bool =
     beaters[id].pause()
   if result:
     updateJobState(id, jsPaused)
-    addLog(id, "warn", "Job '" & id & "' paused by Admin User.")
+    addLog(id, "warn", "Job '" & id & "' paused.")
 
 proc resumeJob*(id: string): bool =
   ## Resume a paused beater. Stopped beaters require a saved replacement.
@@ -434,7 +433,7 @@ proc resumeJob*(id: string): bool =
     beaters[id].resume()
   if result:
     updateJobState(id, jsRunning)
-    addLog(id, "info", "Job '" & id & "' resumed by Admin User.")
+    addLog(id, "info", "Job '" & id & "' resumed.")
 
 proc stopJob*(id: string): bool =
   ## Persist stopped state and request cancellation of commands and delays.
@@ -445,7 +444,21 @@ proc stopJob*(id: string): bool =
     cancelCommands(id)
   if result:
     updateJobState(id, jsStopped)
-    addLog(id, "warn", "Job '" & id & "' stopped by Admin User.")
+    addLog(id, "warn", "Job '" & id & "' stopped.")
+
+proc deleteJob*(id: string): bool =
+  ## Commit the cascade before changing runtime state. No dispatcher suspension
+  ## occurs before the beater is detached and its active command cancelled.
+  if not deleteJobData(id):
+    return false
+  if beaters.hasKey(id):
+    beaters[id].stop()
+    beaters.del(id)
+  for execution in executions:
+    if execution.jobId == id:
+      execution.deleted = true
+      execution.cancelled = true
+  true
 
 proc triggerJob*(id: string): bool =
   if not jobExists(id) or not commandCapacityAvailable(id) or

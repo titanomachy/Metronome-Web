@@ -14,6 +14,11 @@ proc main() =
   case path
   of "/partials/logs": stdout.write($logEntries())
   of "/partials/logs?job=tick": stdout.write($logEntries("tick"))
+  of "/partials/server-status":
+    let identity = serverIdentity()
+    identity.setAttr("hx-swap-oob", "outerHTML")
+    stdout.write($globalFooter() & $identity)
+  of "/partials/scheduler-runtime": stdout.write($schedulerRuntimeCard())
   of "/logs": stdout.write(logsPage())
   of "/jobs/tick": stdout.write(jobPage(getJob("tick")))
   else: stdout.write(dashboardPage())

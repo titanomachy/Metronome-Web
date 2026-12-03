@@ -3,6 +3,9 @@ import std/[asyncdispatch, osproc]
 import database, models
 
 const SampleIntervalMs = 60_000
+var
+  samplingActive {.threadvar.}: bool
+  samplingGeneration {.threadvar.}: uint64
 
 when defined(posix):
   proc getloadavg(values: ptr cdouble; count: cint): cint
@@ -25,9 +28,11 @@ proc collectSystemLoad*(): SystemLoadSample =
   result = readSystemLoad()
   addSystemLoadSample(result)
 
-proc samplingLoop() {.async.} =
-  while true:
+proc samplingLoop(generation: uint64) {.async.} =
+  while samplingActive and samplingGeneration == generation:
     await sleepAsync(SampleIntervalMs)
+    if not samplingActive or samplingGeneration != generation:
+      return
     try:
       discard collectSystemLoad()
     except CatchableError as exc:
@@ -36,6 +41,12 @@ proc samplingLoop() {.async.} =
 proc initSystemMetrics*() =
   try:
     discard collectSystemLoad()
-    asyncCheck samplingLoop()
+    inc samplingGeneration
+    samplingActive = true
+    asyncCheck samplingLoop(samplingGeneration)
   except CatchableError as exc:
     addLog("", "warn", "System load monitoring unavailable: " & exc.msg)
+
+proc stopSystemMetrics*() =
+  inc samplingGeneration
+  samplingActive = false

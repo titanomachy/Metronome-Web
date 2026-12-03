@@ -1,4 +1,5 @@
-import std/[htmlparser, os, sequtils, strtabs, strutils, tables, unittest, uri, xmltree]
+import std/[os, sequtils, strtabs, strutils, tables, unittest, uri, xmltree]
+import pkg/htmlparser
 import karax/vdom
 
 import ../src/[database, models, ui]
@@ -61,7 +62,7 @@ suite "Metronome dashboard UI":
       let header = parseHtml(html).findAll("header")
       require header.len == 1
       let buttons = header[0].findAll("button")
-      require buttons.len == 2
+      require buttons.len == 1
       for button in buttons:
         check button.attr("aria-label").len > 0
     let editor = parseHtml(newJobPage())
@@ -71,6 +72,19 @@ suite "Metronome dashboard UI":
     check copy[0].findAll("span").anyIt(it.attrs.hasKey("data-copy-label") and
       it.attr("aria-live") == "polite" and it.innerText == "Copy DSL Snippet")
     check editor.findAll("div").anyIt(it.attr("aria-label") == "Timer schedule presets")
+
+  test "the footer displays a database filename and handles closed storage without opening it":
+    let page = parseHtml(newJobPage())
+    let footer = page.findAll("footer")[0]
+    check footer.attr("hx-get") == "/partials/server-status"
+    check footer.innerText.contains(TestDb.extractFilename())
+    check not footer.innerText.contains(TestDb)
+    check footer.innerText.contains("SQLITE AVAILABLE")
+
+    removeTestDatabase()
+    let offline = parseHtml(newJobPage()).findAll("footer")[0]
+    check offline.innerText.contains("SQLITE UNAVAILABLE")
+    check not fileExists(TestDb)
 
   test "playground deploy button belongs to its form and sample is ordinary Nim text":
     let page = parseHtml(playgroundPage("test-token"))

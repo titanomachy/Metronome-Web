@@ -1,4 +1,4 @@
-import std/[os, strutils, unittest]
+import std/[os, sequtils, strutils, typedthreads, unittest]
 import db_connector/db_sqlite
 
 import ../src/[database, models]
@@ -38,6 +38,7 @@ suite "Metronome dashboard persistence":
     let db = open(TestDb, "", "", "")
     defer: db.close()
     db.exec(sql"DELETE FROM runs")
+    db.exec(sql"DELETE FROM run_aggregates")
     for (jobId, startedAt, status) in [
         ("tick", "2026-06-14T12:34:55", "failed"),
         ("atick", "2026-06-14T12:34:56", "failed"),
@@ -54,6 +55,7 @@ suite "Metronome dashboard persistence":
   test "startup normalizes legacy seeded timestamps without losing run data":
     let db = open(TestDb, "", "", "")
     db.exec(sql"DELETE FROM runs")
+    db.exec(sql"DELETE FROM run_aggregates")
     db.exec(sql"""
       INSERT INTO runs(job_id, started_at, completed_at, status, message)
       VALUES ('tick', datetime('now', '-23 hours'), datetime('now'),
@@ -407,3 +409,76 @@ suite "Metronome dashboard persistence":
     check jobStats().total == 1
     check recentRuns(100).len == 0
     check recentLogs(100).len == 0
+
+  test "retention settings preserve statistics across pruning and restart":
+    putEnv("METRONOME_HISTORY_ROWS", "2")
+    putEnv("METRONOME_HISTORY_DAYS", "2")
+    defer:
+      delEnv("METRONOME_HISTORY_ROWS")
+      delEnv("METRONOME_HISTORY_DAYS")
+    initDatabase()
+    let before = runTotals("tick")
+    addRun("tick", "failed", "pruned failure", timestamp(), 30)
+    for index in 1..3:
+      addRun("tick", "success", "retained success", timestamp(), 10)
+      addLog("tick", "info", $index)
+    initDatabase()
+    check recentRuns(10).len == 2
+    check recentLogs(10).len == 2
+    check recentRuns(10, "tick").allIt(it.status == "success")
+    check jobStats().failed == 2
+    let after = runTotals("tick")
+    check after.total == before.total + 4
+    check after.failed == before.failed + 1
+    check abs(after.avgDuration - (before.avgDuration * before.total.float + 60) /
+      after.total.float) < 0.0001
+
+  test "existing retained runs are backfilled once during the aggregate migration":
+    let db = open(TestDb, "", "", "")
+    db.exec(sql"DROP TRIGGER count_completed_run")
+    db.exec(sql"DROP TABLE run_aggregates")
+    db.close()
+    initDatabase()
+    check runTotals("tick") == (total: 1, failed: 0, avgDuration: 45.0)
+    initDatabase()
+    check runTotals("tick").total == 1
+
+  test "a failed deletion log rolls back the job and its history cascade":
+    let db = open(TestDb, "", "", "")
+    defer: db.close()
+    db.exec(sql"""
+      CREATE TRIGGER reject_delete_log BEFORE INSERT ON logs
+      WHEN NEW.message = 'Job ''tick'' deleted.'
+      BEGIN SELECT RAISE(ABORT, 'test deletion log failure'); END
+    """)
+    expect DbError:
+      discard deleteJobData("tick")
+    check jobExists("tick")
+    check recentRuns(10, "tick").len == 1
+    check recentLogs(10, "tick").len == 1
+    check runTotals("tick").total == 1
+
+  test "invalid retention environment variables are rejected on startup":
+    for name in ["METRONOME_HISTORY_DAYS", "METRONOME_HISTORY_ROWS"]:
+      for invalid in ["", "0", "-5", "abc"]:
+        putEnv(name, invalid)
+        try:
+          expect ValueError:
+            initDatabase()
+        finally:
+          delEnv(name)
+
+  test "writes without prior initDatabase fall back to default retention instead of wiping tables":
+    let initialRuns = recentRuns(100).len
+    let initialLogs = recentLogs(100).len
+    require initialRuns > 0 and initialLogs > 0
+    closeDatabase()
+    proc worker() {.thread.} =
+      addLog("tick", "info", "thread write without initDatabase")
+      addRun("tick", "success", "thread run", timestamp(), 5)
+      closeDatabase()
+    var thread: Thread[void]
+    createThread(thread, worker)
+    joinThread(thread)
+    check recentRuns(100).len == initialRuns + 1
+    check recentLogs(100).len == initialLogs + 1

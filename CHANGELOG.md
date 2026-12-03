@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+### RBAC, job deletion, Playground/terminal, live telemetry, and offline assets
+
+- Add optional HTTP Basic authentication (`METRONOME_AUTH_FILE`) with SHA-256
+  64-hex-character access tokens, `viewer`/`operator`/`admin` roles,
+  loopback-only bind enforcement, and strict `Host`/HTTPS proxy validation.
+- Implement atomic job deletion with confirmation, history cascade, and
+  race-safe cancellation of in-flight commands.
+- Replace the Playground demo hook with a bounded Metronome DSL parser and
+  transactional batch deployment, and implement interactive `metronome-ctl`
+  commands on `/terminal` with HTMX and full-page fallbacks.
+- Replace static cluster/footer placeholders with live server identity,
+  SQLite read latency, and scheduler execution-slot telemetry with polling
+  error recovery.
+- Add configurable history retention (`METRONOME_HISTORY_DAYS` /
+  `METRONOME_HISTORY_ROWS`) with durable SQLite run aggregates and safe
+  default fallbacks.
+- Add POSIX self-pipe `SIGINT`/`SIGTERM` graceful shutdown, generation-guarded
+  system metrics polling, and self-hosted Inter/JetBrains Mono/Material Symbols
+  WOFF2 fonts with private static asset caching.
+- Fix Prologue query double-decoding across handlers, escape SQL `LIKE`
+  wildcards, migrate tests/examples from deprecated `std/htmlparser` to
+  `pkg/htmlparser`, and expand security, database, runtime, HTTP, and browser
+  test coverage.
+
 ### Category 07 — HTTP test coverage, repository hygiene, and documentation alignment
 
 - Add production-route integration tests for page rendering, all schedule

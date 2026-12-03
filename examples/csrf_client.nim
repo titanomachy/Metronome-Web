@@ -1,10 +1,7 @@
 ## Pause a job using the dashboard's signed session and CSRF header.
 ## Compile: nim c --out:build/examples/csrf_client examples/csrf_client.nim
 ## Run: ./build/examples/csrf_client --url:http://127.0.0.1:8080 --job:tick
-# Keep this small client on the Nim standard library, including Nim 2.2.
-{.push warning[Deprecated]: off.}
-import std/htmlparser
-{.pop.}
+import pkg/htmlparser
 import std/[httpclient, parseopt, strutils, uri, xmltree]
 
 proc findToken(node: XmlNode): string =

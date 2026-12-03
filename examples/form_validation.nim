@@ -2,7 +2,8 @@
 ## Compile: nim c --out:build/examples/form_validation examples/form_validation.nim
 ## Run: ./build/examples/form_validation
 ## Plain output fits 80 columns by 12 rows; lines appear every 400ms. No TUI modes.
-import std/[htmlparser, os, parseopt, sequtils, strtabs, strutils, uri, xmltree]
+import std/[os, parseopt, sequtils, strtabs, strutils, uri, xmltree]
+import pkg/htmlparser
 import prologue
 import prologue/mocking
 import cookiejar

@@ -13,6 +13,8 @@ requires "prologue >= 0.6.10"
 requires "karax >= 1.5.0"
 requires "db_connector >= 0.1.0"
 requires "metronome >= 0.5.2"
+requires "nimcrypto >= 0.7.3"
+requires "htmlparser >= 0.1.0"
 
 task dev, "Run the dashboard in development mode":
   exec "nimble c -r src/metronome_web.nim"

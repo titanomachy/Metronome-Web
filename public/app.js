@@ -334,5 +334,23 @@
   document.addEventListener('change', refreshFormUi, true);
   document.addEventListener('submit', refreshFormUi, true);
   document.addEventListener('htmx:afterSwap', refreshFormUi);
+  document.addEventListener('htmx:beforeSwap', ({ detail }) => {
+    const { target, xhr } = detail;
+    const expectedErrors = target?.id === 'playground-result' ? [400, 409] :
+      target?.id === 'terminal-result' ? [400, 403, 404, 409] : [];
+    if (!expectedErrors.includes(xhr.status)) return;
+    const fragment = new DOMParser().parseFromString(xhr.responseText, 'text/html');
+    if (fragment.body.firstElementChild?.id === target.id) {
+      detail.shouldSwap = true;
+      detail.isError = false;
+    }
+  });
+  document.addEventListener('htmx:afterRequest', ({ target, detail }) => {
+    if (!(target instanceof Element) || !target.hasAttribute('data-telemetry-poll') ||
+        detail?.xhr?.status === 200) return;
+    const error = target.querySelector('[data-telemetry-error]');
+    if (error) error.hidden = false;
+    target.querySelectorAll('[data-telemetry-value]').forEach((value) => { value.hidden = true; });
+  });
   document.addEventListener('DOMContentLoaded', refreshFormUi);
 })();

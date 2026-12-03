@@ -13,8 +13,11 @@ document.addEventListener('DOMContentLoaded', async () => {
   try {
     const panel = document.querySelector('.terminal-panel');
     const viewport = panel.querySelector('.terminal-content');
-    const input = panel.querySelector('input');
+    const input = panel.querySelector('#terminal-command-input');
     const originalEntries = viewport.firstElementChild;
+    const footer = document.getElementById('server-status');
+    const identity = document.getElementById('server-identity');
+    const runtime = document.getElementById('scheduler-runtime');
     // Fixed geometry makes scroll preservation independent of page layout.
     viewport.style.cssText = 'height:100px;max-height:100px;overflow:auto';
     if (input) {
@@ -29,16 +32,33 @@ document.addEventListener('DOMContentLoaded', async () => {
     document.addEventListener('htmx:afterSwap', (event) => {
       if (event.detail.target.classList.contains('log-entries')) swaps++;
     });
-    await until(() => swaps >= 2);
+    const unavailable = (panel) => !panel.querySelector('[data-telemetry-error]').hidden;
+    await until(() => unavailable(footer) && (!runtime || unavailable(runtime)));
+    for (const panel of [footer, runtime].filter(Boolean)) {
+      check([...panel.querySelectorAll('[data-telemetry-value]')].every((value) => value.hidden),
+        'Stale telemetry values are still shown');
+    }
+    await until(() => swaps >= 2 && document.getElementById('server-status') !== footer &&
+      (!runtime || document.getElementById('scheduler-runtime') !== runtime));
+    check(document.getElementById('server-status').textContent.includes('SQLITE AVAILABLE'),
+      'SQLite status did not refresh');
+    check(!unavailable(document.getElementById('server-status')), 'Footer did not recover');
+    if (runtime) check(!unavailable(document.getElementById('scheduler-runtime')), 'Runtime did not recover');
+    check(document.getElementById('server-identity').textContent !== identity.textContent,
+      'Header did not receive the serving process identity');
     check(document.getElementById(panel.id) === panel, 'Panel replaced during polling');
     check(panel.querySelector('.terminal-content') === viewport, 'Scroll viewport replaced');
     check(viewport.firstElementChild !== originalEntries, 'Entries did not refresh');
     check(viewport.scrollTop === scrollTop, 'Scroll position changed');
     if (input) {
-      check(panel.querySelector('input') === input, 'Command input replaced');
+      check(panel.querySelector('#terminal-command-input') === input, 'Command input replaced');
       check(document.activeElement === input, 'Command focus lost');
       check(input.value === 'keep this command', 'Typed command lost');
       check(input.selectionStart === 5 && input.selectionEnd === 9, 'Selection lost');
+      input.value = 'status missing';
+      input.form.requestSubmit();
+      await until(() => document.getElementById('terminal-result').textContent.includes('Unknown job'));
+      check(panel.querySelector('#terminal-command-input') === input, 'Terminal request replaced the input');
     }
     const chartElement = document.querySelector('#system-load-chart');
     if (chartElement) {

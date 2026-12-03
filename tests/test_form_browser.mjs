@@ -21,8 +21,11 @@ const server = createServer((request, response) => {
   if (scripts[request.url]) {
     response.setHeader('Content-Type', 'text/javascript');
     response.end(scripts[request.url]);
+  } else if (request.method === 'POST' && request.url === '/playground/deploy') {
+    response.writeHead(400, { 'Content-Type': 'text/html' });
+    response.end('<div id="playground-result">Line 2: invalid declaration</div>');
   } else {
-    // Drop remote fonts/CSS to keep tests offline and independent of styling.
+    // Keep the editor checks independent of styling.
     let html = (request.url === '/playground' ? playground : request.url === '/error' ? error : normal)
       .replace(/<link\b[^>]*>/g, '')
       .replace('</head>', '<script defer src="/browser-checks.js"></script></head>');

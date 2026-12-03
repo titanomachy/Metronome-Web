@@ -14,13 +14,21 @@ document.addEventListener('DOMContentLoaded', async () => {
       form.addEventListener('htmx:configRequest', (event) => {
         request = event.detail;
         event.preventDefault();
-      });
+      }, { once: true });
       form.elements.code.value += '\n# edited sample';
       deploy.click();
       check(request?.verb === 'post' && request.path === '/playground/deploy',
         'Deploy did not submit through HTMX');
       check(request.parameters.csrf_token === 'browser-test-token', 'Deploy omitted CSRF token');
       check(request.parameters.code.endsWith('# edited sample'), 'Deploy omitted editor text');
+      const swapped = new Promise((resolve) => {
+        document.addEventListener('htmx:afterSwap', resolve, { once: true });
+      });
+      deploy.click();
+      await swapped;
+      check(document.getElementById('playground-result').textContent.includes('invalid declaration'),
+        'Playground validation response was not displayed');
+      check(form.elements.code.value.endsWith('# edited sample'), 'Validation discarded the edited code');
       result.textContent = 'PASS';
       return;
     }

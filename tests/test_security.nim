@@ -1,18 +1,39 @@
-import std/[asyncdispatch, htmlparser, net, options, os, sequtils, strtabs,
-  strutils, times, unittest, uri, xmltree]
+import std/[asyncdispatch, base64, json, net, options, os, sequtils, strtabs,
+  strutils, tempfiles, times, unittest, uri, xmltree]
+import pkg/htmlparser
 import prologue
 import prologue/mocking
 import metronome except newSettings
-import db_connector/db_sqlite
+import nimcrypto/sha2
 
-import ../src/[database, metronome_web, models, runtime, security]
+import ../src/[access, database, metronome_web, models, runtime, security, ui]
 import http_helpers
 
 const
   TestDb = "/tmp/metronome-web-security-test.db"
   Origin = "http://127.0.0.1:8080"
   Mutations = ["/jobs", "/jobs/tick", "/jobs/tick/action?action=pause",
-    "/playground/deploy"]
+    "/playground/deploy", "/jobs/tick/delete", "/terminal"]
+
+proc authorization(name: string; key: char): (string, string) =
+  ("Authorization", "Basic " & encode(name & ":" & repeat(key, 64)))
+
+proc securedApp(): Prologue =
+  let (file, path) = createTempFile("metronome-auth-test-", ".json")
+  var accounts = newJObject()
+  for (name, role, key) in [("reader", "viewer", 'a'), ("runner", "operator", 'b'),
+      ("manager", "admin", 'c')]:
+    accounts[name] = %* {"role": role, "tokenSha256": $sha256.digest(repeat(key, 64))}
+  file.write($accounts)
+  file.close()
+  let previousPath = getEnv("METRONOME_AUTH_FILE")
+  putEnv("METRONOME_AUTH_FILE", path)
+  defer:
+    removeFile(path)
+    if previousPath.len > 0: putEnv("METRONOME_AUTH_FILE", previousPath)
+    else: delEnv("METRONOME_AUTH_FILE")
+  result = newDashboardApp()
+  result.middlewares.insert(mockingMiddleware(), 0)
 
 proc removeDatabase() =
   closeDatabase()
@@ -203,7 +224,7 @@ suite "Dashboard CSRF policy on production routes":
   test "invalid intervals return HTTP 400 instead of silently coercing or clamping":
     let original = getJob("tick")
     for path in ["/jobs", "/jobs/tick"]:
-      for invalid in ["", "0", "-1", "abc", "1.5", "1 2",
+      for invalid in ["", "0", "-1", "abc", "1.5", "1 2", "366",
           "999999999999999999999999999999", $high(int)]:
         let response = app.request(HttpPost, path, session.cookie, session.token,
           fields = [("name", "invalid-interval"), ("scheduler_type", "interval"),
@@ -311,9 +332,14 @@ suite "Dashboard CSRF policy on production routes":
     check app.request(HttpPost, Mutations[2], session.cookie, session.token).response.code == Http200
 
   test "TLS proxy origin checks require preserved Host and HTTPS protocol":
-    check app.request(HttpPost, Mutations[2], session.cookie, session.token,
-      headers = [("Origin", "https://127.0.0.1:8080"),
-        ("X-Forwarded-Proto", "https")]).response.code == Http200
+    let proxy = securedApp()
+    let tls = [authorization("manager", 'c'), ("Host", "scheduler.example"),
+      ("X-Forwarded-Proto", "https")]
+    let proxySession = proxy.browser(tls)
+    check proxy.request(HttpPost, Mutations[2], proxySession.cookie, proxySession.token,
+      headers = @tls & @[("Origin", "https://scheduler.example")]).response.code == Http200
+    check proxy.request(HttpPost, Mutations[2], proxySession.cookie, proxySession.token,
+      headers = @tls & @[("Origin", "http://scheduler.example")]).response.code == Http403
 
   test "origin comparison normalizes host casing, default ports, and IPv6":
     for (host, origin) in [("LOCALHOST", "http://localhost:80"),
@@ -324,8 +350,8 @@ suite "Dashboard CSRF policy on production routes":
       discard resumeJob("tick")
 
   test "GET recovers a malformed cookie and HTTPS sessions carry Secure":
-    let response = app.request(HttpGet, "/new", CsrfSessionName & "=invalid",
-      headers = [("X-Forwarded-Proto", "https")])
+    let response = securedApp().request(HttpGet, "/new", CsrfSessionName & "=invalid",
+      headers = [authorization("manager", 'c'), ("X-Forwarded-Proto", "https")])
     check response.response.code == Http200
     check response.csrfToken().len == 64
     let cookie = response.response.headers.getTables()["set-cookie"][0]
@@ -338,10 +364,9 @@ suite "Dashboard CSRF policy on production routes":
 
   test "playground deployment accepts a valid token":
     let response = app.request(HttpPost, "/playground/deploy", session.cookie, session.token,
-      headers = [("Origin", Origin)])
+      fields = [("code", PlaygroundCode)], headers = [("Origin", Origin)])
     check response.response.code == Http200
-    check recentLogs(1, "ingest_logs").len == 1
-    waitFor sleepAsync(150)
+    check jobExists("playground-ingest")
 
   test "inventory row actions redirect with encoded filters and pagination":
     let query = "tick &status=stopped?#+%/é"
@@ -376,23 +401,115 @@ suite "Dashboard CSRF policy on production routes":
       check response.response.headers.getTables()["location"][0].endsWith("page=1")
       discard resumeJob("tick")
 
-  test "playground without its demo job returns 404 before logging or execution":
-    waitFor stopRuntime()
-    let db = open(TestDb, "", "", "")
-    db.exec(sql"DELETE FROM runs WHERE job_id = 'ingest_logs'")
-    db.exec(sql"DELETE FROM logs WHERE job_id = 'ingest_logs'")
-    db.exec(sql"DELETE FROM jobs WHERE id = 'ingest_logs'")
-    db.close()
-    let before = recentLogs(1000).len
-    let response = app.request(HttpPost, "/playground/deploy", session.cookie, session.token)
-    check response.response.code == Http404
-    check response.response.body.contains("demo job 'ingest_logs' is not registered")
-    waitFor sleepAsync(10)
-    check recentLogs(1000).len == before
-    check recentRuns(1, "ingest_logs").len == 0
+  test "authenticated roles restrict job management and terminal actions":
+    let secured = securedApp()
+    let anonymous = secured.request(HttpGet, "/")
+    check anonymous.response.code == Http401
+    check anonymous.response.headers["www-authenticate"][0].startsWith("Basic ")
+    check secured.request(HttpGet, "/", headers =
+      [authorization("manager", 'b')]).response.code == Http401
+    let read = [authorization("reader", 'a')]
+    let operate = [authorization("runner", 'b')]
+    let manage = [authorization("manager", 'c')]
+    let readerSession = secured.browser(read, "/logs")
+    let operatorSession = secured.browser(operate, "/logs")
+    let adminSession = secured.browser(manage)
+    for path in ["/new", "/playground", "/jobs/tick/edit", "/jobs/tick/delete"]:
+      check secured.request(HttpGet, path, headers = operate).response.code == Http403
+    check secured.request(HttpGet, "/jobs/tick", headers = read).response.code == Http200
+    check not secured.request(HttpGet, "/jobs/tick", headers = read).response.body.contains("job-controls")
+    let viewerInventory = secured.request(HttpGet, "/jobs", headers = read)
+    check viewerInventory.response.code == Http200
+    check not viewerInventory.response.body.contains("inventory-actions-heading")
+    check not viewerInventory.response.body.contains("inventory-actions")
+    for path in ["/jobs", "/jobs/tick", "/playground/deploy", "/jobs/tick/delete"]:
+      check secured.request(HttpPost, path, operatorSession.cookie,
+        operatorSession.token, headers = operate).response.code == Http403
+    check secured.request(HttpPost, Mutations[2], readerSession.cookie,
+      readerSession.token, headers = read).response.code == Http403
+    check secured.request(HttpPost, "/terminal", readerSession.cookie,
+      readerSession.token, fields = [("command", "resume tick")],
+      headers = read).response.code == Http403
+    check secured.request(HttpPost, "/terminal", readerSession.cookie,
+      readerSession.token, fields = [("command", "status tick")],
+      headers = read).response.code == Http200
+    check secured.request(HttpPost, Mutations[2], operatorSession.cookie,
+      operatorSession.token, headers = operate).response.code == Http200
+    check secured.request(HttpPost, "/jobs/tick/delete", adminSession.cookie,
+      adminSession.token, fields = [("confirm", "tick")], headers = manage).response.code == Http303
+
+  test "remote hosts require both configured credentials and HTTPS":
+    let remote = [("Host", "scheduler.example")]
+    check app.request(HttpGet, "/", headers = remote).response.code == Http403
+    check app.request(HttpGet, "/", headers = @remote &
+      @[("X-Forwarded-Proto", "https")]).response.code == Http403
+    check securedApp().request(HttpGet, "/", headers = @remote &
+      @[authorization("manager", 'c')]).response.code == Http403
+
+  test "access control rejects non-loopback binds, malformed hosts, and bad credentials":
+    for badHost in ["0.0.0.0", "192.168.1.10", ""]:
+      expect ValueError:
+        discard accessControl(badHost)
+    let secured = securedApp()
+    for badHost in ["evil@localhost:8080", "localhost/foo", "localhost?a=1",
+        "localhost:99999", "localhost:0", ""]:
+      let localResp = app.request(HttpGet, "/", headers = [("Host", badHost)])
+      check localResp.response.code == Http403
+      check localResp.response.headers["cache-control"] == @["no-store"]
+      check localResp.response.headers["referrer-policy"] == @["same-origin"]
+      let tlsResp = secured.request(HttpGet, "/", headers = [
+        ("Host", badHost), ("X-Forwarded-Proto", "https"),
+        authorization("manager", 'c')])
+      check tlsResp.response.code == Http403
+    # Missing Host or duplicate Host/X-Forwarded-Proto headers fail closed even under HTTPS.
+    let noHostHeaders = newHttpHeaders({
+      "X-Forwarded-Proto": "https",
+      "Authorization": authorization("manager", 'c')[1]
+    })
+    check secured.runOnce(initMockingRequest(HttpGet, noHostHeaders, parseUri("/"))).response.code == Http403
+    check secured.request(HttpGet, "/", headers = [
+      ("Host", "scheduler.example"), ("Host", "scheduler.example"),
+      ("X-Forwarded-Proto", "https"), authorization("manager", 'c')]).response.code == Http403
+    check secured.request(HttpGet, "/", headers = [
+      ("Host", "scheduler.example"), ("X-Forwarded-Proto", "https"),
+      ("X-Forwarded-Proto", "http"), authorization("manager", 'c')]).response.code == Http403
+    # Unknown users and non-64-hex tokens return 401 with security headers.
+    for header in [authorization("nobody", 'a'),
+        ("Authorization", "Basic " & encode("manager:short-token")),
+        ("Authorization", "Basic " & encode("manager:" & repeat('z', 64)))]:
+      let denied = secured.request(HttpGet, "/", headers = [header])
+      check denied.response.code == Http401
+      check denied.response.headers["cache-control"] == @["no-store"]
+      check denied.response.headers["referrer-policy"] == @["same-origin"]
+
+  test "malformed METRONOME_AUTH_FILE definitions are rejected at startup":
+    let previousPath = getEnv("METRONOME_AUTH_FILE")
+    defer:
+      if previousPath.len > 0: putEnv("METRONOME_AUTH_FILE", previousPath)
+      else: delEnv("METRONOME_AUTH_FILE")
+    let validDigest = $sha256.digest(repeat('a', 64))
+    for payload in [
+      "{}",
+      "[]",
+      $(%* {"bad user": {"role": "admin", "tokenSha256": validDigest}}),
+      $(%* {"alice": {"role": "admin", "tokenSha256": "tooshort"}}),
+      $(%* {"alice": {"role": "admin", "tokenSha256": repeat('g', 64)}}),
+      $(%* {"alice": {"role": "ADMIN", "tokenSha256": validDigest}}),
+      $(%* {"alice": {"role": "superuser", "tokenSha256": validDigest}}),
+      $(%* {"alice": {"role": 123, "tokenSha256": validDigest}})
+    ]:
+      let (file, path) = createTempFile("metronome-bad-auth-", ".json")
+      file.write(payload)
+      file.close()
+      putEnv("METRONOME_AUTH_FILE", path)
+      try:
+        expect ValueError:
+          discard accessControl("127.0.0.1")
+      finally:
+        removeFile(path)
 
   test "all mutation pages render tokens and keep them out of preview URLs":
-    for path in ["/new", "/jobs/tick/edit", "/jobs", "/jobs/tick", "/playground"]:
+    for path in ["/new", "/jobs/tick/edit", "/jobs", "/jobs/tick", "/playground", "/jobs/tick/delete", "/logs"]:
       let response = app.request(HttpGet, path, session.cookie)
       check response.response.code == Http200
       check response.response.body.contains(session.token)

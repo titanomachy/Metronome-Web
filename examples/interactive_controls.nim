@@ -2,7 +2,8 @@
 ## Compile: nim c --out:build/examples/interactive_controls examples/interactive_controls.nim
 ## Run: ./build/examples/interactive_controls [--out-dir:build/examples/snippets]
 ## Finite plain output: 80 columns by 12 rows, 400ms per line, no terminal modes.
-import std/[htmlparser, os, parseopt, sequtils, strutils, xmltree]
+import std/[os, parseopt, sequtils, strutils, xmltree]
+import pkg/htmlparser
 import karax/vdom
 import ../src/[database, ui]
 

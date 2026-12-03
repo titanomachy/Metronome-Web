@@ -1,13 +1,15 @@
-import std/[json, options, strformat, strutils, tables, times, uri]
+import std/[json, nativesockets, options, os, strformat, strutils, tables, times, uri]
 
 import karax/[karaxdsl, vdom]
 
-import database, models, runtime, security
+import access, database, models, playground, runtime, security
+
+export PlaygroundCode
 
 const
   VersionLabel = MetronomeVersionLabel
-  ClusterLabel = "Cluster-01"
-  RegionLabel = "Region-West"
+  TelemetryPollInterval = "every 5s"
+  TelemetryRequestOptions = """{"timeout": 5000}"""
   # Keep the normal inventory on one page while retaining pagination for
   # larger installations. This also prevents state-grouped running jobs from
   # hiding the paused/failed rows in the default All view.
@@ -65,7 +67,7 @@ proc navItem(label, iconName, href, active: string): VNode =
     span:
       text label
 
-proc sidebar(active: string): VNode =
+proc sidebar(active: string; role: Role): VNode =
   result = buildHtml(aside(class = "sidebar", id = "sidebar")):
     a(class = "brand", href = "/"):
       tdiv(class = "brand-mark"):
@@ -76,14 +78,16 @@ proc sidebar(active: string): VNode =
           text "Metronome"
         p:
           text "v" & VersionLabel
-    a(class = "primary-button sidebar-cta", href = "/new"):
-      icon("add_task")
-      text "New Job"
+    if role == admin:
+      a(class = "primary-button sidebar-cta", href = "/new"):
+        icon("add_task")
+        text "New Job"
     nav(class = "sidebar-nav"):
       navItem("Dashboard", "dashboard", "/", active)
       navItem("Jobs", "work", "/jobs", active)
       navItem("Logs", "terminal", "/logs", active)
-      navItem("Playground", "code", "/playground", active)
+      if role == admin:
+        navItem("Playground", "code", "/playground", active)
     tdiv(class = "sidebar-meta"):
       navItem("Configuration", "settings", "#", active)
       a(class = "nav-item", href = "https://titanomachy.github.io/Metronome/metronome.html"):
@@ -95,57 +99,67 @@ proc sidebar(active: string): VNode =
         span:
           text "Support"
 
+proc serverIdentity*(): VNode =
+  let hostname = try: getHostname() except OSError: ""
+  let host = if hostname.len > 0: hostname else: "Unknown host"
+  buildHtml(tdiv(class = "server-identity", id = "server-identity")):
+    strong(title = host):
+      text host
+    small:
+      text "Server PID " & $getCurrentProcessId()
+
 proc topbar(title: string; showSearch = true; searchForm = "";
     searchValue = ""): VNode =
   result = buildHtml(header(class = "topbar")):
     tdiv(class = "topbar-title"):
       h2:
         text title
-      tdiv(class = "cluster-tabs"):
-        span(class = "cluster-active"):
-          text ClusterLabel
-        span:
-          text RegionLabel
     tdiv(class = "topbar-actions"):
       if showSearch:
         tdiv(class = "search-box"):
           icon("search")
           if searchForm.len > 0:
             input(`type` = "search", name = "q", value = searchValue,
-              placeholder = "Search jobs, IDs, clusters...", form = searchForm)
+              placeholder = "Search jobs or IDs...", form = searchForm)
           else:
             input(`type` = "search", name = "q", placeholder = "Search jobs or logs...",
               `hx-get` = "/partials/activity", `hx-target` = "#activity-body",
               `hx-trigger` = "input changed delay:250ms", `hx-swap` = "outerHTML")
       button(class = "icon-button", `type` = "button", `aria-label` = "Notifications"):
         icon("notifications")
-      tdiv(class = "admin-block"):
-        tdiv:
-          strong:
-            text "Admin User"
-          small:
-            text "SRE Engine"
-        button(class = "avatar", `type` = "button", `aria-label` = "Account"):
-          icon("account_circle")
+      serverIdentity()
 
-proc globalFooter(): VNode =
-  buildHtml(footer(class = "global-footer")):
-    tdiv:
+proc telemetryUnavailable(): VNode =
+  buildHtml(p(class = "telemetry-error", `data-telemetry-error` = "", hidden = "")):
+    text "Telemetry unavailable"
+
+proc globalFooter*(): VNode =
+  let (name, readLatency) = databaseStatus()
+  let available = readLatency.isSome
+  let latency =
+    if available: &"{readLatency.get().inNanoseconds.float / 1_000_000:.3f} ms"
+    else: "—"
+  buildHtml(footer(class = "global-footer", id = "server-status",
+      `hx-get` = "/partials/server-status", `hx-trigger` = TelemetryPollInterval,
+      `hx-swap` = "outerHTML", `hx-request` = TelemetryRequestOptions,
+      `data-telemetry-poll` = "")):
+    tdiv(`data-telemetry-value` = ""):
       span:
         text "DATABASE: "
-        strong:
-          text "METRONOME_PROD"
+        strong(id = "database-name"):
+          text (if name.len > 0: name else: "—")
       span:
-        text "LATENCY: "
-        strong(class = "text-green"):
-          text "14ms"
-    tdiv(class = "operational"):
-      statusDot()
-      text "SYSTEM OPERATIONAL"
+        text "READ LATENCY: "
+        strong(id = "database-latency"):
+          text latency
+    tdiv(class = "database-availability", `data-telemetry-value` = ""):
+      statusDot(if available: "dot dot-running" else: "dot dot-failed")
+      text (if available: "SQLITE AVAILABLE" else: "SQLITE UNAVAILABLE")
+    telemetryUnavailable()
 
 proc document(title, active: string; content: VNode; showSearch = true;
     searchForm = ""; searchValue = ""; topbarTitle = "";
-    includeCharts = false): string =
+    includeCharts = false; role = admin): string =
   let page = buildHtml(html(lang = "en", class = "dark")):
     head:
       meta(charset = "utf-8")
@@ -153,16 +167,13 @@ proc document(title, active: string; content: VNode; showSearch = true;
       meta(name = "theme-color", content = "#0d1515")
       title:
         text title & " · Metronome"
-      link(rel = "preconnect", href = "https://fonts.googleapis.com")
-      link(rel = "preconnect", href = "https://fonts.gstatic.com")
-      link(rel = "stylesheet", href = "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600;700&family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@20..48,100..700,0..1,-50..200&display=swap")
       link(rel = "stylesheet", href = "/app.css")
       script(src = "/htmx.min.js", `defer` = "")
       if includeCharts:
         script(src = "/echarts.min.js", `defer` = "")
       script(src = "/app.js", `defer` = "")
     body:
-      sidebar(active)
+      sidebar(active, role)
       main(class = "app-main"):
         topbar(if topbarTitle.len > 0: topbarTitle else: title,
           showSearch, searchForm, searchValue)
@@ -292,7 +303,17 @@ proc logEntries*(jobId = ""; polling = true): VNode =
       "hx-swap": "outerHTML"
     })
 
-proc logsPanel*(jobId = ""; polling = true): VNode =
+proc csrfField(csrf: string): VNode =
+  buildHtml(input(`type` = "hidden", name = CsrfFieldName, value = csrf))
+
+proc csrfHeaders(csrf: string): string =
+  $(%* {CsrfHeaderName: csrf})
+
+proc terminalResult*(output = ""): VNode =
+  buildHtml(pre(id = "terminal-result", class = "terminal-result", `aria-live` = "polite")):
+    text output
+
+proc logsPanel*(jobId = ""; polling = true; csrf = ""; terminalOutput = ""): VNode =
   result = buildHtml(section(class = "terminal-panel", id = if jobId.len > 0: "job-terminal" else: "runtime-logs")):
     tdiv(class = "terminal-header"):
       tdiv(class = "window-dots"):
@@ -307,14 +328,16 @@ proc logsPanel*(jobId = ""; polling = true): VNode =
     tdiv(class = "terminal-content"):
       logEntries(jobId, polling)
     if jobId.len == 0:
-      tdiv(class = "terminal-command"):
-        span:
-          text "$"
-        input(placeholder = "Run metronome-ctl command...")
-
-proc heightBar(height: int; suffix: string): VNode =
-  result = tree(VNodeKind.span)
-  result.setAttr("style", "height:" & $height & suffix)
+      terminalResult(terminalOutput)
+      form(class = "terminal-command", `method` = "post", action = "/terminal",
+          `hx-post` = "/terminal", `hx-target` = "#terminal-result", `hx-swap` = "outerHTML"):
+        csrfField(csrf)
+        label(`for` = "terminal-command-input"):
+          text "metronome-ctl"
+        input(id = "terminal-command-input", name = "command", placeholder = "help",
+          maxlength = "128", autocomplete = "off", required = "")
+        button(class = "small-primary", `type` = "submit"):
+          text "Run"
 
 proc loadChart(): VNode =
   result = buildHtml(section(class = "panel load-card")):
@@ -337,27 +360,24 @@ proc loadChart(): VNode =
       span(id = "system-load-meta"):
         text "Collecting host metrics..."
 
-proc nodesCard(): VNode =
-  result = buildHtml(section(class = "panel nodes-card")):
-    tdiv(class = "node-summary"):
-      p(class = "eyebrow"):
-        text "ACTIVE NODES"
-      tdiv:
-        strong:
-          text "12"
-        span:
-          strong:
-            text "Quorum Reached"
-          small:
-            text "Healthy"
-    tdiv(class = "node-list"):
-      for suffix in ["1a", "1b", "1c"]:
-        tdiv(class = "node-row"):
-          span:
-            statusDot()
-            text "node-us-west-" & suffix
-          code:
-            text "v" & VersionLabel
+proc schedulerRuntimeCard*(): VNode =
+  let status = schedulerStatus()
+  buildHtml(section(class = "panel runtime-card", id = "scheduler-runtime",
+      `hx-get` = "/partials/scheduler-runtime", `hx-trigger` = TelemetryPollInterval,
+      `hx-swap` = "outerHTML", `hx-request` = TelemetryRequestOptions,
+      `data-telemetry-poll` = "")):
+    h3(class = "eyebrow"):
+      text "SCHEDULER RUNTIME"
+    tdiv(class = "runtime-state", `data-telemetry-value` = ""):
+      statusDot(if status.running: "dot dot-running" else: "dot dot-stopped")
+      strong(id = "scheduler-state"):
+        text (if status.running: "Running" else: "Offline")
+    tdiv(class = "runtime-capacity", `data-telemetry-value` = ""):
+      span:
+        text "Execution slots in use"
+      strong(id = "execution-slots"):
+        text &"{status.occupiedSlots} / {MaxConcurrentCommands}"
+    telemetryUnavailable()
 
 proc nextFireSummary(jobs: seq[Job]): tuple[value, caption: string] =
   var earliest = none(DateTime)
@@ -374,31 +394,31 @@ proc nextFireSummary(jobs: seq[Job]): tuple[value, caption: string] =
   else:
     result = ("--:--", "Scheduler starting")
 
-proc dashboardContent*(): VNode =
+proc dashboardContent*(csrf = ""): VNode =
   let stats = jobStats()
   let jobs = listJobs()
   let fire = nextFireSummary(jobs)
   result = buildHtml(tdiv(class = "page-canvas", id = "dashboard-data")):
     section(class = "summary-grid"):
       summaryCard("TOTAL JOBS", $stats.total, "All configured schedulers", "inventory_2", "tone-neutral")
-      summaryCard("RUNNING", $stats.running, "Active jobs across cluster", "sync", "tone-green")
+      summaryCard("RUNNING", $stats.running, "Jobs enabled for scheduling", "sync", "tone-green")
       summaryCard("FAILED (24H)", $stats.failed, "Requires manual investigation", "warning", "tone-red")
       summaryCard("NEXT FIRE", fire.value, fire.caption, "schedule", "tone-cyan")
     section(class = "dashboard-insights-grid"):
       loadChart()
-      nodesCard()
+      schedulerRuntimeCard()
     section(class = "monitor-grid"):
       activityTable()
-      logsPanel()
+      logsPanel(csrf = csrf)
 
-proc dashboardPage*(): string =
-  document("Scheduler Dashboard", "dashboard", dashboardContent(),
-    includeCharts = true)
+proc dashboardPage*(csrf = ""; role = admin): string =
+  document("Scheduler Dashboard", "dashboard", dashboardContent(csrf),
+    includeCharts = true, role = role)
 
-proc logsPage*(): string =
+proc logsPage*(csrf = ""; role = admin; terminalOutput = ""): string =
   let body = buildHtml(tdiv(class = "page-canvas logs-page")):
-    logsPanel()
-  document("Runtime Logs", "logs", body, false)
+    logsPanel(csrf = csrf, terminalOutput = terminalOutput)
+  document("Runtime Logs", "logs", body, false, role = role)
 
 proc jobKindName(kind: JobKind): string =
   case kind
@@ -496,12 +516,6 @@ proc kindFilterSelect(selectedKind: string): VNode =
   result.setAttr("aria-label", "Filter by scheduler type")
   result.setAttr("data-auto-submit", "true")
 
-proc csrfField(csrf: string): VNode =
-  buildHtml(input(`type` = "hidden", name = CsrfFieldName, value = csrf))
-
-proc csrfHeaders(csrf: string): string =
-  $(%* {CsrfHeaderName: csrf})
-
 proc inventoryAction(jobId, action, iconName, title, tone, csrf,
     returnQuery: string): VNode =
   result = buildHtml(form(class = "inventory-action-form", `method` = "post",
@@ -511,21 +525,22 @@ proc inventoryAction(jobId, action, iconName, title, tone, csrf,
     button(class = "inventory-action " & tone, `type` = "submit", title = title):
       icon(iconName)
 
-proc inventoryActions(job: Job; csrf, returnQuery: string): VNode =
+proc inventoryActions(job: Job; csrf, returnQuery: string; role: Role): VNode =
   let state = runtimeState(job)
   result = buildHtml(tdiv(class = "inventory-actions")):
-    if state == jsPaused:
+    if role >= operator and state == jsPaused:
       inventoryAction(job.id, "resume", "play_arrow", "Resume", "action-running", csrf, returnQuery)
-    elif state == jsRunning:
+    elif role >= operator and state == jsRunning:
       inventoryAction(job.id, "pause", "pause", "Pause", "action-paused", csrf, returnQuery)
-    a(class = "inventory-action action-edit", href = "/jobs/" & job.id & "/edit",
-        title = "Edit"):
-      icon("edit_square")
-    if state != jsStopped:
+    if role == admin:
+      a(class = "inventory-action action-edit", href = "/jobs/" & job.id & "/edit",
+          title = "Edit"):
+        icon("edit_square")
+    if role >= operator and state != jsStopped:
       inventoryAction(job.id, "trigger", "bolt", "Run now", "action-running", csrf, returnQuery)
 
 proc jobsInventory*(query = ""; statusFilter = "all"; kindFilter = "all";
-    requestedPage = 1; csrf = ""): VNode =
+    requestedPage = 1; csrf = ""; role = admin): VNode =
   ## Filter by running, paused, stopped, or failed (latest failure/timeout on a
   ## running job). A missing or unrecognized result is pending, never success.
   let selectedStatus = if statusFilter in ["running", "paused", "stopped", "failed"]:
@@ -553,7 +568,7 @@ proc jobsInventory*(query = ""; statusFilter = "all"; kindFilter = "all";
         h1:
           text "Jobs Inventory"
         p:
-          text "Manage, monitor, and execute scheduled tasks across active clusters."
+          text "Manage, monitor, and execute scheduled tasks."
       tdiv(class = "jobs-toolbar"):
         statusFilters(query, selectedStatus, selectedKind)
         form(id = "jobs-filter-form", class = "inventory-type-form", `method` = "get",
@@ -562,22 +577,27 @@ proc jobsInventory*(query = ""; statusFilter = "all"; kindFilter = "all";
           tdiv(class = "inventory-type-filter"):
             kindFilterSelect(selectedKind)
             icon("arrow_drop_down")
-        a(class = "inventory-quick-add", href = "/new"):
-          icon("add")
-          text "New Job"
+        if role == admin:
+          a(class = "inventory-quick-add", href = "/new"):
+            icon("add")
+            text "New Job"
     section(class = "inventory-panel"):
       tdiv(class = "inventory-table-scroll"):
+        let showActions = role >= operator
         table(class = "inventory-table"):
           thead:
             tr:
               for label in ["JOB ID / NAME", "TYPE", "SCHEDULE", "NEXT FIRE TIME",
-                  "LAST RUN STATUS", "ACTIONS"]:
-                th(class = if label == "ACTIONS": "inventory-actions-heading" else: ""):
+                  "LAST RUN STATUS"]:
+                th:
                   text label
+              if showActions:
+                th(class = "inventory-actions-heading"):
+                  text "ACTIONS"
           tbody:
             if filtered.len == 0:
               tr:
-                td(class = "inventory-empty", colspan = "6"):
+                td(class = "inventory-empty", colspan = (if showActions: "6" else: "5")):
                   icon("search_off")
                   strong:
                     text "No jobs match these filters"
@@ -605,8 +625,9 @@ proc jobsInventory*(query = ""; statusFilter = "all"; kindFilter = "all";
                     span(class = "inventory-result " & resultTone.tone):
                       icon(resultTone.iconName)
                       text resultTone.label
-                  td:
-                    inventoryActions(job, csrf, returnQuery)
+                  if showActions:
+                    td:
+                      inventoryActions(job, csrf, returnQuery, role)
       tdiv(class = "inventory-pagination"):
         p:
           if filtered.len == 0:
@@ -630,11 +651,11 @@ proc jobsInventory*(query = ""; statusFilter = "all"; kindFilter = "all";
               text "Next"
 
 proc jobsPage*(query = ""; statusFilter = "all"; kindFilter = "all";
-    page = 1; csrf = ""): string =
+    page = 1; csrf = ""; role = admin): string =
   document("Jobs Inventory", "jobs",
-    jobsInventory(query, statusFilter, kindFilter, page, csrf),
+    jobsInventory(query, statusFilter, kindFilter, page, csrf, role),
     searchForm = "jobs-filter-form", searchValue = query,
-    topbarTitle = "Scheduler Dashboard")
+    topbarTitle = "Scheduler Dashboard", role = role)
 
 proc actionButton(label, iconName, action, jobId, className: string; confirm = ""): VNode =
   result = buildHtml(button(class = className, `type` = "button")):
@@ -649,7 +670,7 @@ proc actionButton(label, iconName, action, jobId, className: string; confirm = "
     attrs.add(("hx-confirm", confirm))
   discard result.setAttrs(attrs)
 
-proc jobControls*(job: Job; csrf = ""): VNode =
+proc jobControls*(job: Job; csrf = ""; role = admin): VNode =
   let state = runtimeState(job)
   result = buildHtml(tdiv(class = "job-controls", id = "job-controls",
       `hx-headers` = csrfHeaders(csrf))):
@@ -662,7 +683,11 @@ proc jobControls*(job: Job; csrf = ""): VNode =
       actionButton("Trigger Now", "bolt", "trigger", job.id, "primary-button trigger-button")
     else:
       span(class = "stopped-note"):
-        text "Stopped. Edit and save to restart this job."
+        text (if role == admin: "Stopped. Edit and save to restart this job." else: "Stopped.")
+    if role == admin:
+      a(class = "control-button control-stop", href = "/jobs/" & job.id & "/delete"):
+        icon("delete")
+        text "Delete"
 
 proc jobStatus*(job: Job): VNode =
   let state = runtimeState(job)
@@ -692,7 +717,7 @@ proc predictedTimeline(job: Job): VNode =
           text (if stopped: "No future runs while this job is stopped."
             else: "No future runs for this schedule.")
 
-proc configCard(job: Job): VNode =
+proc configCard(job: Job; role: Role): VNode =
   let scheduleLabel = case job.kind
     of jkInterval: job.expression.capitalizeAscii()
     of jkCron: "Cron schedule"
@@ -741,8 +766,9 @@ proc configCard(job: Job): VNode =
       span:
         text "Last Config Update: " & (if job.updatedAt.len > 0:
           job.updatedAt.replace("T", " ") & " UTC" else: "--")
-      a(class = "edit-link", href = "/jobs/" & job.id & "/edit", title = "Edit job configuration"):
-        icon("edit")
+      if role == admin:
+        a(class = "edit-link", href = "/jobs/" & job.id & "/edit", title = "Edit job configuration"):
+          icon("edit")
 
 proc metricCard(iconName, label, value, tone: string): VNode =
   buildHtml(tdiv(class = "metric-card " & tone)):
@@ -754,7 +780,7 @@ proc metricCard(iconName, label, value, tone: string): VNode =
       strong:
         text value
 
-proc jobPage*(job: Job; csrf = ""): string =
+proc jobPage*(job: Job; csrf = ""; role = admin): string =
   let totals = runTotals(job.id)
   let successRate = if totals.total == 0: 100.0 else: 100.0 * float(totals.total - totals.failed) / float(totals.total)
   let body = buildHtml(tdiv(class = "page-canvas detail-page")):
@@ -770,9 +796,10 @@ proc jobPage*(job: Job; csrf = ""): string =
         h1:
           text job.id
         jobStatus(job)
-      jobControls(job, csrf)
+      if role >= operator:
+        jobControls(job, csrf, role)
     section(class = "detail-top-grid"):
-      configCard(job)
+      configCard(job, role)
       predictedTimeline(job)
     section(class = "metrics-grid"):
       metricCard("check_circle", "SUCCESS RATE", &"{successRate:.1f}%", "metric-green")
@@ -780,9 +807,9 @@ proc jobPage*(job: Job; csrf = ""): string =
       metricCard("error", "FAILURES", $totals.failed, "metric-red")
       metricCard("history", "TOTAL RUNS", $totals.total, "")
     logsPanel(job.id)
-  document(job.id, "jobs", body, false)
+  document(job.id, "jobs", body, false, role = role)
 
-proc notFoundPage*(message: string): string =
+proc notFoundPage*(message: string; role = admin): string =
   let body = buildHtml(tdiv(class = "page-canvas centered-state")):
     icon("search_off", "material-symbols-outlined giant-icon")
     h1:
@@ -791,7 +818,7 @@ proc notFoundPage*(message: string): string =
       text message
     a(class = "primary-button", href = "/"):
       text "Return to dashboard"
-  document("Not found", "", body, false)
+  document("Not found", "", body, false, role = role)
 
 proc schedulerOption(value, label, iconName: string; checked = false): VNode =
   result = buildHtml(label(class = "scheduler-option")):
@@ -1247,129 +1274,58 @@ proc editJobPage*(job: Job; error = ""; csrf = "";
   ## Render a saved job or an invalid submission without discarding editor input.
   jobEditorPage(job, true, error, csrf, submitted)
 
-const PlaygroundCode* = """import std/[asyncdispatch, options, times]
-import metronome, metronome/timezones
+proc deleteJobPage*(id, csrf: string): string =
+  let body = buildHtml(tdiv(class = "page-canvas centered-state")):
+    h1:
+      text "Delete " & id & "?"
+    p:
+      text "This permanently removes the job, its run history, and its logs. Any active command will be cancelled."
+    form(class = "form-actions", `method` = "post", action = "/jobs/" & id & "/delete"):
+      csrfField(csrf)
+      input(`type` = "hidden", name = "confirm", value = id)
+      a(class = "control-button", href = "/jobs/" & id):
+        text "Cancel"
+      button(class = "control-button control-stop", `type` = "submit"):
+        text "Delete job"
+  document("Delete " & id, "jobs", body, false)
 
-# Standalone sample; the dashboard deployment button triggers the demo job only.
-scheduler playgroundJobs:
-  every(seconds=5, jitter=initTimeInterval(milliseconds=500),
-      id="ingest_logs", async=true):
-    echo "Flushing log buffer to S3..."
-
-  cron(minute="0", hour="9", day_of_week="1-5",
-      timezone=namedTimezone("America/Los_Angeles"),
-      id="daily_report", async=true):
-    echo "Generating financial report..."
-
-when isMainModule:
-  playgroundJobs.serve()"""
-
-proc playgroundResult*(deployed = false): VNode =
-  result = buildHtml(tdiv(class = "visualizer-content", id = "playground-result")):
-    article(class = "visualizer-card"):
-      tdiv(class = "visualizer-title"):
-        tdiv:
+proc playgroundResult*(jobs: seq[Job] = @[]; error = ""): VNode =
+  result = buildHtml(tdiv(class = "visualizer-content", id = "playground-result",
+      `aria-live` = "polite")):
+    if error.len > 0:
+      p(class = "form-error", role = "alert"):
+        text error
+    elif jobs.len > 0:
+      p(class = "output-success"):
+        text "Deployed " & $jobs.len & (if jobs.len == 1: " job." else: " jobs.")
+      for job in jobs:
+        article(class = "visualizer-card"):
           h3:
-            text "ingest_logs"
+            a(href = "/jobs/" & job.id):
+              text job.id
           p:
-            text "Type: Interval Task"
-        span(class = "status-pill status-running"):
-          text "RUNNING"
-      tdiv(class = "sparkline"):
-        span:
-          text "Jitter: ±482ms"
-        strong:
-          text (if deployed: "Pulse in 1.8s" else: "Pulse in 2.1s")
-      tdiv(class = "visualizer-metrics"):
-        tdiv:
-          small:
-            text "TOTAL RUNS"
-          strong:
-            text (if deployed: "12,484" else: "12,482")
-        tdiv:
-          small:
-            text "AVG DURATION"
-          strong:
-            text "45ms"
-    article(class = "visualizer-card"):
-      tdiv(class = "visualizer-title"):
-        tdiv:
-          h3:
-            text "daily_report"
-          p:
-            text "Type: Cron Job"
-        span(class = "status-pill status-paused"):
-          text "SCHEDULED"
-      dl(class = "schedule-facts"):
-        dt:
-          text "Next Execution:"
-        dd:
-          text "Mon 09:00 (PT)"
-        dt:
-          text "Timezone:"
-        dd:
-          text "America/Los_Angeles"
-      tdiv(class = "progress-line")
-    section(class = "reliability-grid"):
-      tdiv(class = "reliability-card"):
-        icon("bolt", "material-symbols-outlined text-green")
-        strong:
-          text "99.98%"
-        span:
-          text "UPTIME"
-      tdiv(class = "reliability-card"):
-        icon("warning", "material-symbols-outlined text-red")
-        strong:
-          text "0.02%"
-        span:
-          text "FAILURE RATE"
-    section(class = "panel system-pulls"):
-      tdiv:
-        span(class = "eyebrow"):
-          text "SYSTEM LOAD PULLS"
-        strong:
-          text "Healthy"
-      tdiv(class = "pull-bars"):
-        for height in [8, 18, 14, 24, 9, 38, 14, 19, 31, 10, 22, 48]:
-          heightBar(height, "px")
+            text job.expression
 
-proc playgroundPage*(csrf = ""): string =
+proc playgroundPage*(csrf = ""; code = PlaygroundCode; jobs: seq[Job] = @[];
+    error = ""): string =
   let body = buildHtml(tdiv(class = "playground-layout")):
-    form(class = "editor-pane", id = "playground-form",
-        `hx-post` = "/playground/deploy", `hx-target` = "#playground-result",
-        `hx-swap` = "outerHTML"):
+    form(class = "editor-pane", id = "playground-form", `method` = "post",
+        action = "/playground/deploy", `hx-post` = "/playground/deploy",
+        `hx-target` = "#playground-result", `hx-swap` = "outerHTML"):
       csrfField(csrf)
       tdiv(class = "editor-tabs"):
         span:
-          text "Pulse in 1.7s"
-        span:
-          icon("tune")
           text "scheduler_config.nim"
-        tdiv:
-          icon("download")
-          icon("content_copy")
-      textarea(name = "code", spellcheck = "false"):
-        text PlaygroundCode
-      tdiv(class = "editor-output", id = "playground-output"):
-        span(class = "eyebrow"):
-          text "OUTPUT"
-        p(class = "output-success"):
-          text "[SUCCESS] Metronome initialized in 12ms."
-        p:
-          text "[INFO] Job 'ingest_logs' registered (Interval: 5s, Jitter: 500ms)."
-        p:
-          text "[INFO] Job 'daily_report' registered (Cron: 0 9 * * 1-5, TZ: PT)."
-        p(class = "muted"):
-          text "Waiting for next execution pulse..."
+      textarea(name = "code", spellcheck = "false", maxlength = "65536",
+          `aria-label` = "Scheduler declarations", required = ""):
+        text code
     aside(class = "visualizer-pane"):
       tdiv(class = "visualizer-heading"):
         h2:
-          icon("insert_chart")
-          text "Live Visualizer"
-        span(class = "status-pill status-running"):
-          statusDot()
-          text "LIVE CONNECTION"
-      playgroundResult()
+          text "Deploy scheduler jobs"
+      p(class = "muted"):
+        text "Declare jobs with every, cron, timer, or at. Give each job a unique ID and a discard execCmdEx(...) body."
+      playgroundResult(jobs, error)
       button(class = "primary-button deploy-all", `type` = "submit", form = "playground-form"):
         icon("play_arrow")
         text "Deploy All Jobs"

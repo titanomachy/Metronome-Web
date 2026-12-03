@@ -41,6 +41,15 @@ proc originParts(value: string; allowPath: bool): tuple[scheme, host: string; po
     raise newException(ValueError, "Invalid origin port")
   (scheme, parsed.hostname.toLowerAscii(), port)
 
+proc parseHostAuthority*(value: string): tuple[host: string; port: int] =
+  ## Validate an HTTP Host header value as a strict host[:port] authority.
+  let parts = originParts("http://" & value, false)
+  (parts.host, parts.port)
+
+proc isStaticAssetPath(path: string): bool =
+  path in ["/app.css", "/app.js", "/htmx.min.js", "/echarts.min.js"] or
+    path.startsWith("/fonts/") or path.startsWith("/public/")
+
 proc browserOriginAllowed(ctx: Context): bool =
   let site = ctx.singleHeader("Sec-Fetch-Site")
   if site notin ["", "same-origin", "none"]:
@@ -61,7 +70,7 @@ proc browserOriginAllowed(ctx: Context): bool =
   except ValueError:
     result = false
 
-proc tokensMatch(submitted, expected: string): bool =
+proc tokensMatch*(submitted, expected: string): bool =
   if submitted.len != 64 or expected.len != 64:
     return false
   var difference = 0
@@ -76,12 +85,19 @@ proc csrfProtection*(): HandlerAsync =
   let signer = initSigner(SecretKey(newCsrfToken()), salt = "metronome.csrf",
     keyDerivation = KeyHmac, digestMethod = Sha256Type)
   result = proc(ctx: Context) {.async.} =
+    let staticAsset = ctx.request.reqMethod in {HttpGet, HttpHead} and
+      isStaticAssetPath(ctx.request.path)
     var issueCookie = false
+    if staticAsset:
+      # staticFileResponse writes to the socket directly before defer runs.
+      ctx.response.setHeader("Cache-Control", "private, max-age=3600")
+      ctx.response.setHeader("Referrer-Policy", "same-origin")
     # Rendering replaces the response, so stamp headers and newly issued cookies
     # on the final response (including early rejection and error responses).
     defer:
-      ctx.response.setHeader("Cache-Control", "no-store")
-      ctx.response.setHeader("Referrer-Policy", "same-origin")
+      if not (staticAsset and ctx.response.code == Http200):
+        ctx.response.setHeader("Cache-Control", "no-store")
+        ctx.response.setHeader("Referrer-Policy", "same-origin")
       if issueCookie:
         ctx.setCookie(CsrfSessionName, signer.sign(ctx.csrfToken()), path = "/",
           httpOnly = true, sameSite = SameSite.Strict, secure = ctx.request.secure())
@@ -94,7 +110,7 @@ proc csrfProtection*(): HandlerAsync =
       except BadSignatureError:
         discard
     if ctx.request.reqMethod in {HttpGet, HttpHead, HttpOptions}:
-      if ctx.csrfToken().len == 0:
+      if not staticAsset and ctx.csrfToken().len == 0:
         ctx.ctxData[CsrfFieldName] = newCsrfToken()
         issueCookie = true
     else:

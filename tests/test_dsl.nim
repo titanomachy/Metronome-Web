@@ -1,5 +1,6 @@
 ## Compile the actual text copied from rendered previews; never execute it.
-import std/[htmlparser, os, osproc, strutils, unittest, xmltree]
+import std/[os, osproc, strutils, unittest, xmltree]
+import pkg/htmlparser
 import karax/vdom
 import ../src/ui
 

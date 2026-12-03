@@ -1,11 +1,13 @@
 ## Handler integration tests use production middleware/routes and isolated storage.
 ## Compile/run: nimble c -r --out:build/tests/test_http tests/test_http.nim
-import std/[asyncdispatch, htmlparser, json, os, sequtils,
-  strutils, times, unittest, xmltree]
+import std/[asyncdispatch, httpclient, json, nativesockets, net, os, osproc,
+  sequtils, strtabs, strutils, times, unittest, uri, xmltree]
+import pkg/htmlparser
+import posix
 import prologue
 import prologue/mocking
 
-import ../src/[database, metronome_web, models, runtime, security]
+import ../src/[database, metronome_web, models, playground, runtime, security, ui]
 import http_helpers
 
 const JobFields = [("name", "http-job"), ("scheduler_type", "interval"),
@@ -14,7 +16,7 @@ const JobFields = [("name", "http-job"), ("scheduler_type", "interval"),
 
 proc elementById(html, id: string): XmlNode =
   let page = parseHtml(html)
-  for element in page.findAll("div") & page.findAll("span"):
+  for element in page.findAll("div") & page.findAll("span") & page.findAll("strong"):
     if element.attr("id") == id:
       return element
   raise newException(ValueError, "Missing response element: " & id)
@@ -35,8 +37,6 @@ suite "Production HTTP routes and handlers":
     for existing in listJobs():
       var job = existing
       job.state = jsPaused
-      if job.id == "ingest_logs":
-        job.executionCommand = "printf 'playground http test'"
       updateJob(job)
     initRuntime()
     let app = newDashboardApp()
@@ -55,7 +55,7 @@ suite "Production HTTP routes and handlers":
       check html.contains("v0.5.2+")
       check not html.contains("HEAD")
     check recentLogs(1000).anyIt(
-      it.message == "Metronome 0.5.2+ scheduler initialized on Cluster-01.")
+      it.message == "Metronome 0.5.2+ scheduler initialized.")
 
   test "page routes render HTML and the expected content":
     for (path, marker) in [("/", "Recent Job Activity"),
@@ -66,6 +66,40 @@ suite "Production HTTP routes and handlers":
       check response.response.code == Http200
       check response.response.headers["content-type"][0].startsWith("text/html")
       check response.response.body.contains(marker)
+
+  test "server status reports the serving process and a measured SQLite read":
+    let response = app.request(HttpGet, "/partials/server-status", session.cookie)
+    require response.response.code == Http200
+    check response.response.headers["cache-control"] == @["no-store"]
+    let html = response.response.body
+    check elementById(html, "server-identity").attr("hx-swap-oob") == "outerHTML"
+    check elementById(html, "server-identity").innerText.contains(getHostname())
+    check elementById(html, "server-identity").innerText.contains("PID " & $getCurrentProcessId())
+    check elementById(html, "database-name").innerText == ":memory:"
+    let latency = elementById(html, "database-latency").innerText
+    require latency.endsWith(" ms")
+    check latency[0 ..< latency.len - 3].parseFloat() >= 0
+    check html.contains("SQLITE AVAILABLE")
+
+  test "runtime telemetry follows occupied execution slots and scheduler shutdown":
+    proc runtimeFragment(): string =
+      let response = app.request(HttpGet, "/partials/scheduler-runtime", session.cookie)
+      require response.response.code == Http200
+      response.response.body
+
+    let capacity = " / " & $MaxConcurrentCommands
+    let initial = runtimeFragment()
+    check elementById(initial, "scheduler-state").innerText == "Running"
+    check elementById(initial, "execution-slots").innerText == "0" & capacity
+    var job = getJob("tick")
+    job.throttleMs = 60_000
+    updateJob(job)
+    require triggerJob(job.id)
+    check elementById(runtimeFragment(), "execution-slots").innerText == "1" & capacity
+    waitFor stopRuntime()
+    let stopped = runtimeFragment()
+    check elementById(stopped, "scheduler-state").innerText == "Offline"
+    check elementById(stopped, "execution-slots").innerText == "0" & capacity
 
   test "creation persists execution settings and redirects to the live detail":
     let response = app.request(HttpPost, "/jobs", session.cookie, session.token,
@@ -223,19 +257,206 @@ suite "Production HTTP routes and handlers":
         {"time": older & "Z", "oneMinute": 0.25, "fiveMinutes": 1.25, "fifteenMinutes": 2.25},
         {"time": newer & "Z", "oneMinute": 0.75, "fiveMinutes": 1.75, "fifteenMinutes": 2.75}]}
 
-  test "playground demo returns its fragment and completes only the demo command":
-    let runsBefore = recentRuns(1000).len
+  test "playground deploys edited declarations without touching the seeded jobs":
+    let code = PlaygroundCode.replace("Log buffer processed", "Playground HTTP check")
     let response = app.request(HttpPost, "/playground/deploy", session.cookie, session.token,
-      fields = [("code", "This is illustrative text, not executable Nim or shell.")])
+      fields = [("code", code)], headers = [("HX-Request", "true")])
     require response.response.code == Http200
-    check response.response.headers["content-type"][0].startsWith("text/html")
-    check response.response.body.contains("id=\"playground-result\"")
-    require waitFor waitForRun("ingest_logs")
-    let run = recentRuns(1, "ingest_logs")[0]
-    check run.status == "success"
-    check run.message.contains("playground http test")
-    check recentRuns(1000).len == runsBefore + 1
-    check recentLogs(20, "ingest_logs").anyIt(it.message.contains("Playground configuration deployed"))
+    check response.response.body.contains("Deployed 2 jobs.")
+    check response.response.body.contains("/jobs/playground-ingest")
+    require triggerJob("playground-ingest")
+    require waitFor waitForRun("playground-ingest")
+    check recentRuns(1, "playground-ingest")[0].message == "Playground HTTP check"
+    check recentRuns(1, "ingest_logs").len == 0
+
+  test "invalid and conflicting Playground batches leave the scheduler untouched":
+    for (code, status) in [
+        (PlaygroundCode & "\n  echo getEnv(\"HOME\")", Http400),
+        (PlaygroundCode.replace("playground-report", "tick"), Http409)]:
+      let response = app.request(HttpPost, "/playground/deploy", session.cookie, session.token,
+        fields = [("code", code)], headers = [("HX-Request", "true")])
+      check response.response.code == status
+      check response.response.body.contains("id=\"playground-result\"")
+      check not jobExists("playground-ingest")
+      check not jobExists("playground-report")
+
+  test "playground supports OnCalendar, one-shot timezones and a working directory":
+    let future = (now().utc + initDuration(days = 2)).format(OneShotDateTimeFormat)
+    let code = """
+scheduler schedules:
+  timer(onCalendar="daily Europe/Amsterdam", id="playground-daily"):
+    discard execCmdEx("printf 'literal +%25'", workingDir="/tmp")
+  at(time=parse("$future", "yyyy-MM-dd'T'HH:mm", namedTimezone("UTC")),
+      id="playground-once"):
+    discard execCmdEx("printf once")""".replace("$future", future)
+    let response = app.request(HttpPost, "/playground/deploy", session.cookie, session.token,
+      fields = [("code", code)])
+    require response.response.code == Http200
+    let daily = getJob("playground-daily")
+    check daily.kind == jkTimer
+    check daily.executionCommand == "printf 'literal +%25'"
+    check daily.workingDirectory == "/tmp"
+    check getJob("playground-once").expression == future & " UTC"
+
+  test "literal plus and percent escapes survive preview and dashboard search":
+    let command = "printf '%s' '+ %2B %25 %done'"
+    let preview = app.request(HttpGet, "/partials/job-preview?" &
+      encodeQuery([("execution_command", command)]))
+    check parseHtml(preview.response.body).innerText.contains(command)
+    var job = getJob("tick")
+    job.description = "Check +%2B%done"
+    updateJob(job)
+    let activity = app.request(HttpGet, "/partials/activity?" & encodeQuery([("q", "+%2B%done")]))
+    check activity.response.body.contains("/jobs/tick")
+    check not activity.response.body.contains("/jobs/atick")
+    let wildcard = app.request(HttpGet, "/partials/activity?" & encodeQuery([("q", "%")]))
+    check wildcard.response.body.contains("/jobs/tick")
+    check not wildcard.response.body.contains("/jobs/atick")
+
+  test "confirmed deletion cancels running work and clears associated history":
+    let id = "tick"
+    var job = getJob(id)
+    job.throttleMs = 60_000
+    updateJob(job)
+    require triggerJob(id)
+    require schedulerStatus().occupiedSlots == 1
+    let path = "/jobs/" & id & "/delete"
+    check app.request(HttpGet, path, session.cookie).response.body.contains("Delete tick?")
+    check app.request(HttpPost, path, session.cookie, session.token).response.code == Http400
+    check jobExists(id)
+    let deleted = app.request(HttpPost, path, session.cookie, session.token,
+      fields = [("confirm", id)])
+    check deleted.response.code == Http303
+    check deleted.response.headers["location"] == @["/jobs"]
+    check not jobExists(id)
+    check not triggerJob(id)
+    waitFor stopRuntime()
+    check recentRuns(10, id).len == 0
+    check recentLogs(10, id).len == 0
+    check runTotals(id).total == 0
+    check app.request(HttpPost, path, session.cookie, session.token,
+      fields = [("confirm", id)]).response.code == Http404
+
+  test "terminal reads live state and invokes the existing lifecycle controls":
+    proc run(command: string; htmx = true): Context =
+      let headers = if htmx: @[("HX-Request", "true")] else: @[]
+      app.request(HttpPost, "/terminal", session.cookie, session.token,
+        fields = [("command", command)], headers = headers)
+    let statusResp = run("metronome-ctl status tick")
+    check statusResp.response.body.contains("tick  paused")
+    check not statusResp.response.body.contains("<!doctype html>")
+    let fullPage = run("status tick", htmx = false)
+    check fullPage.response.code == Http200
+    check fullPage.response.body.contains("<!doctype html>")
+    check fullPage.response.body.contains("tick  paused")
+    check run("resume tick").response.code == Http200
+    check run("status tick").response.body.contains("tick  running")
+    check run("logs tick").response.body.contains("resumed.")
+    check run("status missing").response.code == Http404
+    check run("printf arbitrary").response.code == Http400
+
+  test "playground parser enforces limits, escapes, declaration lines, and non-HTMX errors":
+    expect ValueError:
+      discard parsePlayground(repeat(' ', 65_537))
+    var tooMany = "scheduler batch:\n"
+    for index in 0 ..< 51:
+      tooMany.add("  every(seconds=5, id=\"job-" & $index & "\"):\n    discard execCmdEx(\"echo ok\")\n")
+    expect ValueError:
+      discard parsePlayground(tooMany)
+    for invalid in [
+      "import os\nscheduler s:\n  every(seconds=5, id=\"j1\"):\n    discard execCmdEx(\"echo ok\")",
+      "scheduler s:\n  every(seconds=5, seconds=10, id=\"j1\"):\n    discard execCmdEx(\"echo ok\")",
+      "scheduler s:\n  every(seconds=5, minutes=1, id=\"j1\"):\n    discard execCmdEx(\"echo ok\")",
+      "scheduler s:\n  every(seconds=5, id=\"dup\"):\n    discard execCmdEx(\"echo 1\")\n  every(seconds=5, id=\"dup\"):\n    discard execCmdEx(\"echo 2\")",
+      "scheduler s:\n  every(seconds=5, id=\"nul\"):\n    discard execCmdEx(\"echo \\x00\")",
+      "scheduler s:\n  every(seconds=5, id=\"badhex\"):\n    discard execCmdEx(\"echo \\xZZ\")"
+    ]:
+      expect ValueError:
+        discard parsePlayground(invalid)
+    let escaped = parsePlayground("""scheduler s:
+  every(seconds=5, id="esc-job"):
+    discard execCmdEx("printf 'a\tb\nc'")""")
+    check escaped[0].executionCommand == "printf 'a\tb\nc'"
+    try:
+      discard parsePlayground("scheduler s:\n  every(seconds=5, id=\"x\"):\n    discard execCmdEx(\"\")")
+      fail()
+    except ValueError as exc:
+      check exc.msg.startsWith("Line 2:")
+      check not exc.msg.contains(".Enter")
+    let badCode = "scheduler s:\n  every(seconds=0, id=\"bad-zero\"):\n    discard execCmdEx(\"echo ok\")"
+    let fallback = app.request(HttpPost, "/playground/deploy", session.cookie, session.token,
+      fields = [("code", badCode)])
+    check fallback.response.code == Http400
+    check fallback.response.body.contains("<!doctype html>")
+    check fallback.response.body.contains("bad-zero")
+
+  test "pages omit external font links and server serves self-hosted fonts before SIGTERM exit":
+    let homePage = app.request(HttpGet, "/", session.cookie)
+    check homePage.response.code == Http200
+    check not homePage.response.body.contains("fonts.googleapis.com")
+    check not homePage.response.body.contains("fonts.gstatic.com")
+
+    let binary = "build/tests/metronome_web_sigterm"
+    let compile = execCmdEx("nim c --out:" & binary & " src/metronome_web.nim")
+    require compile.exitCode == 0
+    let probe = newSocket()
+    probe.bindAddr(Port(0), "127.0.0.1")
+    let (_, port) = probe.getLocalAddr()
+    probe.close()
+    let dbFile = "/tmp/metronome-web-sigterm-" & $getCurrentProcessId() & ".db"
+    for suffix in ["", "-shm", "-wal"]:
+      if fileExists(dbFile & suffix): removeFile(dbFile & suffix)
+    defer:
+      for suffix in ["", "-shm", "-wal"]:
+        if fileExists(dbFile & suffix): removeFile(dbFile & suffix)
+    let env = newStringTable(modeCaseSensitive)
+    for k, v in envPairs():
+      env[k] = v
+    env["HOST"] = "127.0.0.1"
+    env["PORT"] = $port
+    env["METRONOME_DB"] = dbFile
+    let server = startProcess(binary, env = env, options = {poStdErrToStdOut})
+    var ready = false
+    for _ in 0 ..< 100:
+      if not server.running:
+        break
+      try:
+        let client = newSocket()
+        client.connect("127.0.0.1", port, timeout = 100)
+        client.close()
+        ready = true
+        break
+      except OSError:
+        sleep(25)
+    require ready
+    let client = newHttpClient(timeout = 2000)
+    try:
+      for font in ["inter", "jetbrains-mono", "material-symbols-outlined"]:
+        let response = client.get("http://127.0.0.1:" & $port & "/fonts/" & font & ".woff2")
+        check response.code == Http200
+        check response.headers["content-type"] == "font/woff2"
+        check response.headers["cache-control"] == "private, max-age=3600"
+        check response.headers["referrer-policy"] == "same-origin"
+        check not response.headers.hasKey("set-cookie")
+        check response.body.startsWith("wOF2")
+      let missing = client.get("http://127.0.0.1:" & $port & "/fonts/missing.woff2")
+      check missing.code == Http404
+      check missing.headers["cache-control"] == "no-store"
+    finally:
+      client.close()
+    discard posix.kill(Pid(server.processID), SIGTERM)
+    var exited = false
+    for _ in 0 ..< 120:
+      if server.peekExitCode() != -1:
+        exited = true
+        break
+      sleep(25)
+    if not exited:
+      server.kill()
+    let code = server.waitForExit()
+    server.close()
+    check exited
+    check code == 0
 
   test "missing pages and unknown jobs return HTTP 404":
     for path in ["/missing", "/missing/nested/path", "/jobs/missing", "/jobs/missing/edit"]:
