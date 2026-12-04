@@ -1,0 +1,19 @@
+# Metronome Web accounts (std/parsecfg format)
+#
+# Copy this file to `auth.cfg` (`chmod 600 auth.cfg`), then set
+# `[auth] file = "auth.cfg"` in `metronome.cfg` or `METRONOME_AUTH_FILE=auth.cfg`.
+#
+# Generate a salted scrypt password hash for each account:
+#   ./build/metronome_web --hash-password
+
+[alice]
+role = "admin"
+password_hash = "<replace-with-scrypt-hash-from-hash-password>"
+
+[bob]
+role = "operator"
+password_hash = "<replace-with-scrypt-hash-from-hash-password>"
+
+[carol]
+role = "viewer"
+password_hash = "<replace-with-scrypt-hash-from-hash-password>"

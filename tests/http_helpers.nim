@@ -29,10 +29,33 @@ proc request*(app: Prologue; verb: HttpMethod; path: string;
   app.runOnce(initMockingRequest(verb, requestHeaders, url,
     cookies = jar, formParams = form, queryParams = query))
 
+proc cookiePairs*(ctx: Context): string =
+  var pairs: seq[string]
+  if ctx.response.headers.getTables().hasKey("set-cookie"):
+    for raw in ctx.response.headers.getTables()["set-cookie"]:
+      pairs.add(raw.split(';')[0])
+  pairs.join("; ")
+
 proc browser*(app: Prologue; headers: openArray[(string, string)] = [];
     path = "/new"): tuple[cookie, token: string] =
   let page = app.request(HttpGet, path, headers = headers)
   doAssert page.response.code == Http200, $page.response.code & ": " & page.response.body
   result.token = page.csrfToken()
-  result.cookie = page.response.headers.getTables()["set-cookie"][0].split(';')[0]
+  result.cookie = cookiePairs(page)
   doAssert page.response.body.contains("value=\"" & result.token & "\"")
+
+proc signIn*(app: Prologue; username, password: string;
+    headers: openArray[(string, string)] = [];
+    nextPath = ""): tuple[cookie, token: string; ctx: Context] =
+  let loginPath = if nextPath.len > 0: "/login?next=" & encodeUrl(nextPath) else: "/login"
+  let page = app.request(HttpGet, loginPath, headers = headers)
+  doAssert page.response.code == Http200, $page.response.code & ": " & page.response.body
+  var fields = @[("username", username), ("password", password)]
+  if nextPath.len > 0:
+    fields.add(("next", nextPath))
+  let resp = app.request(HttpPost, "/login", cookiePairs(page), page.csrfToken(),
+    fields = fields, headers = headers)
+  result.ctx = resp
+  if resp.response.code == Http303:
+    result.cookie = cookiePairs(resp)
+    result.token = resp.csrfToken()

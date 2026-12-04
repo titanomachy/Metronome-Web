@@ -24,6 +24,9 @@ proc icon(name: string; className = "material-symbols-outlined"): VNode =
   buildHtml(span(class = className)):
     text name
 
+proc csrfField(csrf: string): VNode =
+  buildHtml(input(`type` = "hidden", name = CsrfFieldName, value = csrf))
+
 proc statusDot(className = "dot dot-running"): VNode =
   buildHtml(span(class = className))
 
@@ -109,7 +112,7 @@ proc serverIdentity*(): VNode =
       text "Server PID " & $getCurrentProcessId()
 
 proc topbar(title: string; showSearch = true; searchForm = "";
-    searchValue = ""): VNode =
+    searchValue = ""; user = ""; role = admin; csrf = ""): VNode =
   result = buildHtml(header(class = "topbar")):
     tdiv(class = "topbar-title"):
       h2:
@@ -125,6 +128,19 @@ proc topbar(title: string; showSearch = true; searchForm = "";
             input(`type` = "search", name = "q", placeholder = "Search jobs or logs...",
               `hx-get` = "/partials/activity", `hx-target` = "#activity-body",
               `hx-trigger` = "input changed delay:250ms", `hx-swap` = "outerHTML")
+      if user.len > 0:
+        tdiv(class = "account-session"):
+          span(class = "account-badge", title = user & " (" & $role & ")"):
+            strong:
+              text user
+            small:
+              text ($role).toUpperAscii()
+          form(class = "logout-form", `method` = "post", action = "/logout"):
+            csrfField(csrf)
+            button(class = "ghost-button logout-button", `type` = "submit"):
+              icon("logout")
+              span:
+                text "Sign out"
       button(class = "icon-button", `type` = "button", `aria-label` = "Notifications"):
         icon("notifications")
       serverIdentity()
@@ -159,7 +175,7 @@ proc globalFooter*(): VNode =
 
 proc document(title, active: string; content: VNode; showSearch = true;
     searchForm = ""; searchValue = ""; topbarTitle = "";
-    includeCharts = false; role = admin): string =
+    includeCharts = false; role = admin; csrf = ""; user = ""): string =
   let page = buildHtml(html(lang = "en", class = "dark")):
     head:
       meta(charset = "utf-8")
@@ -176,9 +192,92 @@ proc document(title, active: string; content: VNode; showSearch = true;
       sidebar(active, role)
       main(class = "app-main"):
         topbar(if topbarTitle.len > 0: topbarTitle else: title,
-          showSearch, searchForm, searchValue)
+          showSearch, searchForm, searchValue, user = user, role = role, csrf = csrf)
         content
         globalFooter()
+  "<!doctype html>" & $page
+
+proc loginPage*(csrf = ""; username = ""; nextPath = ""; error = "";
+    loggedOut = false): string =
+  let hasError = error.len > 0
+  let usernameInput = buildHtml(input(
+    `type` = "text",
+    id = "username",
+    name = "username",
+    value = username,
+    autocomplete = "username",
+    autocorrect = "off",
+    autocapitalize = "none",
+    spellcheck = "false",
+    enterkeyhint = "next",
+    required = ""
+  ))
+  let passwordInput = buildHtml(input(
+    `type` = "password",
+    id = "current-password",
+    name = "password",
+    autocomplete = "current-password",
+    enterkeyhint = "done",
+    required = ""
+  ))
+  if hasError:
+    discard usernameInput.setAttrs([("aria-invalid", "true"), ("aria-describedby", "login-error")])
+    discard passwordInput.setAttrs([("aria-invalid", "true"), ("aria-describedby", "login-error")])
+  let page = buildHtml(html(lang = "en", class = "dark")):
+    head:
+      meta(charset = "utf-8")
+      meta(name = "viewport", content = "width=device-width, initial-scale=1")
+      meta(name = "theme-color", content = "#0d1515")
+      title:
+        text "Sign in · Metronome"
+      link(rel = "stylesheet", href = "/app.css")
+      script(src = "/app.js", `defer` = "")
+    body(class = "login-body"):
+      main(class = "login-shell"):
+        section(class = "login-card", `aria-labelledby` = "login-heading"):
+          tdiv(class = "login-brand"):
+            tdiv(class = "brand-mark"):
+              span:
+                text "M"
+            tdiv:
+              h1(id = "login-heading"):
+                text "Sign in to Metronome"
+              p:
+                text "v" & VersionLabel & " · Precision Scheduler"
+          if hasError:
+            tdiv(class = "form-error login-notice", id = "login-error", role = "alert"):
+              icon("error")
+              span:
+                text error
+          elif loggedOut:
+            tdiv(class = "form-success login-notice", role = "status"):
+              icon("check_circle")
+              span:
+                text "You have been signed out."
+          form(class = "login-form", `method` = "post", action = "/login"):
+            csrfField(csrf)
+            if nextPath.len > 0 and nextPath != "/":
+              input(`type` = "hidden", name = "next", value = nextPath)
+            tdiv(class = "login-field"):
+              label(`for` = "username"):
+                text "Username"
+              usernameInput
+            tdiv(class = "login-field"):
+              label(`for` = "current-password"):
+                text "Password"
+              tdiv(class = "password-field"):
+                passwordInput
+                button(class = "password-toggle", `type` = "button",
+                    `data-password-toggle` = "current-password",
+                    `aria-pressed` = "false",
+                    `aria-label` = "Show password",
+                    `aria-describedby` = "toggle-password-warning"):
+                  icon("visibility")
+              span(id = "toggle-password-warning", class = "visually-hidden"):
+                text "Warning: this will display your password on the screen."
+            button(class = "primary-button login-submit", `type` = "submit"):
+              icon("login")
+              text "Sign in"
   "<!doctype html>" & $page
 
 proc summaryCard(label, value, caption, iconName, tone: string): VNode =
@@ -303,9 +402,6 @@ proc logEntries*(jobId = ""; polling = true): VNode =
       "hx-swap": "outerHTML"
     })
 
-proc csrfField(csrf: string): VNode =
-  buildHtml(input(`type` = "hidden", name = CsrfFieldName, value = csrf))
-
 proc csrfHeaders(csrf: string): string =
   $(%* {CsrfHeaderName: csrf})
 
@@ -411,14 +507,14 @@ proc dashboardContent*(csrf = ""): VNode =
       activityTable()
       logsPanel(csrf = csrf)
 
-proc dashboardPage*(csrf = ""; role = admin): string =
+proc dashboardPage*(csrf = ""; role = admin; user = ""): string =
   document("Scheduler Dashboard", "dashboard", dashboardContent(csrf),
-    includeCharts = true, role = role)
+    includeCharts = true, role = role, csrf = csrf, user = user)
 
-proc logsPage*(csrf = ""; role = admin; terminalOutput = ""): string =
+proc logsPage*(csrf = ""; role = admin; terminalOutput = ""; user = ""): string =
   let body = buildHtml(tdiv(class = "page-canvas logs-page")):
     logsPanel(csrf = csrf, terminalOutput = terminalOutput)
-  document("Runtime Logs", "logs", body, false, role = role)
+  document("Runtime Logs", "logs", body, false, role = role, csrf = csrf, user = user)
 
 proc jobKindName(kind: JobKind): string =
   case kind
@@ -651,11 +747,11 @@ proc jobsInventory*(query = ""; statusFilter = "all"; kindFilter = "all";
               text "Next"
 
 proc jobsPage*(query = ""; statusFilter = "all"; kindFilter = "all";
-    page = 1; csrf = ""; role = admin): string =
+    page = 1; csrf = ""; role = admin; user = ""): string =
   document("Jobs Inventory", "jobs",
     jobsInventory(query, statusFilter, kindFilter, page, csrf, role),
     searchForm = "jobs-filter-form", searchValue = query,
-    topbarTitle = "Scheduler Dashboard", role = role)
+    topbarTitle = "Scheduler Dashboard", role = role, csrf = csrf, user = user)
 
 proc actionButton(label, iconName, action, jobId, className: string; confirm = ""): VNode =
   result = buildHtml(button(class = className, `type` = "button")):
@@ -780,7 +876,7 @@ proc metricCard(iconName, label, value, tone: string): VNode =
       strong:
         text value
 
-proc jobPage*(job: Job; csrf = ""; role = admin): string =
+proc jobPage*(job: Job; csrf = ""; role = admin; user = ""): string =
   let totals = runTotals(job.id)
   let successRate = if totals.total == 0: 100.0 else: 100.0 * float(totals.total - totals.failed) / float(totals.total)
   let body = buildHtml(tdiv(class = "page-canvas detail-page")):
@@ -807,9 +903,9 @@ proc jobPage*(job: Job; csrf = ""; role = admin): string =
       metricCard("error", "FAILURES", $totals.failed, "metric-red")
       metricCard("history", "TOTAL RUNS", $totals.total, "")
     logsPanel(job.id)
-  document(job.id, "jobs", body, false, role = role)
+  document(job.id, "jobs", body, false, role = role, csrf = csrf, user = user)
 
-proc notFoundPage*(message: string; role = admin): string =
+proc notFoundPage*(message: string; role = admin; csrf = ""; user = ""): string =
   let body = buildHtml(tdiv(class = "page-canvas centered-state")):
     icon("search_off", "material-symbols-outlined giant-icon")
     h1:
@@ -818,7 +914,7 @@ proc notFoundPage*(message: string; role = admin): string =
       text message
     a(class = "primary-button", href = "/"):
       text "Return to dashboard"
-  document("Not found", "", body, false, role = role)
+  document("Not found", "", body, false, role = role, csrf = csrf, user = user)
 
 proc schedulerOption(value, label, iconName: string; checked = false): VNode =
   result = buildHtml(label(class = "scheduler-option")):
@@ -980,7 +1076,8 @@ proc jobPreview*(name, schedulerType, minute, hour, dom, month, dow: string;
       oneShotValue, oneShotTimezone, executionCommand, workingDirectory))
 
 proc jobEditorPage(job: Job; isEditing: bool; error = ""; csrf = "";
-    submitted: Table[string, string] = default(Table[string, string])): string =
+    submitted: Table[string, string] = default(Table[string, string]);
+    user = ""): string =
   let
     pageTitle = if isEditing: "Edit " & job.id else: "Create New Execution Job"
     restarting = isEditing and runtimeState(job) == jsStopped
@@ -1259,22 +1356,24 @@ proc jobEditorPage(job: Job; isEditing: bool; error = ""; csrf = "";
         span(`data-copy-label` = "", role = "status", `aria-live` = "polite"):
           text "Copy DSL Snippet"
   disableInactiveScheduleControls(body)
-  document(pageTitle, "jobs", body, false)
+  document(pageTitle, "jobs", body, false, csrf = csrf, user = user)
 
-proc newJobPage*(error = ""; csrf = ""): string =
-  jobEditorPage(Job(kind: jkCron, intervalSeconds: 60, asyncEnabled: true), false, error, csrf)
+proc newJobPage*(error = ""; csrf = ""; user = ""): string =
+  jobEditorPage(Job(kind: jkCron, intervalSeconds: 60, asyncEnabled: true), false, error, csrf, user = user)
 
 proc newJobPage*(job: Job; error = ""; csrf = "";
-    submitted: Table[string, string] = default(Table[string, string])): string =
+    submitted: Table[string, string] = default(Table[string, string]);
+    user = ""): string =
   ## Render an editor, optionally retaining raw schedule fields after HTTP 400.
-  jobEditorPage(job, false, error, csrf, submitted)
+  jobEditorPage(job, false, error, csrf, submitted, user = user)
 
 proc editJobPage*(job: Job; error = ""; csrf = "";
-    submitted: Table[string, string] = default(Table[string, string])): string =
+    submitted: Table[string, string] = default(Table[string, string]);
+    user = ""): string =
   ## Render a saved job or an invalid submission without discarding editor input.
-  jobEditorPage(job, true, error, csrf, submitted)
+  jobEditorPage(job, true, error, csrf, submitted, user = user)
 
-proc deleteJobPage*(id, csrf: string): string =
+proc deleteJobPage*(id, csrf: string; user = ""): string =
   let body = buildHtml(tdiv(class = "page-canvas centered-state")):
     h1:
       text "Delete " & id & "?"
@@ -1287,7 +1386,7 @@ proc deleteJobPage*(id, csrf: string): string =
         text "Cancel"
       button(class = "control-button control-stop", `type` = "submit"):
         text "Delete job"
-  document("Delete " & id, "jobs", body, false)
+  document("Delete " & id, "jobs", body, false, csrf = csrf, user = user)
 
 proc playgroundResult*(jobs: seq[Job] = @[]; error = ""): VNode =
   result = buildHtml(tdiv(class = "visualizer-content", id = "playground-result",
@@ -1307,7 +1406,7 @@ proc playgroundResult*(jobs: seq[Job] = @[]; error = ""): VNode =
             text job.expression
 
 proc playgroundPage*(csrf = ""; code = PlaygroundCode; jobs: seq[Job] = @[];
-    error = ""): string =
+    error = ""; user = ""): string =
   let body = buildHtml(tdiv(class = "playground-layout")):
     form(class = "editor-pane", id = "playground-form", `method` = "post",
         action = "/playground/deploy", `hx-post` = "/playground/deploy",
@@ -1329,7 +1428,7 @@ proc playgroundPage*(csrf = ""; code = PlaygroundCode; jobs: seq[Job] = @[];
       button(class = "primary-button deploy-all", `type` = "submit", form = "playground-form"):
         icon("play_arrow")
         text "Deploy All Jobs"
-  document("Scheduler Playground", "playground", body, false)
+  document("Scheduler Playground", "playground", body, false, csrf = csrf, user = user)
 
 proc hostOption(value, labelText, selected: string): VNode =
   if value.toLowerAscii() == selected.toLowerAscii():
@@ -1349,7 +1448,8 @@ proc configSummaryItem(labelText, valueText: string): VNode =
 proc configPage*(activeCfg, formCfg: AppConfig; targetPath: string;
     fileExistsOnDisk: bool; csrf = ""; role = admin; error = "";
     saved = false;
-    submitted: Table[string, string] = default(Table[string, string])): string =
+    submitted: Table[string, string] = default(Table[string, string]);
+    user = ""): string =
   let hostVal = submitted.getOrDefault("host", formCfg.host)
   let portVal = submitted.getOrDefault("port", $int(formCfg.port))
   let dbPathVal = submitted.getOrDefault("db_path", formCfg.dbPath)
@@ -1505,7 +1605,7 @@ proc configPage*(activeCfg, formCfg: AppConfig; targetPath: string;
                 autocomplete = "off",
                 placeholder = "Leave empty for loopback-only admin access")
               small:
-                text "Path to an existing JSON account file (equivalent to METRONOME_AUTH_FILE)."
+                text "Path to an existing .cfg account file (see auth.cfg.example; equivalent to METRONOME_AUTH_FILE)."
           tdiv(class = "form-actions"):
             button(class = "primary-button deploy-button", `type` = "submit"):
               icon("save")
@@ -1537,4 +1637,4 @@ proc configPage*(activeCfg, formCfg: AppConfig; targetPath: string;
         icon("content_copy")
         span(`data-copy-label` = "", role = "status", `aria-live` = "polite"):
           text "Copy Config File"
-  document("Configuration", "configuration", body, showSearch = false, role = role)
+  document("Configuration", "configuration", body, showSearch = false, role = role, csrf = csrf, user = user)

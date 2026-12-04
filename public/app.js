@@ -319,6 +319,21 @@
       control.addEventListener('change', () => control.form?.requestSubmit());
     });
 
+    document.querySelectorAll('[data-password-toggle]').forEach((button) => {
+      if (button.dataset.passwordToggleReady) return;
+      const input = document.getElementById(button.dataset.passwordToggle);
+      if (!input) return;
+      button.dataset.passwordToggleReady = 'true';
+      button.addEventListener('click', () => {
+        const revealed = input.type === 'text';
+        input.type = revealed ? 'password' : 'text';
+        button.setAttribute('aria-pressed', revealed ? 'false' : 'true');
+        button.setAttribute('aria-label', revealed ? 'Show password' : 'Hide password');
+        const iconEl = button.querySelector('.material-symbols-outlined');
+        if (iconEl) iconEl.textContent = revealed ? 'visibility' : 'visibility_off';
+      });
+    });
+
     initializeSystemLoadChart();
   };
 

@@ -25,6 +25,7 @@ type
     historyRows*: int
     authFile*: string
     showHelp*: bool
+    hashPassword*: bool
 
   CliOverrides = object
     configPath: Option[string]
@@ -34,6 +35,7 @@ type
     dbPath: Option[string]
     authFile: Option[string]
     showHelp: bool
+    hashPassword: bool
 
 var
   currentConfig {.threadvar.}: AppConfig
@@ -70,8 +72,9 @@ Options:
   -H, --host=<address>     Bind address (127.0.0.1 or localhost)
   -p, --port=<1..65535>    HTTP listen port (default: 8080)
       --db=<path>          SQLite database file path (default: metronome.db)
-      --auth-file=<path>   Path to JSON account configuration file
+      --auth-file=<path>   Path to .cfg account configuration file
       --debug[=true|false] Enable Prologue debug mode
+      --hash-password      Generate a salted scrypt password hash for auth.cfg and exit
   -h, --help               Show this help message and exit
 
 Precedence:
@@ -147,6 +150,8 @@ proc parseCli(args: seq[string]): CliOverrides =
       case tok.key
       of "h", "help":
         result.showHelp = true
+      of "hash-password":
+        result.hashPassword = true
       of "c", "config":
         result.configPath = some(takeRequiredValue("--config", tok.val))
       of "H", "host":
@@ -244,7 +249,8 @@ proc defaultAppConfig*(): AppConfig =
     historyDays: DefaultHistoryDays,
     historyRows: DefaultHistoryRows,
     authFile: "",
-    showHelp: false
+    showHelp: false,
+    hashPassword: false
   )
 
 proc applyEnv(cfg: var AppConfig) =
@@ -357,6 +363,9 @@ proc loadAppConfig*(args: seq[string] = @[];
   let cli = parseCli(args)
   if cli.showHelp:
     result.showHelp = true
+    return
+  if cli.hashPassword:
+    result.hashPassword = true
     return
 
   var explicitPath = ""

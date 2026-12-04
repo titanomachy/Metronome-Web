@@ -1,9 +1,8 @@
-import std/[base64, net, os, strutils, unittest]
-import nimcrypto/sha2
+import std/[net, os, strutils, unittest]
 import prologue
 import prologue/mocking
 
-import ../src/[config, database, metronome_web, security]
+import ../src/[access, config, database, metronome_web]
 import http_helpers
 
 const
@@ -69,7 +68,7 @@ history_days = 14
 history_rows = 2500
 
 [auth]
-file = "/tmp/accounts.json"
+file = "/tmp/accounts.cfg"
 """)
     defer:
       if fileExists(path): removeFile(path)
@@ -82,7 +81,7 @@ file = "/tmp/accounts.json"
     check cfg.dbPath == "/tmp/custom-metronome.db"
     check cfg.historyDays == 14
     check cfg.historyRows == 2500
-    check cfg.authFile == "/tmp/accounts.json"
+    check cfg.authFile == "/tmp/accounts.cfg"
 
   test "precedence is CLI > environment > config file > defaults":
     let path = tempCfgPath("precedence")
@@ -143,11 +142,15 @@ history_rows = 500
     check cfg.configPath == ""
     check cfg.port == Port(8080)
 
-  test "help flag returns immediately without reading missing config":
+  test "help and hash-password flags return immediately without reading missing config":
     let cfg = loadAppConfig(@["--help", "--config=/nonexistent/metronome.cfg"], defaultFile = "")
     check cfg.showHelp
     check usageText().contains("--port")
     check usageText().contains("--config")
+    check usageText().contains("--hash-password")
+    let hashCfg = loadAppConfig(@["--hash-password", "--config=/nonexistent/metronome.cfg"],
+      defaultFile = "")
+    check hashCfg.hashPassword
 
   test "rejects missing explicit config file":
     expect IOError:
@@ -310,10 +313,9 @@ history_rows = 50
 
   test "viewer role can read /config without leaking auth path and cannot POST":
     let cfgPath = tempCfgPath("rbac")
-    let authPath = "/tmp/metronome-web-cfg-auth-" & $getCurrentProcessId() & ".json"
-    let viewerToken = repeat('a', 64)
-    let viewerDigest = ($sha256.digest(viewerToken)).toLowerAscii()
-    writeFile(authPath, """{"alice":{"role":"viewer","tokenSha256":"""" & viewerDigest & """"}}""")
+    let authPath = "/tmp/metronome-web-cfg-auth-" & $getCurrentProcessId() & ".cfg"
+    let viewerHash = hashPassword("viewer-secret-pass", logN = 14)
+    writeFile(authPath, "[alice]\nrole = \"viewer\"\npassword_hash = \"" & viewerHash & "\"\n")
     defer:
       closeDatabase()
       if fileExists(cfgPath): removeFile(cfgPath)
@@ -327,17 +329,18 @@ history_rows = 50
     let app = newDashboardApp(cfg, installShutdownHook = false)
     app.middlewares.insert(mockingMiddleware(), 0)
 
-    let authHeader = [("Authorization", "Basic " & encode("alice:" & viewerToken))]
-    let page = app.request(HttpGet, "/config", headers = authHeader)
+    let viewerSession = app.signIn("alice", "viewer-secret-pass")
+    require viewerSession.ctx.response.code == Http303
+    let page = app.request(HttpGet, "/config", viewerSession.cookie)
     check page.response.code == Http200
     check page.response.body.contains("Administrator role is required")
+    check page.response.body.contains("action=\"/logout\"")
+    check page.response.body.contains("alice")
     check not page.response.body.contains("id=\"config-form\"")
     check not page.response.body.contains(authPath.extractFilename())
 
-    let cookie = page.response.headers.getTables()["set-cookie"][0].split(';')[0]
-    let denied = app.request(HttpPost, "/config", cookie, page.csrfToken(),
+    let denied = app.request(HttpPost, "/config", viewerSession.cookie, viewerSession.token,
       fields = [("host", "127.0.0.1"), ("port", "8091"), ("db_path", ":memory:"),
-        ("history_days", "7"), ("history_rows", "10000"), ("auth_file", "")],
-      headers = authHeader)
+        ("history_days", "7"), ("history_rows", "10000"), ("auth_file", "")])
     check denied.response.code == Http403
     check not fileExists(cfgPath)

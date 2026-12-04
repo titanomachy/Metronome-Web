@@ -2,6 +2,7 @@
 /build/
 /metronome_web
 /metronome.cfg
+/auth.cfg
 /metronome.db
 /metronome.db-shm
 /metronome.db-wal

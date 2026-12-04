@@ -4,9 +4,10 @@
 
 ### RBAC, job deletion, Playground/terminal, live telemetry, and offline assets
 
-- Add optional HTTP Basic authentication (`METRONOME_AUTH_FILE`) with SHA-256
-  64-hex-character access tokens, `viewer`/`operator`/`admin` roles,
-  loopback-only bind enforcement, and strict `Host`/HTTPS proxy validation.
+- Add optional password login (`/login` and `POST /logout`) via `METRONOME_AUTH_FILE`
+  (`auth.cfg`, `std/parsecfg`) with salted scrypt password hashes (`--hash-password`),
+  revokable `HttpOnly` session cookies, login rate limiting, `viewer`/`operator`/`admin`
+  roles, loopback-only bind enforcement, and strict `Host`/HTTPS proxy validation.
 - Implement atomic job deletion with confirmation, history cascade, and
   race-safe cancellation of in-flight commands.
 - Replace the Playground demo hook with a bounded Metronome DSL parser and

@@ -1,10 +1,9 @@
-import std/[asyncdispatch, base64, json, net, options, os, sequtils, strtabs,
+import std/[asyncdispatch, net, options, os, sequtils, strtabs,
   strutils, tempfiles, times, unittest, uri, xmltree]
 import pkg/htmlparser
 import prologue
 import prologue/mocking
 import metronome except newSettings
-import nimcrypto/sha2
 
 import ../src/[access, database, metronome_web, models, runtime, security, ui]
 import http_helpers
@@ -14,17 +13,29 @@ const
   Origin = "http://127.0.0.1:8080"
   Mutations = ["/jobs", "/jobs/tick", "/jobs/tick/action?action=pause",
     "/playground/deploy", "/jobs/tick/delete", "/terminal"]
+  ReaderPass = "reader-correct-horse-1"
+  RunnerPass = "runner-correct-horse-2"
+  ManagerPass = "manager-correct-horse-3"
 
-proc authorization(name: string; key: char): (string, string) =
-  ("Authorization", "Basic " & encode(name & ":" & repeat(key, 64)))
+let
+  TestAuthContent = [
+    "[reader]",
+    "role = \"viewer\"",
+    "password_hash = \"" & hashPassword(ReaderPass, logN = 14) & "\"",
+    "",
+    "[runner]",
+    "role = \"operator\"",
+    "password_hash = \"" & hashPassword(RunnerPass, logN = 14) & "\"",
+    "",
+    "[manager]",
+    "role = \"admin\"",
+    "password_hash = \"" & hashPassword(ManagerPass, logN = 14) & "\"",
+    ""
+  ].join("\n")
 
 proc securedApp(): Prologue =
-  let (file, path) = createTempFile("metronome-auth-test-", ".json")
-  var accounts = newJObject()
-  for (name, role, key) in [("reader", "viewer", 'a'), ("runner", "operator", 'b'),
-      ("manager", "admin", 'c')]:
-    accounts[name] = %* {"role": role, "tokenSha256": $sha256.digest(repeat(key, 64))}
-  file.write($accounts)
+  let (file, path) = createTempFile("metronome-auth-test-", ".cfg")
+  file.write(TestAuthContent)
   file.close()
   let previousPath = getEnv("METRONOME_AUTH_FILE")
   putEnv("METRONOME_AUTH_FILE", path)
@@ -333,9 +344,12 @@ suite "Dashboard CSRF policy on production routes":
 
   test "TLS proxy origin checks require preserved Host and HTTPS protocol":
     let proxy = securedApp()
-    let tls = [authorization("manager", 'c'), ("Host", "scheduler.example"),
-      ("X-Forwarded-Proto", "https")]
-    let proxySession = proxy.browser(tls)
+    let tls = [("Host", "scheduler.example"), ("X-Forwarded-Proto", "https")]
+    let proxySession = proxy.signIn("manager", ManagerPass, headers = tls)
+    require proxySession.ctx.response.code == Http303
+    let cookies = proxySession.ctx.response.headers.getTables()["set-cookie"]
+    check cookies.anyIt(it.startsWith(AuthSessionName & "=") and it.contains("; HttpOnly") and
+      it.contains("; SameSite=Lax") and it.contains("; Secure"))
     check proxy.request(HttpPost, Mutations[2], proxySession.cookie, proxySession.token,
       headers = @tls & @[("Origin", "https://scheduler.example")]).response.code == Http200
     check proxy.request(HttpPost, Mutations[2], proxySession.cookie, proxySession.token,
@@ -350,8 +364,8 @@ suite "Dashboard CSRF policy on production routes":
       discard resumeJob("tick")
 
   test "GET recovers a malformed cookie and HTTPS sessions carry Secure":
-    let response = securedApp().request(HttpGet, "/new", CsrfSessionName & "=invalid",
-      headers = [authorization("manager", 'c'), ("X-Forwarded-Proto", "https")])
+    let response = securedApp().request(HttpGet, "/login", CsrfSessionName & "=invalid",
+      headers = [("X-Forwarded-Proto", "https")])
     check response.response.code == Http200
     check response.csrfToken().len == 64
     let cookie = response.response.headers.getTables()["set-cookie"][0]
@@ -401,52 +415,177 @@ suite "Dashboard CSRF policy on production routes":
       check response.response.headers.getTables()["location"][0].endsWith("page=1")
       discard resumeJob("tick")
 
+  test "scrypt password hashing uses unique salts and verifies in constant time":
+    let first = hashPassword("correct-horse-battery-staple")
+    let second = hashPassword("correct-horse-battery-staple")
+    check first.startsWith("$scrypt$ln=15,r=8,p=1$")
+    check first != second
+    check verifyPassword("correct-horse-battery-staple", first)
+    check verifyPassword("correct-horse-battery-staple", second)
+    check not verifyPassword("wrong-password", first)
+    check not verifyPassword("", first)
+
+  test "login page, session rotation, safe redirects, logout revocation, and rate limiting":
+    let secured = securedApp()
+    # Unauthenticated GET redirects to /login, preserving safe relative paths.
+    let homeRedirect = secured.request(HttpGet, "/")
+    check homeRedirect.response.code == Http303
+    check homeRedirect.response.headers["location"] == @["/login"]
+    check homeRedirect.response.headers["cache-control"] == @["no-store"]
+
+    let deepRedirect = secured.request(HttpGet, "/jobs/tick?tab=runs")
+    check deepRedirect.response.code == Http303
+    check deepRedirect.response.headers["location"] == @["/login?next=%2Fjobs%2Ftick%3Ftab%3Druns"]
+
+    # Unauthenticated HTMX requests receive 401 with HX-Redirect instead of inline HTML.
+    let htmxDenied = secured.request(HttpGet, "/partials/activity",
+      headers = [("HX-Request", "true")])
+    check htmxDenied.response.code == Http401
+    check htmxDenied.response.headers["hx-redirect"] == @["/login"]
+
+    # Unauthenticated API and POST requests receive 401.
+    check secured.request(HttpGet, "/api/system-load").response.code == Http401
+    check secured.request(HttpPost, "/logout").response.code == Http401
+
+    # Static assets required to style /login bypass auth redirect/401 (staticFileResponse
+    # writes directly to a live socket, so verify middleware pass-through on a mock route).
+    let (assetAuthFile, assetAuthPath) = createTempFile("metronome-asset-auth-", ".cfg")
+    assetAuthFile.write(TestAuthContent)
+    assetAuthFile.close()
+    defer: removeFile(assetAuthPath)
+    var assetApp = newApp(settings = prologue.newSettings(address = "127.0.0.1"))
+    assetApp.use(mockingMiddleware(), accessControl("127.0.0.1", some(assetAuthPath)))
+    let cssHandler: HandlerAsync = proc(ctx: Context) {.async, gcsafe.} =
+      resp "body{}"
+    assetApp.addRoute("/app.css", cssHandler, HttpGet)
+    check assetApp.request(HttpGet, "/app.css").response.code == Http200
+    check assetApp.request(HttpGet, "/app.css",
+      headers = [("Host", "scheduler.example")]).response.code == Http403
+
+    # GET /login renders accessible autofill attributes and CSRF token; open redirects fall back to /.
+    let loginGet = secured.request(HttpGet, "/login?next=https://evil.example/phish")
+    check loginGet.response.code == Http200
+    check loginGet.response.body.contains("autocomplete=\"username\"")
+    check loginGet.response.body.contains("autocomplete=\"current-password\"")
+    check loginGet.response.body.contains("data-password-toggle=\"current-password\"")
+    check not loginGet.response.body.contains("evil.example")
+    let preLoginCookie = cookiePairs(loginGet)
+    let preLoginCsrf = loginGet.csrfToken()
+
+    # POST /login enforces CSRF protection.
+    check secured.request(HttpPost, "/login", preLoginCookie,
+      fields = [("username", "manager"), ("password", ManagerPass)]).response.code == Http403
+
+    # Wrong password returns 401, preserves username, and never echoes password.
+    let badLogin = secured.request(HttpPost, "/login", preLoginCookie, preLoginCsrf,
+      fields = [("username", "manager"), ("password", "wrong-secret-xyz")])
+    check badLogin.response.code == Http401
+    check badLogin.response.body.contains("Invalid username or password.")
+    check badLogin.response.body.contains("value=\"manager\"")
+    check not badLogin.response.body.contains("wrong-secret-xyz")
+    check badLogin.response.headers["cache-control"] == @["no-store"]
+    check badLogin.response.headers["referrer-policy"] == @["same-origin"]
+
+    # Valid login sets HttpOnly auth cookie, rotates CSRF token, and redirects to safe next path.
+    let okLogin = secured.request(HttpPost, "/login", preLoginCookie, preLoginCsrf,
+      fields = [("username", "manager"), ("password", ManagerPass), ("next", "/jobs/tick")])
+    check okLogin.response.code == Http303
+    check okLogin.response.headers["location"] == @["/jobs/tick"]
+    check okLogin.csrfToken().len == 64
+    check okLogin.csrfToken() != preLoginCsrf
+    let authCookies = cookiePairs(okLogin)
+    check authCookies.contains(AuthSessionName & "=")
+    check authCookies.contains(CsrfSessionName & "=")
+
+    # Authenticated page shows user identity and Sign out button.
+    let authedHome = secured.request(HttpGet, "/", authCookies)
+    check authedHome.response.code == Http200
+    check authedHome.response.body.contains("manager")
+    check authedHome.response.body.contains("action=\"/logout\"")
+
+    # Visiting /login while signed in redirects straight to /.
+    let alreadySignedIn = secured.request(HttpGet, "/login", authCookies)
+    check alreadySignedIn.response.code == Http303
+    check alreadySignedIn.response.headers["location"] == @["/"]
+
+    # POST /logout requires CSRF; valid logout clears cookie and revokes server-side session.
+    check secured.request(HttpPost, "/logout", authCookies).response.code == Http403
+    let logoutResp = secured.request(HttpPost, "/logout", authCookies, okLogin.csrfToken())
+    check logoutResp.response.code == Http303
+    check logoutResp.response.headers["location"] == @["/login?logged_out=1"]
+    check logoutResp.response.headers.getTables()["set-cookie"].anyIt(
+      it.startsWith(AuthSessionName & "=") and it.contains("Max-Age=0"))
+
+    # Replaying the old auth cookie after logout is rejected immediately.
+    let afterLogout = secured.request(HttpGet, "/", authCookies)
+    check afterLogout.response.code == Http303
+    check afterLogout.response.headers["location"] == @["/login"]
+
+    # Signed-out banner renders on /login?logged_out=1.
+    let loggedOutPage = secured.request(HttpGet, "/login?logged_out=1")
+    check loggedOutPage.response.code == Http200
+    check loggedOutPage.response.body.contains("You have been signed out.")
+
+    # Loopback unauthenticated app hides logout button and redirects /login to /.
+    check not app.request(HttpGet, "/").response.body.contains("action=\"/logout\"")
+    check app.request(HttpGet, "/login").response.code == Http303
+
+    # Repeated failed logins trigger HTTP 429 rate limiting.
+    let rateApp = securedApp()
+    let ratePage = rateApp.request(HttpGet, "/login")
+    let rateCookie = cookiePairs(ratePage)
+    let rateToken = ratePage.csrfToken()
+    for _ in 1..10:
+      let attempt = rateApp.request(HttpPost, "/login", rateCookie, rateToken,
+        fields = [("username", "reader"), ("password", "bad")])
+      check attempt.response.code == Http401
+    let limited = rateApp.request(HttpPost, "/login", rateCookie, rateToken,
+      fields = [("username", "reader"), ("password", ReaderPass)])
+    check limited.response.code == Http429
+    check limited.response.headers["retry-after"] == @["60"]
+
   test "authenticated roles restrict job management and terminal actions":
     let secured = securedApp()
-    let anonymous = secured.request(HttpGet, "/")
-    check anonymous.response.code == Http401
-    check anonymous.response.headers["www-authenticate"][0].startsWith("Basic ")
-    check secured.request(HttpGet, "/", headers =
-      [authorization("manager", 'b')]).response.code == Http401
-    let read = [authorization("reader", 'a')]
-    let operate = [authorization("runner", 'b')]
-    let manage = [authorization("manager", 'c')]
-    let readerSession = secured.browser(read, "/logs")
-    let operatorSession = secured.browser(operate, "/logs")
-    let adminSession = secured.browser(manage)
+    let readerSession = secured.signIn("reader", ReaderPass)
+    let operatorSession = secured.signIn("runner", RunnerPass)
+    let adminSession = secured.signIn("manager", ManagerPass)
+    require readerSession.ctx.response.code == Http303
+    require operatorSession.ctx.response.code == Http303
+    require adminSession.ctx.response.code == Http303
     for path in ["/new", "/playground", "/jobs/tick/edit", "/jobs/tick/delete"]:
-      check secured.request(HttpGet, path, headers = operate).response.code == Http403
-    check secured.request(HttpGet, "/jobs/tick", headers = read).response.code == Http200
-    check not secured.request(HttpGet, "/jobs/tick", headers = read).response.body.contains("job-controls")
-    let viewerInventory = secured.request(HttpGet, "/jobs", headers = read)
+      check secured.request(HttpGet, path, operatorSession.cookie).response.code == Http403
+    check secured.request(HttpGet, "/jobs/tick", readerSession.cookie).response.code == Http200
+    check not secured.request(HttpGet, "/jobs/tick", readerSession.cookie).response.body.contains("job-controls")
+    let viewerInventory = secured.request(HttpGet, "/jobs", readerSession.cookie)
     check viewerInventory.response.code == Http200
     check not viewerInventory.response.body.contains("inventory-actions-heading")
     check not viewerInventory.response.body.contains("inventory-actions")
     for path in ["/jobs", "/jobs/tick", "/playground/deploy", "/jobs/tick/delete"]:
       check secured.request(HttpPost, path, operatorSession.cookie,
-        operatorSession.token, headers = operate).response.code == Http403
+        operatorSession.token).response.code == Http403
     check secured.request(HttpPost, Mutations[2], readerSession.cookie,
-      readerSession.token, headers = read).response.code == Http403
+      readerSession.token).response.code == Http403
     check secured.request(HttpPost, "/terminal", readerSession.cookie,
-      readerSession.token, fields = [("command", "resume tick")],
-      headers = read).response.code == Http403
+      readerSession.token, fields = [("command", "resume tick")]).response.code == Http403
     check secured.request(HttpPost, "/terminal", readerSession.cookie,
-      readerSession.token, fields = [("command", "status tick")],
-      headers = read).response.code == Http200
+      readerSession.token, fields = [("command", "status tick")]).response.code == Http200
     check secured.request(HttpPost, Mutations[2], operatorSession.cookie,
-      operatorSession.token, headers = operate).response.code == Http200
+      operatorSession.token).response.code == Http200
     check secured.request(HttpPost, "/jobs/tick/delete", adminSession.cookie,
-      adminSession.token, fields = [("confirm", "tick")], headers = manage).response.code == Http303
+      adminSession.token, fields = [("confirm", "tick")]).response.code == Http303
 
   test "remote hosts require both configured credentials and HTTPS":
     let remote = [("Host", "scheduler.example")]
     check app.request(HttpGet, "/", headers = remote).response.code == Http403
     check app.request(HttpGet, "/", headers = @remote &
       @[("X-Forwarded-Proto", "https")]).response.code == Http403
-    check securedApp().request(HttpGet, "/", headers = @remote &
-      @[authorization("manager", 'c')]).response.code == Http403
+    let secured = securedApp()
+    check secured.request(HttpGet, "/", headers = remote).response.code == Http403
+    check secured.request(HttpGet, "/login", headers = remote).response.code == Http403
+    check secured.request(HttpGet, "/login", headers = @remote &
+      @[("X-Forwarded-Proto", "https")]).response.code == Http200
 
-  test "access control rejects non-loopback binds, malformed hosts, and bad credentials":
+  test "access control rejects non-loopback binds, malformed hosts, and bad cookies":
     for badHost in ["0.0.0.0", "192.168.1.10", ""]:
       expect ValueError:
         discard accessControl(badHost)
@@ -457,28 +596,23 @@ suite "Dashboard CSRF policy on production routes":
       check localResp.response.code == Http403
       check localResp.response.headers["cache-control"] == @["no-store"]
       check localResp.response.headers["referrer-policy"] == @["same-origin"]
-      let tlsResp = secured.request(HttpGet, "/", headers = [
-        ("Host", badHost), ("X-Forwarded-Proto", "https"),
-        authorization("manager", 'c')])
+      let tlsResp = secured.request(HttpGet, "/login", headers = [
+        ("Host", badHost), ("X-Forwarded-Proto", "https")])
       check tlsResp.response.code == Http403
     # Missing Host or duplicate Host/X-Forwarded-Proto headers fail closed even under HTTPS.
-    let noHostHeaders = newHttpHeaders({
-      "X-Forwarded-Proto": "https",
-      "Authorization": authorization("manager", 'c')[1]
-    })
-    check secured.runOnce(initMockingRequest(HttpGet, noHostHeaders, parseUri("/"))).response.code == Http403
-    check secured.request(HttpGet, "/", headers = [
+    let noHostHeaders = newHttpHeaders({"X-Forwarded-Proto": "https"})
+    check secured.runOnce(initMockingRequest(HttpGet, noHostHeaders, parseUri("/login"))).response.code == Http403
+    check secured.request(HttpGet, "/login", headers = [
       ("Host", "scheduler.example"), ("Host", "scheduler.example"),
-      ("X-Forwarded-Proto", "https"), authorization("manager", 'c')]).response.code == Http403
-    check secured.request(HttpGet, "/", headers = [
+      ("X-Forwarded-Proto", "https")]).response.code == Http403
+    check secured.request(HttpGet, "/login", headers = [
       ("Host", "scheduler.example"), ("X-Forwarded-Proto", "https"),
-      ("X-Forwarded-Proto", "http"), authorization("manager", 'c')]).response.code == Http403
-    # Unknown users and non-64-hex tokens return 401 with security headers.
-    for header in [authorization("nobody", 'a'),
-        ("Authorization", "Basic " & encode("manager:short-token")),
-        ("Authorization", "Basic " & encode("manager:" & repeat('z', 64)))]:
-      let denied = secured.request(HttpGet, "/", headers = [header])
-      check denied.response.code == Http401
+      ("X-Forwarded-Proto", "http")]).response.code == Http403
+    # Forged or malformed session cookies cannot bypass authentication.
+    for badCookie in [AuthSessionName & "=forged", AuthSessionName & "=" & repeat('a', 64)]:
+      let denied = secured.request(HttpGet, "/", badCookie)
+      check denied.response.code == Http303
+      check denied.response.headers["location"] == @["/login"]
       check denied.response.headers["cache-control"] == @["no-store"]
       check denied.response.headers["referrer-policy"] == @["same-origin"]
 
@@ -487,18 +621,28 @@ suite "Dashboard CSRF policy on production routes":
     defer:
       if previousPath.len > 0: putEnv("METRONOME_AUTH_FILE", previousPath)
       else: delEnv("METRONOME_AUTH_FILE")
-    let validDigest = $sha256.digest(repeat('a', 64))
+    let validHash = hashPassword("valid-pass-123", logN = 14)
     for payload in [
-      "{}",
-      "[]",
-      $(%* {"bad user": {"role": "admin", "tokenSha256": validDigest}}),
-      $(%* {"alice": {"role": "admin", "tokenSha256": "tooshort"}}),
-      $(%* {"alice": {"role": "admin", "tokenSha256": repeat('g', 64)}}),
-      $(%* {"alice": {"role": "ADMIN", "tokenSha256": validDigest}}),
-      $(%* {"alice": {"role": "superuser", "tokenSha256": validDigest}}),
-      $(%* {"alice": {"role": 123, "tokenSha256": validDigest}})
+      "",
+      "# only a comment\n",
+      "role = \"admin\"\n",
+      "[bad user]\nrole = \"admin\"\npassword_hash = \"" & validHash & "\"\n",
+      "[alice]\nrole = \"admin\"\npassword_hash = \"not-a-scrypt-hash\"\n",
+      "[alice]\nrole = \"admin\"\npassword_hash = \"$scrypt$ln=10,r=8,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"\n",
+      "[alice]\nrole = \"admin\"\npassword_hash = \"$scrypt$ln=15,r=8,p=1$short$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"\n",
+      "[alice]\nrole = \"ADMIN\"\npassword_hash = \"" & validHash & "\"\n",
+      "[alice]\nrole = \"superuser\"\npassword_hash = \"" & validHash & "\"\n",
+      "[alice]\nrole = 123\npassword_hash = \"" & validHash & "\"\n",
+      "[alice]\npassword_hash = \"" & validHash & "\"\n",
+      "[alice]\nrole = \"admin\"\n",
+      "[alice]\nrole = \"admin\"\npassword_hash = \"" & validHash & "\"\nextra = \"x\"\n",
+      "[alice]\nrole = \"admin\"\npassword_hash = \"" & validHash & "\"\n" &
+        "[alice]\nrole = \"viewer\"\npassword_hash = \"" & validHash & "\"\n",
+      "[alice]\nrole = \"admin\"\nrole = \"viewer\"\npassword_hash = \"" & validHash & "\"\n",
+      "[alice]\nrole = \"admin\"\ntoken_sha256 = \"" & repeat('a', 64) & "\"\n",
+      "{\"alice\": {\"role\": \"admin\", \"password_hash\": \"" & validHash & "\"}}"
     ]:
-      let (file, path) = createTempFile("metronome-bad-auth-", ".json")
+      let (file, path) = createTempFile("metronome-bad-auth-", ".cfg")
       file.write(payload)
       file.close()
       putEnv("METRONOME_AUTH_FILE", path)
@@ -507,6 +651,10 @@ suite "Dashboard CSRF policy on production routes":
           discard accessControl("127.0.0.1")
       finally:
         removeFile(path)
+    # The shipped example file uses placeholder hashes and must fail closed.
+    putEnv("METRONOME_AUTH_FILE", "auth.cfg.example")
+    expect ValueError:
+      discard accessControl("127.0.0.1")
 
   test "all mutation pages render tokens and keep them out of preview URLs":
     for path in ["/new", "/jobs/tick/edit", "/jobs", "/jobs/tick", "/playground", "/jobs/tick/delete", "/logs"]:

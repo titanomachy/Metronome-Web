@@ -424,6 +424,50 @@
   .visualizer-card h3 { @apply text-lg font-semibold text-cyan; }
   .visualizer-card p { @apply mt-1 font-mono text-sm text-muted; }
   .deploy-all { @apply mt-auto w-full py-4 text-base; }
+
+  .visually-hidden {
+    position: absolute;
+    clip-path: inset(50%);
+    overflow: hidden;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    padding: 0;
+    border: 0;
+    white-space: nowrap;
+  }
+
+  .account-session { @apply flex items-center gap-2 border-l border-border pl-3 sm:gap-3 sm:pl-4; }
+  .account-badge { @apply hidden flex-col text-right sm:flex; }
+  .account-badge strong { @apply max-w-28 truncate text-xs text-white; }
+  .account-badge small { @apply font-mono text-[10px] tracking-wider text-cyan; }
+  .logout-form { @apply m-0; }
+  .logout-button { @apply min-h-9 px-3 py-1.5 text-[11px]; }
+  .logout-button .material-symbols-outlined { @apply text-base; }
+
+  .login-body { @apply min-h-screen bg-background; }
+  .login-shell { @apply flex min-h-screen items-start justify-center px-4 py-10 sm:items-center sm:py-16; }
+  .login-card { @apply w-full max-w-md space-y-6 rounded-lg border border-border bg-surface-container p-6 sm:p-8; }
+  .login-brand { @apply flex items-center gap-3.5 border-b border-border pb-5; }
+  .login-brand h1 { @apply m-0 text-xl font-bold tracking-tight text-white; }
+  .login-brand p { @apply m-0 mt-0.5 font-mono text-[10px] uppercase tracking-[0.16em] text-muted; }
+  .login-notice { @apply flex items-center gap-2.5 text-sm; }
+  .login-notice .material-symbols-outlined { @apply shrink-0 text-lg; }
+  .login-form { @apply space-y-5; }
+  .login-field { @apply flex flex-col gap-2; }
+  .login-field > label { @apply font-mono text-[11px] font-bold uppercase tracking-wider text-[#dce4e4]; }
+  .login-field input {
+    @apply min-h-12 w-full rounded-sm border border-border bg-terminal px-4 py-3 text-white placeholder:text-muted focus:border-cyan focus:ring-0;
+    font-size: max(1rem, 1em);
+  }
+  .login-field input:user-invalid { @apply border-red; }
+  .password-field { @apply relative flex items-center; }
+  .password-field input { @apply pr-14; }
+  .password-toggle {
+    @apply absolute right-1 flex size-11 items-center justify-center rounded-sm border-0 bg-transparent text-muted transition-colors hover:text-cyan;
+  }
+  .password-toggle .material-symbols-outlined { @apply text-xl; }
+  .login-submit { @apply min-h-12 w-full py-3.5 text-sm; }
 }
 
 @keyframes softPulse { 0%, 100% { opacity: 1; } 50% { opacity: .55; } }

@@ -1,10 +1,10 @@
 # Metronome Web
 
-![Metronome Web example application](./assets/screenshot-metronome-dashboard.png)
+![Metronome Web dashboard](./assets/screenshot-metronome-dashboard.png)
 
-![Metronome Web example application](./assets/screenshot-metronome-jobs.png)
+![Metronome Web jobs inventory](./assets/screenshot-metronome-jobs.png)
 
-A functional example scheduler dashboard for [Metronome](https://github.com/titanomachy/Metronome).
+A web scheduler dashboard for [Metronome](https://github.com/titanomachy/Metronome).
 
 Jobs can run a program or shell command on their scheduled fire time or through
 the **Trigger Now** action. Configure the command and, optionally, its working
@@ -65,7 +65,7 @@ nimble testBrowser # verify real HTMX and browser interactions in Chromium
 
 Metronome Web supports a `std/parsecfg` configuration file (`metronome.cfg`), environment variables, and command-line flags. You can also view the active configuration and edit/save `metronome.cfg` from the **Configuration** sidebar item (`/config`; saving requires the `admin` role and takes effect on restart). Settings are resolved in this precedence order (highest to lowest):
 
-1. **CLI flags**: `--config`, `--host`, `--port`, `--db`, `--auth-file`, `--debug`, `--help`
+1. **CLI flags**: `--config`, `--host`, `--port`, `--db`, `--auth-file`, `--debug`, `--hash-password`, `--help`
 2. **Environment variables**
 3. **Configuration file**: `./metronome.cfg` (loaded automatically if present, or set via `--config` / `METRONOME_CONFIG`)
 4. **Built-in defaults**
@@ -102,7 +102,7 @@ Environment variables:
 - `METRONOME_DB` — SQLite path, default `metronome.db`
 - `METRONOME_HISTORY_DAYS` — maximum history age for runs and logs, default `7`
 - `METRONOME_HISTORY_ROWS` — global row limit per history table, default `10000`
-- `METRONOME_AUTH_FILE` — path to the optional account configuration JSON
+- `METRONOME_AUTH_FILE` — path to the optional `.cfg` account configuration file (see [auth.cfg.example](auth.cfg.example))
 - `PROLOGUE_DEBUG` — set to `true` for Prologue debug mode
 
 The Prologue standard async backend is selected in `config.nims` so request handlers and Metronome share one async dispatcher. This keeps live scheduler introspection and lifecycle actions consistent.
@@ -194,30 +194,50 @@ checks described in the [OWASP CSRF guidance](https://cheatsheetseries.owasp.org
 
 ### User accounts and remote access
 
-Set `METRONOME_AUTH_FILE` to a JSON file with an entry per user. Generate a
-separate 64-character access token for each account with `openssl rand -hex 32`.
-Compute its SHA-256 digest from the token text with no trailing newline
-(`printf '%s' "$token" | sha256sum`). Store the digest in the file and give the
-original token to the user. It is the password in the browser's HTTP Basic
-prompt. Restart the server after changing the account file.
+Copy [auth.cfg.example](auth.cfg.example) to `auth.cfg` (`chmod 600 auth.cfg`)
+and point `[auth] file = "auth.cfg"` in `metronome.cfg` (or
+`METRONOME_AUTH_FILE=auth.cfg` / `--auth-file=auth.cfg`) at it. Generate a
+salted scrypt password hash (`N=32768, r=8, p=1`, 16-byte random salt) for each
+account with the built-in CLI helper:
 
-```json
-{
-  "alice": {"role": "admin", "tokenSha256": "<64 hex digits>"},
-  "bob": {"role": "operator", "tokenSha256": "<64 hex digits>"},
-  "carol": {"role": "viewer", "tokenSha256": "<64 hex digits>"}
-}
+```bash
+./build/metronome_web --hash-password
 ```
+
+Store the generated `$scrypt$...` hash in `auth.cfg` and restart the server:
+
+```ini
+[alice]
+role = "admin"
+password_hash = "$scrypt$ln=15,r=8,p=1$<salt>$<hash>"
+
+[bob]
+role = "operator"
+password_hash = "$scrypt$ln=15,r=8,p=1$<salt>$<hash>"
+
+[carol]
+role = "viewer"
+password_hash = "$scrypt$ln=15,r=8,p=1$<salt>$<hash>"
+```
+
+When accounts are configured, unauthenticated browser requests redirect to
+`/login`. Signing in verifies the password in constant time (with per-user and
+global brute-force rate limiting), issues an `HttpOnly`, `SameSite=Lax`
+server-side session cookie (`Secure` over HTTPS), and rotates the CSRF token.
+Use the **Sign out** button in the top bar (`POST /logout`) to revoke the
+session immediately on the server; server restarts also invalidate active
+sessions.
 
 Viewers can read jobs, telemetry, and logs. Operators can also pause, resume,
 stop, and trigger existing jobs. Admins can create, edit, delete, and deploy jobs
-from the Playground. CSRF protection applies to authenticated actions.
+from the Playground. CSRF protection applies to all authenticated actions,
+including `/login` and `/logout`.
 
 For remote access, point a TLS reverse proxy at the loopback HTTP listener.
-Preserve the public `Host`, forward `Authorization`, and overwrite
-`X-Forwarded-Proto` with `https` on TLS requests. Use HTTPS for clients because
-HTTP Basic sends the token in every authenticated request. Direct localhost
-access works without accounts when the auth file is unset. [HTTP Basic specification](https://www.rfc-editor.org/rfc/rfc7617)
+Preserve the public `Host` and overwrite `X-Forwarded-Proto` with `https` on
+TLS requests. Always use HTTPS for remote clients so login credentials and
+session cookies are encrypted in transit. Direct localhost access works without
+accounts when the auth file is unset.
 
 Inter, JetBrains Mono, and Material Symbols Outlined are served as local WOFF2
 assets. The bundled Material Symbols font uses the dashboard's fixed outlined

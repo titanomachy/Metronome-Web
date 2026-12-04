@@ -1,4 +1,5 @@
 import std/[asyncdispatch, json, net, options, os, strtabs, strutils, tables]
+import std/terminal as term
 
 import prologue
 import prologue/middlewares/staticfile
@@ -26,10 +27,10 @@ proc queryParam(ctx: Context; name: string; fallback = ""): string =
   ctx.request.queryParams.getOrDefault(name, fallback)
 
 proc home(ctx: Context) {.async, gcsafe.} =
-  resp htmlResponse(dashboardPage(ctx.csrfToken(), ctx.requestRole()))
+  resp htmlResponse(dashboardPage(ctx.csrfToken(), ctx.requestRole(), ctx.requestUser()))
 
 proc logsOverview(ctx: Context) {.async, gcsafe.} =
-  resp htmlResponse(logsPage(ctx.csrfToken(), ctx.requestRole()))
+  resp htmlResponse(logsPage(ctx.csrfToken(), ctx.requestRole(), user = ctx.requestUser()))
 
 proc systemLoadApi(ctx: Context) {.async, gcsafe.} =
   let history = recentSystemLoad(6)
@@ -60,17 +61,18 @@ proc inventoryFilters(ctx: Context): tuple[query, status, kind: string; page: in
 proc jobsOverview(ctx: Context) {.async, gcsafe.} =
   let filters = ctx.inventoryFilters()
   resp htmlResponse(jobsPage(filters.query, filters.status, filters.kind,
-    filters.page, ctx.csrfToken(), ctx.requestRole()))
+    filters.page, ctx.csrfToken(), ctx.requestRole(), ctx.requestUser()))
 
 proc jobDetail(ctx: Context) {.async, gcsafe.} =
   let id = ctx.getPathParams("id", "")
   if not jobExists(id):
-    resp htmlResponse(notFoundPage("No job named '" & id & "' is registered.", ctx.requestRole()), Http404)
+    resp htmlResponse(notFoundPage("No job named '" & id & "' is registered.",
+      ctx.requestRole(), ctx.csrfToken(), ctx.requestUser()), Http404)
   else:
-    resp htmlResponse(jobPage(getJob(id), ctx.csrfToken(), ctx.requestRole()))
+    resp htmlResponse(jobPage(getJob(id), ctx.csrfToken(), ctx.requestRole(), ctx.requestUser()))
 
 proc newJob(ctx: Context) {.async, gcsafe.} =
-  resp htmlResponse(newJobPage(csrf = ctx.csrfToken()))
+  resp htmlResponse(newJobPage(csrf = ctx.csrfToken(), user = ctx.requestUser()))
 
 proc intervalFromForm(ctx: Context): tuple[value, unit: string; seconds: int] =
   # Only an absent modern field falls back to the legacy seconds parameter.
@@ -156,7 +158,7 @@ proc createJob(ctx: Context) {.async, gcsafe.} =
 
   if error.len > 0:
     resp htmlResponse(newJobPage(job, error, ctx.csrfToken(),
-      ctx.submittedEditorFields()), Http400)
+      ctx.submittedEditorFields(), ctx.requestUser()), Http400)
   else:
     insertJob(job)
     registerJob(job, startImmediately = true)
@@ -166,14 +168,16 @@ proc createJob(ctx: Context) {.async, gcsafe.} =
 proc editJob(ctx: Context) {.async, gcsafe.} =
   let id = ctx.getPathParams("id", "")
   if not jobExists(id):
-    resp htmlResponse(notFoundPage("No job named '" & id & "' is registered.", ctx.requestRole()), Http404)
+    resp htmlResponse(notFoundPage("No job named '" & id & "' is registered.",
+      ctx.requestRole(), ctx.csrfToken(), ctx.requestUser()), Http404)
   else:
-    resp htmlResponse(editJobPage(getJob(id), csrf = ctx.csrfToken()))
+    resp htmlResponse(editJobPage(getJob(id), csrf = ctx.csrfToken(), user = ctx.requestUser()))
 
 proc saveJobChanges(ctx: Context) {.async, gcsafe.} =
   let id = ctx.getPathParams("id", "")
   if not jobExists(id):
-    resp htmlResponse(notFoundPage("No job named '" & id & "' is registered.", ctx.requestRole()), Http404)
+    resp htmlResponse(notFoundPage("No job named '" & id & "' is registered.",
+      ctx.requestRole(), ctx.csrfToken(), ctx.requestUser()), Http404)
     return
 
   let existing = getJob(id)
@@ -189,7 +193,7 @@ proc saveJobChanges(ctx: Context) {.async, gcsafe.} =
 
   if error.len > 0:
     resp htmlResponse(editJobPage(job, error, ctx.csrfToken(),
-      ctx.submittedEditorFields()), Http400)
+      ctx.submittedEditorFields(), ctx.requestUser()), Http400)
   else:
     # Stopping is permanent for a beater, so saving explicitly creates a new
     # running revision. One-shots must pass the future-date check above first.
@@ -266,7 +270,7 @@ proc previewPartial(ctx: Context) {.async, gcsafe.} =
   ))
 
 proc playgroundView(ctx: Context) {.async, gcsafe.} =
-  resp htmlResponse(playgroundPage(ctx.csrfToken()))
+  resp htmlResponse(playgroundPage(ctx.csrfToken(), user = ctx.requestUser()))
 
 proc configView(ctx: Context) {.async, gcsafe.} =
   let activeCfg = activeAppConfig()
@@ -282,7 +286,8 @@ proc configView(ctx: Context) {.async, gcsafe.} =
       error = "Could not parse " & targetPath & ": " & exc.msg
   let saved = error.len == 0 and ctx.queryParam("saved", "") == "1"
   resp htmlResponse(configPage(activeCfg, formCfg, targetPath, hasFile,
-    ctx.csrfToken(), ctx.requestRole(), error = error, saved = saved))
+    ctx.csrfToken(), ctx.requestRole(), error = error, saved = saved,
+    user = ctx.requestUser()))
 
 proc saveConfig(ctx: Context) {.async, gcsafe.} =
   let activeCfg = activeAppConfig()
@@ -343,7 +348,8 @@ proc saveConfig(ctx: Context) {.async, gcsafe.} =
 
   if error.len > 0:
     resp htmlResponse(configPage(activeCfg, candidate, targetPath, hasFile,
-      ctx.csrfToken(), ctx.requestRole(), error = error, submitted = submitted),
+      ctx.csrfToken(), ctx.requestRole(), error = error, submitted = submitted,
+      user = ctx.requestUser()),
       Http400)
   else:
     addLog("", "info", "Server configuration saved to '" & targetPath & "'.")
@@ -354,7 +360,8 @@ proc respondPlayground(ctx: Context; code: string; status: HttpCode;
   if ctx.request.getHeaderOrDefault("HX-Request") == @["true"]:
     resp htmlResponse($playgroundResult(jobs, error), status)
   else:
-    resp htmlResponse(playgroundPage(ctx.csrfToken(), code, jobs, error), status)
+    resp htmlResponse(playgroundPage(ctx.csrfToken(), code, jobs, error,
+      ctx.requestUser()), status)
 
 proc deployPlayground(ctx: Context) {.async, gcsafe.} =
   let code = ctx.getFormParams("code")
@@ -375,9 +382,10 @@ proc deployPlayground(ctx: Context) {.async, gcsafe.} =
 proc confirmDeletion(ctx: Context) {.async, gcsafe.} =
   let id = ctx.getPathParams("id")
   if jobExists(id):
-    resp htmlResponse(deleteJobPage(id, ctx.csrfToken()))
+    resp htmlResponse(deleteJobPage(id, ctx.csrfToken(), ctx.requestUser()))
   else:
-    resp htmlResponse(notFoundPage("No job named '" & id & "' is registered."), Http404)
+    resp htmlResponse(notFoundPage("No job named '" & id & "' is registered.",
+      ctx.requestRole(), ctx.csrfToken(), ctx.requestUser()), Http404)
 
 proc removeJob(ctx: Context) {.async, gcsafe.} =
   let id = ctx.getPathParams("id")
@@ -386,7 +394,8 @@ proc removeJob(ctx: Context) {.async, gcsafe.} =
   elif deleteJob(id):
     resp redirect("/jobs", Http303)
   else:
-    resp htmlResponse(notFoundPage("No job named '" & id & "' is registered."), Http404)
+    resp htmlResponse(notFoundPage("No job named '" & id & "' is registered.",
+      ctx.requestRole(), ctx.csrfToken(), ctx.requestUser()), Http404)
 
 proc terminalCommand(ctx: Context): tuple[output: string; status: HttpCode] =
   let command = ctx.getFormParams("command")
@@ -441,11 +450,61 @@ proc terminal(ctx: Context) {.async, gcsafe.} =
   if ctx.request.getHeaderOrDefault("HX-Request") == @["true"]:
     resp htmlResponse($terminalResult(output), status)
   else:
-    resp htmlResponse(logsPage(ctx.csrfToken(), ctx.requestRole(), output), status)
+    resp htmlResponse(logsPage(ctx.csrfToken(), ctx.requestRole(), output,
+      ctx.requestUser()), status)
 
 proc notFound(ctx: Context) {.async, gcsafe.} =
   resp htmlResponse(notFoundPage("The requested dashboard route does not exist.",
-    ctx.requestRole()), Http404)
+    ctx.requestRole(), ctx.csrfToken(), ctx.requestUser()), Http404)
+
+proc loginView(authMgr: AuthManager): HandlerAsync =
+  result = proc(ctx: Context) {.async, gcsafe.} =
+    let nextPath = safeNextPath(ctx.queryParam("next", "/"))
+    if not authMgr.authEnabled() or ctx.requestUser().len > 0:
+      resp redirect(nextPath, Http303)
+      return
+    let loggedOut = ctx.queryParam("logged_out", "") == "1"
+    resp htmlResponse(loginPage(csrf = ctx.csrfToken(), nextPath = nextPath,
+      loggedOut = loggedOut))
+
+proc loginSubmit(authMgr: AuthManager): HandlerAsync =
+  result = proc(ctx: Context) {.async, gcsafe.} =
+    let nextPath = safeNextPath(ctx.getFormParams("next", "/"))
+    if not authMgr.authEnabled():
+      resp redirect("/", Http303)
+      return
+    let username = ctx.getFormParams("username", "").strip()
+    let password = ctx.getFormParams("password", "")
+    var role = viewer
+    case authMgr.authenticateCredentials(username, password, role)
+    of aoOk:
+      authMgr.revokeSession(ctx.getCookie(AuthSessionName))
+      let sid = authMgr.createSession(username, role)
+      resp redirect(nextPath, Http303)
+      ctx.setAuthCookie(sid)
+      ctx.rotateCsrfToken()
+    of aoRateLimited:
+      resp htmlResponse(loginPage(
+        csrf = ctx.csrfToken(),
+        username = username,
+        nextPath = nextPath,
+        error = "Too many failed sign-in attempts. Please wait a minute and try again."
+      ), Http429)
+      ctx.response.setHeader("Retry-After", $RateLimitRetryAfter)
+    of aoInvalid:
+      resp htmlResponse(loginPage(
+        csrf = ctx.csrfToken(),
+        username = username,
+        nextPath = nextPath,
+        error = "Invalid username or password."
+      ), Http401)
+
+proc logoutSubmit(authMgr: AuthManager): HandlerAsync =
+  result = proc(ctx: Context) {.async, gcsafe.} =
+    authMgr.revokeSession(ctx.getCookie(AuthSessionName))
+    resp redirect((if authMgr.authEnabled(): "/login?logged_out=1" else: "/"), Http303)
+    ctx.clearAuthCookie()
+    ctx.rotateCsrfToken()
 
 proc acceptWhileRunning(ctx: Context) {.async, gcsafe.} =
   if terminationRequested != 0:
@@ -460,7 +519,8 @@ proc newDashboardApp*(cfg: AppConfig; installShutdownHook = true): Prologue =
   ## writes while retaining CSRF and production routing. Shutdown awaits the
   ## runtime; the caller must closeDatabase after all requests/tasks finish.
   let address = normalizedHost(cfg.host)
-  let auth = accessControl(address, some(cfg.authFile))
+  let authMgr = newAuthManager(address, some(cfg.authFile))
+  let auth = authMgr.middleware()
   setActiveConfig(cfg)
   let settings = prologue.newSettings(
     appName = "Metronome Precision",
@@ -483,6 +543,9 @@ proc newDashboardApp*(cfg: AppConfig; installShutdownHook = true): Prologue =
     app.addRoute(path, redirectTo("public" & path, mimetype = "font/woff2", charset = ""), HttpGet)
   app.addRoute("/htmx.min.js", redirectTo("node_modules/htmx.org/dist/htmx.min.js"), HttpGet)
   app.addRoute("/echarts.min.js", redirectTo("node_modules/echarts/dist/echarts.min.js"), HttpGet)
+  app.addRoute("/login", loginView(authMgr), HttpGet)
+  app.addRoute("/login", loginSubmit(authMgr), HttpPost)
+  app.addRoute("/logout", logoutSubmit(authMgr), HttpPost)
   app.addRoute("/", home, HttpGet)
   app.addRoute("/new", newJob, HttpGet, middlewares = [requireRole(admin)])
   app.addRoute("/jobs", jobsOverview, HttpGet)
@@ -547,6 +610,34 @@ proc waitForTermination(readFd: cint) {.async.} =
     done.complete()
   await done
 
+proc runHashPasswordCli() =
+  var password = ""
+  if term.isatty(stdin):
+    if not term.readPasswordFromStdin("Password: ", password):
+      stderr.writeLine("Aborted.")
+      quit(1)
+    var confirm = ""
+    if not term.readPasswordFromStdin("Confirm password: ", confirm):
+      stderr.writeLine("Aborted.")
+      quit(1)
+    if password != confirm:
+      stderr.writeLine("Error: passwords do not match.")
+      quit(1)
+  else:
+    try:
+      password = stdin.readLine().strip(leading = false, chars = {'\r', '\n'})
+    except EOFError:
+      stderr.writeLine("Error: empty password input.")
+      quit(1)
+  if password.len == 0:
+    stderr.writeLine("Error: password must not be empty.")
+    quit(1)
+  try:
+    echo hashPassword(password)
+  except CatchableError as exc:
+    stderr.writeLine("Error: " & exc.msg)
+    quit(1)
+
 proc main() {.async.} =
   let cfg =
     try:
@@ -557,6 +648,9 @@ proc main() {.async.} =
       quit(1)
   if cfg.showHelp:
     echo usageText()
+    return
+  if cfg.hashPassword:
+    runHashPasswordCli()
     return
   let app =
     try:

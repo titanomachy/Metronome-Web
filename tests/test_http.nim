@@ -415,6 +415,8 @@ scheduler schedules:
     env["HOST"] = "127.0.0.1"
     env["PORT"] = $port
     env["METRONOME_DB"] = dbFile
+    env["METRONOME_CONFIG"] = ""
+    env["METRONOME_AUTH_FILE"] = ""
     let server = startProcess(binary, env = env, options = {poStdErrToStdOut})
     var ready = false
     for _ in 0 ..< 100:

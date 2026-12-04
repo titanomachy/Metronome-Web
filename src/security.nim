@@ -9,6 +9,7 @@ const
   CsrfSessionName* = "metronome_session"
   CsrfFieldName* = "csrf_token"
   CsrfHeaderName* = "X-CSRF-Token"
+  CsrfRotateKey = "metronome.csrf_rotate"
 
 proc newCsrfToken*(): string =
   ## Generate 256 bits of OS entropy, failing closed if entropy is unavailable.
@@ -21,6 +22,10 @@ proc newCsrfToken*(): string =
 proc csrfToken*(ctx: Context): string =
   ## Read the token established by csrfProtection after cookie verification.
   ctx.ctxData.getOrDefault(CsrfFieldName)
+
+proc rotateCsrfToken*(ctx: Context) =
+  ## Request a fresh signed CSRF cookie on the outgoing response (e.g. login/logout).
+  ctx.ctxData[CsrfRotateKey] = "1"
 
 proc singleHeader(ctx: Context; name: string): string =
   let values = ctx.request.getHeaderOrDefault(name)
@@ -46,7 +51,7 @@ proc parseHostAuthority*(value: string): tuple[host: string; port: int] =
   let parts = originParts("http://" & value, false)
   (parts.host, parts.port)
 
-proc isStaticAssetPath(path: string): bool =
+proc isStaticAssetPath*(path: string): bool =
   path in ["/app.css", "/app.js", "/htmx.min.js", "/echarts.min.js"] or
     path.startsWith("/fonts/") or path.startsWith("/public/")
 
@@ -98,6 +103,9 @@ proc csrfProtection*(): HandlerAsync =
       if not (staticAsset and ctx.response.code == Http200):
         ctx.response.setHeader("Cache-Control", "no-store")
         ctx.response.setHeader("Referrer-Policy", "same-origin")
+      if ctx.ctxData.getOrDefault(CsrfRotateKey) == "1":
+        ctx.ctxData[CsrfFieldName] = newCsrfToken()
+        issueCookie = true
       if issueCookie:
         ctx.setCookie(CsrfSessionName, signer.sign(ctx.csrfToken()), path = "/",
           httpOnly = true, sameSite = SameSite.Strict, secure = ctx.request.secure())

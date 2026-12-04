@@ -17,4 +17,6 @@ history_days = 7
 history_rows = 10000
 
 [auth]
+# Copy auth.cfg.example to auth.cfg (chmod 600 auth.cfg) and set file = "auth.cfg"
+# to enable password login (/login) and session cookie authentication.
 file = ""
