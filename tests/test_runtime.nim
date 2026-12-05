@@ -1,8 +1,8 @@
-import std/[asyncdispatch, options, os, sequtils, strutils, times, unittest]
+import std/[asyncdispatch, options, os, random, sequtils, strutils, times, unittest]
 import metronome
 import nim_sqlite
 
-import ../src/[database, models, runtime, system_metrics]
+import ../src/[config, database, models, runtime, system_metrics]
 
 const TestDb = "/tmp/metronome-web-runtime-test.db"
 
@@ -45,6 +45,7 @@ suite "Metronome dashboard runtime":
     putEnv("METRONOME_DB", TestDb)
     removeTestDatabase()
     initDatabase()
+    setActiveConfig(defaultAppConfig())
     initRuntime()
 
   teardown:
@@ -115,10 +116,13 @@ suite "Metronome dashboard runtime":
     waitFor executeJob(job.id)
     let run = recentRuns(1, job.id)[0]
     check run.status == "success"
-    check run.message.len <= 16_020
+    check run.message.len <= MaxCapturedOutput + 20
     check run.message.endsWith("[output truncated]")
 
   test "execution capacity is bounded and duplicate manual triggers are rejected":
+    var cfg = defaultAppConfig()
+    cfg.maxQueueSize = 0
+    setActiveConfig(cfg)
     var pending: seq[Future[void]]
     for index in 0 ..< MaxConcurrentCommands:
       let job = commandJob("capacity-" & $index, "sleep 0.3")
@@ -135,6 +139,239 @@ suite "Metronome dashboard runtime":
     check waitFor waitUntilExecuted(restored.id)
     check recentRuns(1, restored.id)[0].status == "success"
 
+  test "bounded queue drains in FIFO order and rejects overflow":
+    var cfg = defaultAppConfig()
+    cfg.maxConcurrentCommands = 1
+    cfg.maxQueueSize = 2
+    setActiveConfig(cfg)
+    let first = commandJob("fifo-first", "sleep 0.1; printf first")
+    let second = commandJob("fifo-second", "printf second")
+    let third = commandJob("fifo-third", "printf third")
+    check triggerJob(first.id)
+    check triggerJob(second.id)
+    check triggerJob(third.id)
+    check not triggerJob("tick")
+    check schedulerStatus().occupiedSlots == 1
+    check schedulerStatus().queuedCount == 2
+    check waitFor waitUntilExecuted(third.id)
+    let runs = recentRuns(3)
+    check runs.mapIt(it.jobId) == @[third.id, second.id, first.id]
+    check schedulerStatus().queuedCount == 0
+
+  test "blocked same-job queue entries leave free slots available to other jobs":
+    var cfg = defaultAppConfig()
+    cfg.maxConcurrentCommands = 2
+    cfg.maxQueueSize = 1
+    setActiveConfig(cfg)
+    var blocked = commandJob("blocked-head", "sleep 0.1")
+    blocked.overlapPolicy = opQueue
+    updateJob(blocked)
+    check triggerJob(blocked.id)
+    check triggerJob(blocked.id)
+    let unrelated = commandJob("free-slot", "printf available")
+    check triggerJob(unrelated.id)
+    check waitFor waitUntilExecuted(unrelated.id)
+    check recentRuns(1, unrelated.id)[0].status == "success"
+
+  test "cancel_previous rejects without cancelling when no waiting capacity exists":
+    var cfg = defaultAppConfig()
+    cfg.maxQueueSize = 0
+    setActiveConfig(cfg)
+    var job = commandJob("cancel-no-queue", "sleep 0.1")
+    job.overlapPolicy = opCancelPrevious
+    updateJob(job)
+    check triggerJob(job.id)
+    check not triggerJob(job.id)
+    check waitFor waitUntilExecuted(job.id)
+    check recentRuns(10, job.id).len == 1
+    check recentRuns(1, job.id)[0].status == "success"
+
+  test "queue overlap serializes the same job and skip rejects it":
+    var job = commandJob("overlap-queue", "sleep 0.05; printf done")
+    job.overlapPolicy = opQueue
+    updateJob(job)
+    check triggerJob(job.id)
+    check triggerJob(job.id)
+    check schedulerStatus().occupiedSlots == 1
+    check schedulerStatus().queuedCount == 1
+    let skip = commandJob("overlap-skip", "sleep 0.05")
+    check triggerJob(skip.id)
+    check not triggerJob(skip.id)
+    waitFor sleepAsync(250)
+    check recentRuns(10, job.id).len == 2
+
+  test "cancel_previous reaps the old command before the replacement launches":
+    var job = commandJob("overlap-cancel", "sleep 10")
+    job.overlapPolicy = opCancelPrevious
+    updateJob(job)
+    check triggerJob(job.id)
+    waitFor sleepAsync(20)
+    job.executionCommand = "printf replacement"
+    updateJob(job)
+    check triggerJob(job.id)
+    waitFor sleepAsync(400)
+    let runs = recentRuns(2, job.id)
+    require runs.len == 2
+    check runs[0].status == "success"
+    check runs[0].stdout == "replacement"
+    check runs[1].status == "cancelled"
+
+  test "manual triggers ignore configured schedule jitter":
+    var job = commandJob("manual-no-jitter", "printf immediate")
+    job.jitterMs = MaxCommandTimeoutMs
+    updateJob(job)
+    let execution = executeJob(job.id)
+    check waitFor execution.withTimeout(500)
+    check recentRuns(1, job.id)[0].status == "success"
+
+  test "retry backoff saturates safely and scheduled jitter is bounded":
+    var job = Job(retryDelayMs: 100, maxRetries: 10, jitterMs: 20)
+    check retryWaitMs(job, 1) == 100
+    check retryWaitMs(job, 3) == 100
+    job.retryBackoff = rbExponential
+    check retryWaitMs(job, 1) == 100
+    check retryWaitMs(job, 3) == 400
+    job.retryDelayMs = MaxCommandTimeoutMs
+    check retryWaitMs(job, 10) == MaxCommandTimeoutMs
+    var rng = initRand(42)
+    var samples: seq[int]
+    for _ in 0..<100:
+      samples.add(scheduledJitterMs(job, rng))
+    check samples.allIt(it in 0..20)
+    check samples.anyIt(it > 0)
+    job.jitterMs = 0
+    check scheduledJitterMs(job, rng) == 0
+
+  test "attempts retain separate whitespace-preserving streams and exit codes":
+    var job = commandJob("retry-streams", "printf 'out\\n'; printf 'err\\n' >&2; exit 7")
+    job.maxRetries = 2
+    job.retryDelayMs = 5
+    job.retryBackoff = rbExponential
+    updateJob(job)
+    waitFor executeJob(job.id)
+    let runs = recentRuns(10, job.id)
+    check runs.mapIt(it.attempt) == @[3, 2, 1]
+    check runs.allIt(it.status == "failed" and it.exitCode == some(7))
+    check runs.allIt(it.stdout == "out\n" and it.stderr == "err\n")
+
+  test "retry chain stops after the first success":
+    let marker = "/tmp/metronome-retry-success-" & $getCurrentProcessId()
+    if fileExists(marker): removeFile(marker)
+    defer:
+      if fileExists(marker): removeFile(marker)
+    var job = commandJob("retry-success", "if test -f " & marker &
+      "; then printf recovered; else touch " & marker & "; exit 7; fi")
+    job.maxRetries = 3
+    job.retryDelayMs = 5
+    updateJob(job)
+    waitFor executeJob(job.id)
+    let runs = recentRuns(10, job.id)
+    check runs.len == 2
+    check runs[0].status == "success" and runs[0].attempt == 2
+    check runs[0].exitCode == some(0)
+    check runs[1].status == "failed" and runs[1].attempt == 1
+
+  test "schedule occurrences reach queue overlap policy while a command is active":
+    var job = commandJob("scheduled-queue", "sleep 10")
+    job.expression = "every 1 seconds"
+    job.intervalSeconds = 1
+    job.executionTimeoutMs = 10_000
+    job.overlapPolicy = opQueue
+    updateJob(job)
+    registerJob(job, startImmediately = true)
+    proc waitForQueue(): Future[bool] {.async.} =
+      for _ in 0..<150:
+        if schedulerStatus().queuedCount > 0: return true
+        await sleepAsync(20)
+    check waitFor waitForQueue()
+    check schedulerStatus().occupiedSlots == 1
+    check stopJob(job.id)
+
+  test "replacement and shutdown cancel retry waits and queued work":
+    var job = commandJob("retry-replace", "exit 7")
+    job.maxRetries = 3
+    job.retryDelayMs = 500
+    job.overlapPolicy = opQueue
+    updateJob(job)
+    registerJob(job, startImmediately = true)
+    let old = executeJob(job.id)
+    check waitFor waitUntilExecuted(job.id)
+    let queued = executeJob(job.id)
+    replaceJob(job)
+    check waitFor old.withTimeout(500)
+    check waitFor queued.withTimeout(500)
+    let fresh = executeJob(job.id)
+    waitFor sleepAsync(40)
+    let shutdownQueued = executeJob(job.id)
+    check waitFor stopRuntime().withTimeout(500)
+    check fresh.finished and shutdownQueued.finished
+    check recentRuns(20, job.id).allIt(it.attempt == 1)
+
+  test "deleting retrying and queued revisions cannot write into a reused job ID":
+    var job = commandJob("retry-delete", "exit 7")
+    job.maxRetries = 2
+    job.retryDelayMs = 500
+    job.overlapPolicy = opQueue
+    updateJob(job)
+    registerJob(job, startImmediately = true)
+    let active = executeJob(job.id)
+    check waitFor waitUntilExecuted(job.id)
+    let queued = executeJob(job.id)
+    check deleteJob(job.id)
+    insertJob(job)
+    check waitFor active.withTimeout(500)
+    check waitFor queued.withTimeout(500)
+    check recentRuns(20, job.id).len == 0
+
+  test "invalid resilience ranges are rejected before scheduling":
+    for (retries, delay, jitter) in [(-1, 0, 0), (11, 0, 0), (0, -1, 0),
+        (0, MaxCommandTimeoutMs + 1, 0), (0, 0, -1), (0, 0, MaxCommandTimeoutMs + 1)]:
+      expect ValueError:
+        validateJob(Job(kind: jkInterval, intervalSeconds: 60,
+          maxRetries: retries, retryDelayMs: delay, jitterMs: jitter))
+    expect ValueError: discard parseOverlapPolicy("unknown")
+    expect ValueError: discard parseRetryBackoff("unknown")
+
+  test "each stream is independently capped while both are drained":
+    let job = commandJob("dual-output", "head -c 100000 /dev/zero | tr '\\0' o; head -c 100000 /dev/zero | tr '\\0' e >&2")
+    waitFor executeJob(job.id)
+    let run = recentRuns(1, job.id)[0]
+    check run.status == "success"
+    check run.stdout.len == MaxCapturedOutput
+    check run.stderr.len == MaxCapturedOutput
+    check run.stdout.startsWith("oooo")
+    check run.stderr.startsWith("eeee")
+
+  test "simultaneous continuous streams cannot starve the deadline":
+    let job = commandJob("dual-continuous", "yes stdout & yes stderr >&2 & wait", 80)
+    let execution = executeJob(job.id)
+    waitFor sleepAsync(20)
+    check not execution.finished
+    check waitFor execution.withTimeout(1500)
+    let run = recentRuns(1, job.id)[0]
+    check run.status == "timeout"
+    check run.stdout.len == MaxCapturedOutput
+    check run.stderr.len == MaxCapturedOutput
+
+  test "stop cancels queued and retrying work without another attempt":
+    var job = commandJob("retry-stop", "exit 7")
+    job.maxRetries = 3
+    job.retryDelayMs = 500
+    job.overlapPolicy = opQueue
+    updateJob(job)
+    registerJob(job, startImmediately = true)
+    let first = executeJob(job.id)
+    check waitFor waitUntilExecuted(job.id)
+    let queued = executeJob(job.id)
+    check schedulerStatus().queuedCount == 1
+    check stopJob(job.id)
+    check waitFor first.withTimeout(500)
+    check waitFor queued.withTimeout(500)
+    waitFor sleepAsync(550)
+    check recentRuns(10, job.id).allIt(it.attempt == 1)
+    check schedulerStatus().occupiedSlots == 0
+    check schedulerStatus().queuedCount == 0
+
   test "continuous output cannot starve the command deadline or other timers":
     let job = commandJob("continuous-output", "yes x", 80)
     let execution = executeJob(job.id)
@@ -143,7 +380,7 @@ suite "Metronome dashboard runtime":
     check waitFor execution.withTimeout(1500)
     let run = recentRuns(1, job.id)[0]
     check run.status == "timeout"
-    check run.message.len < 16_100
+    check run.message.len < MaxCapturedOutput + 100
     check run.message.endsWith("[output truncated]")
 
   test "stopping a job cancels its command without later success":

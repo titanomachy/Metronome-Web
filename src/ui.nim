@@ -477,7 +477,12 @@ proc schedulerRuntimeCard*(): VNode =
       span:
         text "Execution slots in use"
       strong(id = "execution-slots"):
-        text &"{status.occupiedSlots} / {MaxConcurrentCommands}"
+        text &"{status.occupiedSlots} / {status.maxSlots}"
+    tdiv(class = "runtime-capacity", `data-telemetry-value` = ""):
+      span:
+        text "Queued executions"
+      strong(id = "queued-executions"):
+        text &"{status.queuedCount} / {status.maxQueue}"
     telemetryUnavailable()
 
 proc nextFireSummary(jobs: seq[Job]): tuple[value, caption: string] =
@@ -842,6 +847,18 @@ proc configCard(job: Job; role: Role): VNode =
       dd:
         text "Nonblocking child process; one run per job at a time"
       dt:
+        text "OVERLAP POLICY"
+      dd:
+        text $job.overlapPolicy
+      dt:
+        text "RETRIES"
+      dd:
+        text $job.maxRetries & " retries; " & $job.retryDelayMs & "ms " & $job.retryBackoff
+      dt:
+        text "SCHEDULE JITTER"
+      dd:
+        text "0.." & $job.jitterMs & "ms"
+      dt:
         text "PRE-RUN DELAY"
       dd:
         text $job.throttleMs & "ms"
@@ -1080,6 +1097,43 @@ proc jobPreview*(name, schedulerType, minute, hour, dom, month, dow: string;
       asyncEnabled, throttle, intervalValue, intervalUnit, timerExpression,
       oneShotValue, oneShotTimezone, executionCommand, workingDirectory))
 
+proc resilienceNumberField(name, caption, value: string; upper: int): VNode =
+  buildHtml(label(class = "field-label")):
+    span:
+      text caption
+    input(`type` = "number", name = name, value = value, min = "0", max = $upper, required = "")
+
+proc resilienceFields(job: Job; submitted: Table[string, string]): VNode =
+  buildHtml(section(class = "execution-panel")):
+    h3:
+      text "Execution resilience"
+    label(class = "field-label"):
+      span:
+        text "OVERLAP POLICY"
+      select(name = "overlap_policy"):
+        for policy in OverlapPolicy:
+          if submitted.getOrDefault("overlap_policy", $job.overlapPolicy) == $policy:
+            option(value = $policy, selected = ""): text $policy
+          else:
+            option(value = $policy): text $policy
+    resilienceNumberField("max_retries", "MAX RETRIES (AFTER FIRST ATTEMPT)",
+      submitted.getOrDefault("max_retries", $job.maxRetries), 10)
+    resilienceNumberField("retry_delay_ms", "RETRY DELAY (MS)",
+      submitted.getOrDefault("retry_delay_ms", $job.retryDelayMs), MaxCommandTimeoutMs)
+    label(class = "field-label"):
+      span:
+        text "RETRY BACKOFF"
+      select(name = "retry_backoff"):
+        for backoff in RetryBackoff:
+          if submitted.getOrDefault("retry_backoff", $job.retryBackoff) == $backoff:
+            option(value = $backoff, selected = ""): text $backoff
+          else:
+            option(value = $backoff): text $backoff
+    resilienceNumberField("jitter_ms", "SCHEDULE JITTER (MS)",
+      submitted.getOrDefault("jitter_ms", $job.jitterMs), MaxCommandTimeoutMs)
+    p(class = "schedule-help"):
+      text "Jitter delays scheduled launches only. Retries reserve the execution slot; backoff is capped at one day. Overlapping queue entries run in order after the current retry chain finishes."
+
 proc jobEditorPage(job: Job; isEditing: bool; error = ""; csrf = "";
     submitted: Table[string, string] = default(Table[string, string]);
     user = ""): string =
@@ -1313,6 +1367,7 @@ proc jobEditorPage(job: Job; isEditing: bool; error = ""; csrf = "";
               placeholder = "e.g. /srv/reporting")
             small:
               text "Leave empty to use the Metronome Web process directory. The directory must already exist on the server."
+        resilienceFields(job, submitted)
         section(class = "toggles-grid"):
           label(class = "toggle-card"):
             tdiv:
@@ -1523,6 +1578,7 @@ proc configPage*(activeCfg, formCfg: AppConfig; targetPath: string;
           configSummaryItem("DATABASE", activeCfg.dbPath)
           configSummaryItem("HISTORY RETENTION",
             $activeCfg.historyDays & " days / " & $activeCfg.historyRows & " rows")
+          configSummaryItem("EXECUTION CAPACITY", $activeCfg.maxConcurrentCommands & " slots / " & $activeCfg.maxQueueSize & " queue entries")
           configSummaryItem("AUTHENTICATION", activeAuthLabel)
           configSummaryItem("PROLOGUE DEBUG",
             if activeCfg.debug: "Enabled" else: "Disabled")
@@ -1595,6 +1651,21 @@ proc configPage*(activeCfg, formCfg: AppConfig; targetPath: string;
                   min = "1", required = "")
                 small:
                   text "Default 10000 rows per table."
+          section(class = "execution-panel"):
+            h3:
+              text "Runtime [runtime]"
+            label(class = "field-label"):
+              span: text "MAX CONCURRENT COMMANDS"
+              input(`type` = "number", name = "max_concurrent_commands",
+                value = submitted.getOrDefault("max_concurrent_commands", $formCfg.maxConcurrentCommands),
+                min = "1", max = "64", required = "")
+            label(class = "field-label"):
+              span: text "MAX QUEUE SIZE"
+              input(`type` = "number", name = "max_queue_size",
+                value = submitted.getOrDefault("max_queue_size", $formCfg.maxQueueSize),
+                min = "0", max = "1024", required = "")
+            small:
+              text "Defaults: 8 slots and 64 queue entries. Set queue size to 0 to reject waiting work. Restart to apply saved changes."
           section(class = "execution-panel"):
             tdiv(class = "schedule-panel-heading"):
               tdiv:

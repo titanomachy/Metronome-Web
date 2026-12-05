@@ -1,4 +1,5 @@
-import std/[os, strutils]
+## Job scheduling, typed resilience policies, and persisted per-attempt results.
+import std/[options, os, strutils]
 
 const
   MetronomeVersionLabel* = "0.5.2+"
@@ -19,6 +20,15 @@ type
     jsPaused = "paused"
     jsStopped = "stopped"
 
+  OverlapPolicy* = enum
+    opSkip = "skip"
+    opQueue = "queue"
+    opCancelPrevious = "cancel_previous"
+
+  RetryBackoff* = enum
+    rbFixed = "fixed"
+    rbExponential = "exponential"
+
   Job* = object
     id*: string
     kind*: JobKind
@@ -31,6 +41,11 @@ type
     executionCommand*: string
     workingDirectory*: string
     executionTimeoutMs*: int = DefaultCommandTimeoutMs
+    overlapPolicy*: OverlapPolicy
+    maxRetries*: int
+    retryDelayMs*: int = 5000
+    retryBackoff*: RetryBackoff
+    jitterMs*: int
     createdAt*: string
     updatedAt*: string
 
@@ -42,6 +57,10 @@ type
     status*: string
     durationMs*: int
     message*: string
+    exitCode*: Option[int] ## None for legacy rows or commands never launched.
+    attempt*: int = 1 ## One-based attempt within this trigger's retry chain.
+    stdout*: string
+    stderr*: string
 
   LogEntry* = object
     id*: int
@@ -56,6 +75,27 @@ type
     fiveMinutes*: float
     fifteenMinutes*: float
     cpuCount*: int
+
+proc parseOverlapPolicy*(value: string): OverlapPolicy =
+  case value
+  of "skip": opSkip
+  of "queue": opQueue
+  of "cancel_previous": opCancelPrevious
+  else: raise newException(ValueError, "Unknown overlap policy: " & value)
+
+proc parseRetryBackoff*(value: string): RetryBackoff =
+  case value
+  of "fixed": rbFixed
+  of "exponential": rbExponential
+  else: raise newException(ValueError, "Unknown retry backoff: " & value)
+
+proc resilienceConfigurationError*(job: Job): string =
+  if job.maxRetries notin 0..10:
+    return "Max retries must be between 0 and 10."
+  if job.retryDelayMs notin 0..MaxCommandTimeoutMs:
+    return "Retry delay must be between 0 and 86400000 milliseconds."
+  if job.jitterMs notin 0..MaxCommandTimeoutMs:
+    return "Schedule jitter must be between 0 and 86400000 milliseconds."
 
 proc parseJobKind*(value: string): JobKind =
   case value
@@ -84,6 +124,8 @@ proc jobIdentityError*(id: string): string =
     return "Job identity may only contain letters, numbers, hyphens, and underscores."
 
 proc executionConfigurationError*(job: Job): string =
+  let resilienceError = resilienceConfigurationError(job)
+  if resilienceError.len > 0: return resilienceError
   if job.executionTimeoutMs notin 1..MaxCommandTimeoutMs:
     return "Command timeout must be between 1 and 86400000 milliseconds."
   if job.executionCommand.len == 0:

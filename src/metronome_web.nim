@@ -91,7 +91,8 @@ proc submittedEditorFields(ctx: Context): Table[string, string] =
   # Raw editor values are presentation state only, never persisted or trusted.
   for name in ["minute", "hour", "dom", "month", "dow", "interval_value",
       "interval_unit", "run_at", "run_date", "run_time", "run_at_timezone",
-      "time_notation"]:
+      "time_notation", "overlap_policy", "max_retries", "retry_delay_ms",
+      "retry_backoff", "jitter_ms"]:
     let value = ctx.getFormParamsOption(name)
     if value.isSome:
       result[name] = value.get()
@@ -113,6 +114,15 @@ proc jobFromForm(ctx: Context; id: string; state: JobState; description: string;
     executionTimeoutMs: ctx.getFormParams("execution_timeout_ms",
       $DefaultCommandTimeoutMs).parseIntOr()
   )
+
+  try:
+    result.overlapPolicy = parseOverlapPolicy(ctx.getFormParams("overlap_policy", "skip"))
+    result.retryBackoff = parseRetryBackoff(ctx.getFormParams("retry_backoff", "fixed"))
+    result.maxRetries = ctx.getFormParams("max_retries", "0").parseInt()
+    result.retryDelayMs = ctx.getFormParams("retry_delay_ms", "5000").parseInt()
+    result.jitterMs = ctx.getFormParams("jitter_ms", "0").parseInt()
+  except ValueError as exc:
+    if error.len == 0: error = "Invalid resilience settings: " & exc.msg
 
   case result.kind
   of jkCron:
@@ -301,6 +311,8 @@ proc saveConfig(ctx: Context) {.async, gcsafe.} =
     rawDays = ctx.getFormParams("history_days", $activeCfg.historyDays).strip()
     rawRows = ctx.getFormParams("history_rows", $activeCfg.historyRows).strip()
     rawAuthFile = ctx.getFormParams("auth_file", "").strip()
+    rawSlots = ctx.getFormParams("max_concurrent_commands", $activeCfg.maxConcurrentCommands)
+    rawQueue = ctx.getFormParams("max_queue_size", $activeCfg.maxQueueSize)
   var submitted = {
     "host": rawHost,
     "port": rawPort,
@@ -308,7 +320,9 @@ proc saveConfig(ctx: Context) {.async, gcsafe.} =
     "db_path": rawDbPath,
     "history_days": rawDays,
     "history_rows": rawRows,
-    "auth_file": rawAuthFile
+    "auth_file": rawAuthFile,
+    "max_concurrent_commands": rawSlots,
+    "max_queue_size": rawQueue
   }.toTable
 
   var
@@ -342,6 +356,8 @@ proc saveConfig(ctx: Context) {.async, gcsafe.} =
 
   if error.len == 0:
     try:
+      candidate.maxConcurrentCommands = parseRuntimeLimit(rawSlots, "max_concurrent_commands")
+      candidate.maxQueueSize = parseRuntimeLimit(rawQueue, "max_queue_size")
       writeAppConfig(candidate, targetPath)
     except CatchableError as exc:
       error = exc.msg

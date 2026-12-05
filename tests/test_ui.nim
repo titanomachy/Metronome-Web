@@ -21,6 +21,21 @@ suite "Metronome dashboard UI":
   teardown:
     removeTestDatabase()
 
+  test "resilience controls preserve numeric input and show configured detail":
+    var job = getJob("tick")
+    job.overlapPolicy = opCancelPrevious
+    job.maxRetries = 2
+    job.retryBackoff = rbExponential
+    job.retryDelayMs = 50
+    job.jitterMs = 30
+    let page = parseHtml(editJobPage(job, submitted = {"max_retries": "invalid"}.toTable))
+    check page.findAll("input").anyIt(it.attr("name") == "max_retries" and it.attr("value") == "invalid")
+    check page.findAll("option").anyIt(it.attr("value") == "cancel_previous" and it.attrs.hasKey("selected"))
+    let detail = parseHtml(jobPage(job)).innerText
+    check detail.contains("cancel_previous")
+    check detail.contains("2 retries; 50ms exponential")
+    check detail.contains("0..30ms")
+
   test "detail hides activity search and editor breadcrumbs return to inventory":
     let detail = parseHtml(jobPage(getJob("tick")))
     check not detail.findAll("input").anyIt(it.attr("type") == "search")

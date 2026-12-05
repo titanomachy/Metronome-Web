@@ -7,7 +7,7 @@ import posix
 import prologue
 import prologue/mocking
 
-import ../src/[database, metronome_web, models, playground, runtime, security, ui]
+import ../src/[config, database, metronome_web, models, playground, runtime, security, ui]
 import http_helpers
 
 const JobFields = [("name", "http-job"), ("scheduler_type", "interval"),
@@ -122,6 +122,57 @@ suite "Production HTTP routes and handlers":
     let detail = app.request(HttpGet, response.response.headers["location"][0], session.cookie)
     check detail.response.code == Http200
     check parseHtml(detail.response.body).innerText.contains(job.executionCommand)
+
+  test "resilience fields create, render, edit, and reject invalid input without writes":
+    let fields = @JobFields & @[("overlap_policy", "queue"), ("max_retries", "3"),
+      ("retry_delay_ms", "20"), ("retry_backoff", "exponential"), ("jitter_ms", "40")]
+    let created = app.request(HttpPost, "/jobs", session.cookie, session.token, fields = fields)
+    require created.response.code == Http303
+    let job = getJob("http-job")
+    check job.overlapPolicy == opQueue
+    check job.maxRetries == 3
+    check job.retryDelayMs == 20
+    check job.retryBackoff == rbExponential
+    check job.jitterMs == 40
+    let edit = app.request(HttpGet, "/jobs/http-job/edit", session.cookie).response.body
+    check edit.contains("name=\"jitter_ms\" value=\"40\"")
+    check edit.contains("value=\"exponential\" selected")
+    let detail = app.request(HttpGet, "/jobs/http-job", session.cookie).response.body
+    check detail.contains("3 retries; 20ms exponential")
+    let edited = app.request(HttpPost, "/jobs/http-job", session.cookie, session.token,
+      fields = @JobFields & @[("overlap_policy", "cancel_previous"), ("max_retries", "1")])
+    require edited.response.code == Http303
+    check getJob("http-job").overlapPolicy == opCancelPrevious
+    check getJob("http-job").maxRetries == 1
+    for (key, bad) in [("overlap_policy", "unknown"), ("retry_backoff", "unknown"),
+        ("max_retries", "11"), ("retry_delay_ms", "-1"), ("jitter_ms", "86400001"),
+        ("max_retries", ""), ("retry_delay_ms", "999999999999999999999")]:
+      let rejected = app.request(HttpPost, "/jobs/http-job", session.cookie, session.token,
+        fields = @JobFields & @[(key, bad)])
+      check rejected.response.code == Http400
+      check getJob("http-job").overlapPolicy == opCancelPrevious
+      check getJob("http-job").maxRetries == 1
+
+  test "HTTP triggers queue, report counts, and reject queue overflow":
+    var cfg = activeAppConfig()
+    cfg.maxConcurrentCommands = 1
+    cfg.maxQueueSize = 1
+    setActiveConfig(cfg)
+    defer: setActiveConfig(defaultAppConfig())
+    var job = getJob("tick")
+    job.overlapPolicy = opQueue
+    job.throttleMs = 60_000
+    updateJob(job)
+    let path = "/jobs/tick/action?action=trigger"
+    check app.request(HttpPost, path, session.cookie, session.token).response.code == Http200
+    check app.request(HttpPost, path, session.cookie, session.token).response.code == Http200
+    check app.request(HttpPost, path, session.cookie, session.token).response.code == Http409
+    let fragment = app.request(HttpGet, "/partials/scheduler-runtime", session.cookie).response.body
+    check elementById(fragment, "execution-slots").innerText == "1 / 1"
+    check elementById(fragment, "queued-executions").innerText == "1 / 1"
+    check stopJob(job.id)
+    waitFor stopRuntime()
+    check schedulerStatus().queuedCount == 0
 
   test "all schedule types create jobs using the same editor endpoint":
     let future = (now().utc + initDuration(days = 2)).format(OneShotDateTimeFormat)

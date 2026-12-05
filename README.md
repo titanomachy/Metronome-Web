@@ -116,20 +116,49 @@ starts when the child process launches. On timeout, the runtime sends SIGTERM
 to the command's process group, waits 200ms, then sends SIGKILL and reaps the
 shell. Run history records `timeout` and any captured output.
 
-The runtime uses nonblocking pipes with four execution slots and one active
-execution per job, including pending delays. Busy manual triggers return HTTP
-409; excess scheduled launches are skipped with a warning in the logs. stdin
-is closed, and combined stdout/stderr is limited to 16000 bytes while remaining
-output is drained. Commands must remain in their process group for descendant
-cleanup to apply.
+The runtime uses nonblocking pipes with **8 execution slots** and a **64-entry
+FIFO queue** by default. Configure `[runtime]` in `metronome.cfg` (or use
+`METRONOME_MAX_CONCURRENT_COMMANDS` / `METRONOME_MAX_QUEUE_SIZE` and
+`--max-concurrent-commands` / `--max-queue-size`). Precedence is CLI > environment
+> file > defaults. Slots accept `1..64`; queue size accepts `0..1024`, with `0`
+disabling waiting. The `/config` editor saves these settings for the next restart.
+
+Each job's editor exposes these execution settings:
+
+| Setting | Default | Behavior |
+| --- | --- | --- |
+| Overlap policy | `skip` | Reject overlapping triggers for this job |
+| `queue` policy | Optional | Serialize triggers after the active retry chain |
+| `cancel_previous` policy | Optional | Cancel prior active/queued work, then run the newest trigger after reaping |
+| Max retries | `0` | `0..10` additional attempts after failure, timeout, or launch error |
+| Retry delay | `5000` ms | `0..86400000`; fixed or exponential (doubling), capped at one day |
+| Schedule jitter | `0` ms | Random `0..86400000` ms maximum delay; scheduled launches only |
+
+Different jobs also queue when all slots are occupied. FIFO ordering applies to
+eligible entries; a job waiting behind its own active command does not block
+other jobs from free slots. Pre-run, jitter, and retry waits reserve a slot,
+and a retry chain finishes before the next queued execution of that job starts.
+A full queue rejects manual triggers with HTTP 409 and logs skipped scheduled
+launches. `cancel_previous` requires admission capacity before cancelling old
+work; when waiting is disabled or full, it may also return HTTP 409.
+
+stdin is closed. **stdout and stderr each retain up to 16 KiB**, including
+newlines and trailing whitespace; excess output is drained without blocking.
+Every attempt records its one-based `attempt`, optional `exitCode`, streams,
+status, and duration. Legacy runs have attempt 1, no exit code, and empty streams;
+their `message` remains intact. New messages retain a bounded combined summary
+and a truncation marker. SQLite migration v2 adds these fields without resetting
+existing jobs or history. Commands must remain in their process group for
+descendant cleanup to apply.
 
 **Pre-run delay** applies to scheduled and manual executions before the command
 timeout starts. **DSL preview: async callback** only changes the illustrative
 snippet; dashboard commands always use nonblocking child processes.
 
 Pause leaves active commands running. Stop, configuration replacement, and
-graceful shutdown cancel active commands and pending delays, recording
-`cancelled`. Stopped jobs reject pause/resume and manual triggers. Open the
+graceful shutdown cancel active commands, queued work, and pending delays.
+Cancelled commands and unstarted queue entries record `cancelled`; cancelling a
+retry wait preserves the last completed attempt and launches no further attempts. Stopped jobs reject pause/resume and manual triggers. Open the
 editor and choose **Save and restart** to create a running revision; one-shots
 require a future date and time. Saving a paused job keeps it paused.
 
@@ -268,7 +297,8 @@ The header shows the dashboard server's hostname and process ID. The footer
 shows the SQLite filename and the time to read from the jobs table on the
 serving connection. The scheduler runtime card shows whether the local
 scheduler is running and how many execution slots are occupied, including
-pre-run delays. These panels refresh every five seconds.
+pre-run, jitter, and retry waits, plus the current queued count and configured
+limits. These panels refresh every five seconds.
 
 Recent Job Activity uses the latest retained run for every job, so frequent runs
 from one job cannot hide another job's history. Never-run jobs show **Pending**;
@@ -431,6 +461,26 @@ header (copy `build/examples/persistence_safety` to
 889 × 328 pixels; its first and last frames have no blank flashes, clipping,
 or cursor remnants.
 
+[`examples/execution_resilience.nim`](examples/execution_resilience.nim) demonstrates
+bounded FIFO queueing, retry recovery with separate streams, and cancellation of
+a retry wait using a disposable database:
+
+```bash
+nim c --out:build/examples/execution_resilience examples/execution_resilience.nim
+./build/examples/execution_resilience
+```
+
+![Queue limits, retries, separate streams, and cancellation](assets/execution-resilience.gif)
+
+[Source recording](docs/recordings/execution-resilience.cast). Capture with
+Asciinema 3.2.1 at 80 columns × 12 rows, using the command in the recording
+header (copy `build/examples/execution_resilience` to
+`/tmp/metronome-web-resilience-demo`). Render with Agg 1.9.0,
+`--text-font-family 'DejaVu Sans Mono' --font-size 18 --line-height 1.4
+--renderer swash --theme github-dark --idle-time-limit 1 --last-frame-duration 2`.
+The verified animation has 4 frames at 889 × 328 pixels; its first and last
+frames have no blank flashes, clipping, or cursor remnants.
+
 [`examples/runtime_safety.nim`](examples/runtime_safety.nim) demonstrates
 timeouts, dispatcher responsiveness, stopped-job guards, replacement,
 cancellation, and shutdown using a temporary database:
@@ -470,8 +520,8 @@ These paths are ignored by Git; tests do not compile executables into `tests/`.
 
 | Suite | Coverage |
 | --- | --- |
-| [`test_database.nim`](tests/test_database.nim) | Versioned SQLite upgrades, integrity, rollback, retention, and restart persistence |
-| [`test_runtime.nim`](tests/test_runtime.nim) | Scheduling, timeouts, cancellation, capacity, and lifecycle |
+| [`test_database.nim`](tests/test_database.nim) | Versioned SQLite upgrades, resilience/stream round-trips, integrity, rollback, and retention |
+| [`test_runtime.nim`](tests/test_runtime.nim) | Scheduling, queue limits, overlap, retries/jitter, streams, cancellation, and lifecycle |
 | [`test_ui.nim`](tests/test_ui.nim) | Rendered status, timestamps, navigation, and form markup |
 | [`test_dsl.nim`](tests/test_dsl.nim) | Compilation of copied DSL and Playground snippets |
 | [`test_security.nim`](tests/test_security.nim) | CSRF, port configuration, editor validation, and inventory redirects |
@@ -499,7 +549,8 @@ integration while upgrading persistence to `nim_sqlite`.
 preview with async and thread callbacks, escaped literals, numeric interval
 fallbacks, and the Playground sample. These checks do not execute the snippets;
 generated sources and their isolated compiler cache stay in `build/tests/`.
-Focused HTTP regressions cover literal query encodings, batch deployment,
+Focused HTTP regressions cover resilience editing, queued triggers and telemetry,
+literal query encodings, batch deployment,
 confirmed deletion, terminal commands, and role permissions. Browser checks cover clipboard success/failure, overlapping
 clicks, icon preservation, timer presets, and real HTMX Playground submission.
 
@@ -556,13 +607,16 @@ nimble c -r --out:build/tests/test_security tests/test_security.nim
 nim doc --outdir:build/docs src/security.nim
 ```
 
-Runtime regressions cover timeouts, process-group cleanup, output limits,
-execution capacity, cancellation, lifecycle transitions, and error handlers on
-new and replaced beaters. Run them or generate the runtime API documentation:
+Runtime regressions cover queue capacity and FIFO fairness, all overlap
+policies, retry recovery and cancellation, bounded jitter/backoff, simultaneous
+stdout/stderr draining, deadlines, process-group cleanup, lifecycle transitions,
+and error handlers on new and replaced beaters. Run them or generate the runtime API documentation:
 
 ```bash
 nimble c -r --out:build/tests/test_runtime tests/test_runtime.nim
 nim doc --outdir:build/docs src/runtime.nim
+nim doc --outdir:build/docs src/models.nim
+nim doc --outdir:build/docs src/config.nim
 ```
 
 ## Attribution and license

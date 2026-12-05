@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+### Roadmap Category 02 — Execution resilience and structured output
+
+- Add validated `[runtime]` limits with defaults of 8 execution slots and 64
+  queued triggers, CLI/environment/file precedence, and restart-aware `/config`
+  editing. Zero queue size rejects work that must wait.
+- Add typed per-job `skip`, `queue`, and `cancel_previous` overlap policies,
+  scheduled jitter, and up to 10 fixed/exponential retries with backoff capped
+  at one day. Retry chains retain their slot; queue selection preserves FIFO
+  among eligible jobs without overlapping commands for the same job.
+- Route scheduled occurrences through runtime admission rather than Metronome's
+  default single-callback throttle. Admit manual triggers atomically, return
+  conflicts when full, and show occupied/queued counts and limits in live telemetry.
+- Apply non-destructive SQLite migration v2 for job resilience settings and
+  per-attempt exit codes, attempt numbers, and separate whitespace-preserving
+  stdout/stderr. Drain both POSIX pipes independently with a 16 KiB capture cap
+  per stream, preserving the bounded legacy message summary.
+- Cancel queued and retrying work on stop, replacement, deletion, and shutdown;
+  retain process-group termination/reaping and deleted-revision guards.
+- Add config, migration rollback, runtime, rendered UI, and HTTP regressions;
+  document the settings and API, and add a finite disposable-database example
+  with a reproducible Asciinema source and animated README demonstration.
+
 ### Roadmap Category 01 — Typed SQLite persistence and versioned migrations
 
 - Replace the SQLite connector with `nim_sqlite >= 0.5.1`, typed parameters and

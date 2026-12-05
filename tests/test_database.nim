@@ -20,6 +20,75 @@ suite "Metronome dashboard persistence":
   teardown:
     removeTestDatabase()
 
+  test "resilience settings and separate run streams survive restart":
+    var job = getJob("tick")
+    job.overlapPolicy = opCancelPrevious
+    job.maxRetries = 3
+    job.retryDelayMs = 42
+    job.retryBackoff = rbExponential
+    job.jitterMs = 50
+    updateJob(job)
+    addRun(Run(jobId: job.id, status: "failed", message: "summary",
+      startedAt: timestamp(), durationMs: 20, exitCode: some(7), attempt: 2,
+      stdout: "out\n\n", stderr: "err\n"))
+    initDatabase()
+    let loaded = getJob(job.id)
+    check loaded.overlapPolicy == opCancelPrevious
+    check loaded.maxRetries == 3
+    check loaded.retryDelayMs == 42
+    check loaded.retryBackoff == rbExponential
+    check loaded.jitterMs == 50
+    let run = recentRuns(1, job.id)[0]
+    check run.exitCode == some(7)
+    check run.attempt == 2
+    check run.stdout == "out\n\n"
+    check run.stderr == "err\n"
+    check run.message == "summary"
+    check latestRuns().anyIt(it.id == run.id and it.stderr == "err\n")
+
+  test "v1 databases upgrade additively and preserve legacy summaries":
+    let db = openDatabase(TestDb)
+    defer: db.close()
+    db.exec("DELETE FROM schema_migrations WHERE version = 2")
+    for (tableName, columns) in [("jobs", @["overlap_policy", "max_retries", "retry_delay_ms", "retry_backoff", "jitter_ms"]),
+        ("runs", @["exit_code", "attempt", "stdout", "stderr"])]:
+      for column in columns:
+        db.exec("ALTER TABLE " & tableName & " DROP COLUMN " & column)
+    let jobsBefore = jobStats().total
+    let messageBefore = db.value("SELECT message FROM runs ORDER BY id DESC LIMIT 1").get.fromDb(string)
+    initDatabase()
+    check jobStats().total == jobsBefore
+    let job = getJob("tick")
+    check job.overlapPolicy == opSkip
+    check job.maxRetries == 0
+    check job.retryDelayMs == 5000
+    check job.retryBackoff == rbFixed
+    check job.jitterMs == 0
+    let run = recentRuns(1)[0]
+    check run.message == messageBefore
+    check run.exitCode.isNone
+    check run.attempt == 1
+    check run.stdout == "" and run.stderr == ""
+    let applied = db.value("SELECT applied_at FROM schema_migrations WHERE version = 2").get.fromDb(string)
+    initDatabase()
+    check db.value("SELECT applied_at FROM schema_migrations WHERE version = 2").get.fromDb(string) == applied
+    check db.value("SELECT COUNT(*) FROM schema_migrations").get.fromDb(int) == 2
+
+  test "failed v2 migration rolls back columns and can retry safely":
+    let db = openDatabase(TestDb)
+    defer: db.close()
+    db.exec("DELETE FROM schema_migrations WHERE version = 2")
+    db.exec("ALTER TABLE jobs DROP COLUMN max_retries")
+    db.exec("""CREATE TRIGGER reject_v2 BEFORE INSERT ON schema_migrations
+      WHEN NEW.version = 2 BEGIN SELECT RAISE(ABORT, 'v2 rejected'); END""")
+    expect SqliteError: initDatabase()
+    check db.all("PRAGMA table_info(jobs)").allIt(it[1].fromDb(string) != "max_retries")
+    check db.value("SELECT COUNT(*) FROM jobs").get.fromDb(int) == 9
+    db.exec("DROP TRIGGER reject_v2")
+    initDatabase()
+    check getJob("tick").maxRetries == 0
+    check databaseIntegrityCheck().len == 0
+
   test "seeds the designed scheduler jobs":
     let stats = jobStats()
     check stats.total == 9
@@ -487,14 +556,14 @@ suite "Metronome dashboard persistence":
   test "baseline migration is recorded once with a UTC timestamp":
     let db = openDatabase(TestDb)
     defer: db.close()
-    let before = db.one("SELECT version, name, applied_at FROM schema_migrations").get
+    let before = db.one("SELECT version, name, applied_at FROM schema_migrations WHERE version = 1").get
     let (version, name, appliedAt) = before.unpack((int, string, string))
     check version == 1
     check name == "nim_sqlite baseline"
     check appliedAt.len == 19 and appliedAt[10] == 'T'
     initDatabase()
-    check db.value("SELECT COUNT(*) FROM schema_migrations").get.fromDb(int) == 1
-    check db.one("SELECT version, name, applied_at FROM schema_migrations").get.unpack(
+    check db.value("SELECT COUNT(*) FROM schema_migrations").get.fromDb(int) == 2
+    check db.one("SELECT version, name, applied_at FROM schema_migrations WHERE version = 1").get.unpack(
       (int, string, string)) == (version, name, appliedAt)
 
   test "integrity diagnostics and telemetry use the managed connection":
@@ -547,7 +616,7 @@ suite "Metronome dashboard persistence":
     for index, table in tables:
       check db.all("SELECT * FROM " & table & " ORDER BY rowid").mapIt(it.values) == snapshots[index]
     check db.value("SELECT sql FROM sqlite_master WHERE name = 'count_completed_run'").get == trigger
-    check db.value("SELECT version FROM schema_migrations").get.fromDb(int) == 1
+    check db.value("SELECT version FROM schema_migrations WHERE version = 1").get.fromDb(int) == 1
     let before = runTotals("tick").total
     addRun("tick", "success", "trigger after upgrade", timestamp(), 3)
     check runTotals("tick").total == before + 1
@@ -568,18 +637,18 @@ suite "Metronome dashboard persistence":
     check db.value("SELECT COUNT(*) FROM sqlite_master WHERE name = 'schema_migrations'").get.fromDb(int) == 0
     db.exec("DROP TRIGGER reject_baseline_prune")
     initDatabase()
-    check db.value("SELECT COUNT(*) FROM schema_migrations").get.fromDb(int) == 1
+    check db.value("SELECT COUNT(*) FROM schema_migrations").get.fromDb(int) == 2
     check jobStats().total == 9
     check runTotals("tick").total == 1
 
   test "a newer schema is rejected without modifying stored records":
     let db = openDatabase(TestDb)
     defer: db.close()
-    db.exec("INSERT INTO schema_migrations VALUES (2, 'future migration', ?)", timestamp())
+    db.exec("INSERT INTO schema_migrations VALUES (3, 'future migration', ?)", timestamp())
     expect ValueError:
       initDatabase()
     check databaseStatus().readLatency.isNone
-    check db.value("SELECT COUNT(*) FROM schema_migrations").get.fromDb(int) == 2
+    check db.value("SELECT COUNT(*) FROM schema_migrations").get.fromDb(int) == 3
     check db.value("SELECT COUNT(*) FROM jobs").get.fromDb(int) == 9
 
   test "a pre-created empty SQLite file receives the baseline and demos once":

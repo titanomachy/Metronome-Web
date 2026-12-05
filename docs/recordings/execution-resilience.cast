@@ -1,0 +1,8 @@
+{"version":3,"term":{"cols":80,"rows":12},"timestamp":1796435791,"command":"printf '\\033[?25l'; /tmp/metronome-web-resilience-demo","title":"Metronome Web execution resilience","env":{"SHELL":"/bin/sh"}}
+[0.001, "o", "\u001b[?25l"]
+[0.006, "o", "METRONOME WEB | Execution resilience\r\n\r\n"]
+[0.001, "o", "1. Pool: 1 occupied / 1 queued; extra trigger rejected.\r\n"]
+[0.235, "o", "2. FIFO queue: both commands completed in order.\r\n"]
+[0.443, "o", "3. Exponential retry: attempt 1 failed; attempt 2 recovered.\r\n   stdout: \"recovered\\x0A\"; stderr: \"diagnostic\\x0A\"\r\n"]
+[0.422, "o", "4. Stop cancels the retry wait; pool and queue are empty.\r\n   Streams capped at 16 KiB each; migration v2 preserves history.\r\n"]
+[0.405, "x", "0"]

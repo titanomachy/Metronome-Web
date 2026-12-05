@@ -9,7 +9,7 @@ const
   EnvKeys = [
     "METRONOME_CONFIG", "HOST", "PORT", "PROLOGUE_DEBUG",
     "METRONOME_DB", "METRONOME_HISTORY_DAYS", "METRONOME_HISTORY_ROWS",
-    "METRONOME_AUTH_FILE"
+    "METRONOME_AUTH_FILE", "METRONOME_MAX_CONCURRENT_COMMANDS", "METRONOME_MAX_QUEUE_SIZE"
   ]
 
 type
@@ -52,6 +52,47 @@ suite "Configuration file (std/parsecfg) and CLI options":
     check cfg.historyRows == 10_000
     check cfg.authFile == ""
     check not cfg.showHelp
+
+  test "runtime limits resolve file, environment, CLI, and round-trip":
+    let path = tempCfgPath("runtime")
+    defer: removeFile(path)
+    writeFile(path, "[runtime]\nmax_concurrent_commands = 2\nmax_queue_size = 0\n")
+    let defaults = defaultAppConfig()
+    check defaults.maxConcurrentCommands == 8
+    check defaults.maxQueueSize == 64
+    let fileCfg = loadAppConfig(@["--config=" & path])
+    check fileCfg.maxConcurrentCommands == 2
+    check fileCfg.maxQueueSize == 0
+    putEnv("METRONOME_MAX_CONCURRENT_COMMANDS", "3")
+    putEnv("METRONOME_MAX_QUEUE_SIZE", "5")
+    let envCfg = loadAppConfig(@["--config=" & path])
+    check envCfg.maxConcurrentCommands == 3
+    check envCfg.maxQueueSize == 5
+    let cliCfg = loadAppConfig(@["--config=" & path,
+      "--max-concurrent-commands", "4", "--max-queue-size=7"])
+    check cliCfg.maxConcurrentCommands == 4
+    check cliCfg.maxQueueSize == 7
+    check not configsMatch(fileCfg, cliCfg)
+    writeAppConfig(cliCfg, path)
+    check configsMatch(loadConfigFileOnly(path), cliCfg)
+
+  test "runtime limits reject invalid and overflowing settings from every source":
+    let path = tempCfgPath("bad-runtime")
+    defer:
+      if fileExists(path): removeFile(path)
+    for (key, flag, envKey, bad) in [
+        ("max_concurrent_commands", "--max-concurrent-commands", "METRONOME_MAX_CONCURRENT_COMMANDS", "0"),
+        ("max_concurrent_commands", "--max-concurrent-commands", "METRONOME_MAX_CONCURRENT_COMMANDS", "65"),
+        ("max_queue_size", "--max-queue-size", "METRONOME_MAX_QUEUE_SIZE", "-1"),
+        ("max_queue_size", "--max-queue-size", "METRONOME_MAX_QUEUE_SIZE", "1025"),
+        ("max_queue_size", "--max-queue-size", "METRONOME_MAX_QUEUE_SIZE", "9999999999999999999999"),
+        ("max_queue_size", "--max-queue-size", "METRONOME_MAX_QUEUE_SIZE", "oops")]:
+      writeFile(path, "[runtime]\n" & key & " = " & bad & "\n")
+      expect ValueError: discard loadConfigFileOnly(path)
+      expect ValueError: discard loadAppConfig(@[flag & "=" & bad], defaultFile = "")
+      putEnv(envKey, bad)
+      expect ValueError: discard envAppConfig()
+      delEnv(envKey)
 
   test "loads server, database, and auth settings from a .cfg file":
     let path = tempCfgPath("full")
@@ -285,12 +326,21 @@ history_rows = 50
     check invalid.response.body.contains("value=\"70000\"")
     check not fileExists(cfgPath)
 
+    for (key, bad) in [("max_concurrent_commands", "65"), ("max_queue_size", "-1"),
+        ("max_queue_size", "oops")]:
+      let rejected = app.request(HttpPost, "/config", session.cookie, session.token,
+        fields = [(key, bad)])
+      check rejected.response.code == Http400
+      check rejected.response.body.contains("value=\"" & bad & "\"")
+      check not fileExists(cfgPath)
+
     # Valid save writes the file and redirects to /config?saved=1.
     let saved = app.request(HttpPost, "/config", session.cookie, session.token,
       fields = [
         ("host", "localhost"), ("port", "8091"), ("debug", "true"),
         ("db_path", "/tmp/saved.db"), ("history_days", "14"),
-        ("history_rows", "5000"), ("auth_file", "")
+        ("history_rows", "5000"), ("auth_file", ""),
+        ("max_concurrent_commands", "3"), ("max_queue_size", "0")
       ])
     check saved.response.code == Http303
     check saved.response.headers["location"] == @["/config?saved=1"]
@@ -310,6 +360,8 @@ history_rows = 50
     check reloaded.dbPath == "/tmp/saved.db"
     check reloaded.historyDays == 14
     check reloaded.historyRows == 5000
+    check reloaded.maxConcurrentCommands == 3
+    check reloaded.maxQueueSize == 0
 
   test "viewer role can read /config without leaking auth path and cannot POST":
     let cfgPath = tempCfgPath("rbac")

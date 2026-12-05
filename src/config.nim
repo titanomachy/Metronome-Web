@@ -13,6 +13,8 @@ const
   DefaultDbPath* = "metronome.db"
   DefaultHistoryDays* = 7
   DefaultHistoryRows* = 10_000
+  DefaultMaxConcurrentCommands* = 8
+  DefaultMaxQueueSize* = 64
 
 type
   AppConfig* = object
@@ -23,6 +25,8 @@ type
     dbPath*: string
     historyDays*: int
     historyRows*: int
+    maxConcurrentCommands*: int = DefaultMaxConcurrentCommands
+    maxQueueSize*: int = DefaultMaxQueueSize
     authFile*: string
     showHelp*: bool
     hashPassword*: bool
@@ -33,6 +37,8 @@ type
     port: Option[string]
     debug: Option[string]
     dbPath: Option[string]
+    maxConcurrentCommands: Option[string]
+    maxQueueSize: Option[string]
     authFile: Option[string]
     showHelp: bool
     hashPassword: bool
@@ -59,7 +65,9 @@ proc configsMatch*(a, b: AppConfig): bool =
     a.dbPath == b.dbPath and
     a.historyDays == b.historyDays and
     a.historyRows == b.historyRows and
-    a.authFile == b.authFile
+    a.authFile == b.authFile and
+    a.maxConcurrentCommands == b.maxConcurrentCommands and
+    a.maxQueueSize == b.maxQueueSize
 
 proc usageText*(): string =
   """Metronome Web — dashboard for the Metronome job scheduler
@@ -73,6 +81,8 @@ Options:
   -p, --port=<1..65535>    HTTP listen port (default: 8080)
       --db=<path>          SQLite database file path (default: metronome.db)
       --auth-file=<path>   Path to .cfg account configuration file
+      --max-concurrent-commands=<1..64> Execution slots (default: 8)
+      --max-queue-size=<0..1024> Pending executions (default: 64)
       --debug[=true|false] Enable Prologue debug mode
       --hash-password      Generate a salted scrypt password hash for auth.cfg and exit
   -h, --help               Show this help message and exit
@@ -83,7 +93,8 @@ Precedence:
 Environment variables:
   METRONOME_CONFIG         Path to .cfg configuration file (empty disables auto-load)
   HOST, PORT, PROLOGUE_DEBUG, METRONOME_DB, METRONOME_HISTORY_DAYS,
-  METRONOME_HISTORY_ROWS, METRONOME_AUTH_FILE"""
+  METRONOME_HISTORY_ROWS, METRONOME_AUTH_FILE,
+  METRONOME_MAX_CONCURRENT_COMMANDS, METRONOME_MAX_QUEUE_SIZE"""
 
 proc parseIntOr(value: string; fallback = 0): int =
   try:
@@ -117,6 +128,16 @@ proc parseStrictPositiveInt(value, name, source: string): int =
   except ValueError:
     raise newException(ValueError,
       name & " in " & source & " must be a positive integer")
+
+proc parseRuntimeLimit*(value, name: string): int =
+  ## Strictly validate both runtime limits at CLI, file, env, and HTTP boundaries.
+  let bounds = if name == "max_concurrent_commands": 1..64 else: 0..1024
+  try:
+    result = value.strip().parseInt()
+    if result in bounds: return
+  except ValueError:
+    discard
+  raise newException(ValueError, name & " must be an integer in " & $bounds.a & ".." & $bounds.b)
 
 proc parseStrictBool(value, name, source: string): bool =
   case value.strip().toLowerAscii()
@@ -160,6 +181,10 @@ proc parseCli(args: seq[string]): CliOverrides =
         result.port = some(takeRequiredValue("--port", tok.val))
       of "db":
         result.dbPath = some(takeRequiredValue("--db", tok.val))
+      of "max-concurrent-commands":
+        result.maxConcurrentCommands = some(takeRequiredValue("--max-concurrent-commands", tok.val))
+      of "max-queue-size":
+        result.maxQueueSize = some(takeRequiredValue("--max-queue-size", tok.val))
       of "auth-file":
         if tok.val.len > 0:
           result.authFile = some(tok.val)
@@ -197,8 +222,8 @@ proc applyConfigFile(cfg: var AppConfig; path: string) =
         continue
       raise newException(ValueError,
         "Top-level keys are not supported in " & path &
-        "; place keys under [server], [database], or [auth]")
-    if section notin ["server", "database", "auth"]:
+        "; place keys under [server], [database], [runtime], or [auth]")
+    if section notin ["server", "database", "runtime", "auth"]:
       raise newException(ValueError,
         "Unknown section [" & rawSection & "] in " & path)
     for rawKey, rawValue in entries.pairs:
@@ -229,6 +254,14 @@ proc applyConfigFile(cfg: var AppConfig; path: string) =
         else:
           raise newException(ValueError,
             "Unknown key '" & rawKey & "' in [database] of " & path)
+      of "runtime":
+        case key
+        of "max_concurrent_commands":
+          cfg.maxConcurrentCommands = parseRuntimeLimit(value, key)
+        of "max_queue_size":
+          cfg.maxQueueSize = parseRuntimeLimit(value, key)
+        else:
+          raise newException(ValueError, "Unknown runtime key: " & rawKey)
       of "auth":
         case key
         of "file":
@@ -272,6 +305,11 @@ proc applyEnv(cfg: var AppConfig) =
   if existsEnv("METRONOME_HISTORY_ROWS"):
     cfg.historyRows = parseStrictPositiveInt(
       getEnv("METRONOME_HISTORY_ROWS"), "METRONOME_HISTORY_ROWS", "environment")
+  if existsEnv("METRONOME_MAX_CONCURRENT_COMMANDS"):
+    cfg.maxConcurrentCommands = parseRuntimeLimit(
+      getEnv("METRONOME_MAX_CONCURRENT_COMMANDS"), "max_concurrent_commands")
+  if existsEnv("METRONOME_MAX_QUEUE_SIZE"):
+    cfg.maxQueueSize = parseRuntimeLimit(getEnv("METRONOME_MAX_QUEUE_SIZE"), "max_queue_size")
   if existsEnv("METRONOME_AUTH_FILE"):
     cfg.authFile = getEnv("METRONOME_AUTH_FILE").strip()
 
@@ -309,6 +347,8 @@ proc validateConfigValues*(cfg: AppConfig) =
     raise newException(ValueError, "History retention days must be a positive integer")
   if cfg.historyRows <= 0:
     raise newException(ValueError, "History row limit must be a positive integer")
+  discard parseRuntimeLimit($cfg.maxConcurrentCommands, "max_concurrent_commands")
+  discard parseRuntimeLimit($cfg.maxQueueSize, "max_queue_size")
   let auth = cfg.authFile.strip()
   if auth.hasControlChars():
     raise newException(ValueError, "Auth file path contains invalid characters")
@@ -330,6 +370,10 @@ proc renderConfigFile*(cfg: AppConfig): string =
     "path = " & escape(cfg.dbPath.strip()),
     "history_days = " & $cfg.historyDays,
     "history_rows = " & $cfg.historyRows,
+    "",
+    "[runtime]",
+    "max_concurrent_commands = " & $cfg.maxConcurrentCommands,
+    "max_queue_size = " & $cfg.maxQueueSize,
     "",
     "[auth]",
     "file = " & escape(cfg.authFile.strip()),
@@ -395,3 +439,8 @@ proc loadAppConfig*(args: seq[string] = @[];
     result.dbPath = cli.dbPath.get().strip()
   if cli.authFile.isSome:
     result.authFile = cli.authFile.get().strip()
+
+  if cli.maxConcurrentCommands.isSome:
+    result.maxConcurrentCommands = parseRuntimeLimit(cli.maxConcurrentCommands.get(), "max_concurrent_commands")
+  if cli.maxQueueSize.isSome:
+    result.maxQueueSize = parseRuntimeLimit(cli.maxQueueSize.get(), "max_queue_size")

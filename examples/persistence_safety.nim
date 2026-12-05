@@ -58,7 +58,7 @@ proc demo() =
     block:
       let db = openDatabase(dbPath())
       defer: db.close()
-      let (version, name) = db.one("SELECT version, name FROM schema_migrations").get.unpack((int, string))
+      let (version, name) = db.one("SELECT version, name FROM schema_migrations WHERE version = 1").get.unpack((int, string))
       doAssert version == 1 and name == "nim_sqlite baseline"
     doAssert databaseIntegrityCheck().len == 0
     echo "1. Baseline v1: 9 demo jobs; WAL; hardened connection; quick check OK."

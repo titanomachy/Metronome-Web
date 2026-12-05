@@ -258,7 +258,7 @@ proc migrateSchema(db: DbConn) =
     )
   """)
   let version = db.value("SELECT COALESCE(MAX(version), 0) FROM schema_migrations").get.fromDb(int)
-  if version > 1:
+  if version > 2:
     raise newException(ValueError, "Database schema is newer than this application supports")
   if version < 1:
     initializeSchema(db)
@@ -266,6 +266,23 @@ proc migrateSchema(db: DbConn) =
     initializeRunAggregates(db)
     db.exec("INSERT INTO schema_migrations(version, name, applied_at) VALUES (1, ?, ?)",
       "nim_sqlite baseline", timestamp())
+
+  if version < 2:
+    # Column inspection also supports unversioned copies of an upgraded schema.
+    for (tableName, definitions) in [
+        ("jobs", @["overlap_policy TEXT NOT NULL DEFAULT 'skip'",
+          "max_retries INTEGER NOT NULL DEFAULT 0", "retry_delay_ms INTEGER NOT NULL DEFAULT 5000",
+          "retry_backoff TEXT NOT NULL DEFAULT 'fixed'", "jitter_ms INTEGER NOT NULL DEFAULT 0"]),
+        ("runs", @["exit_code INTEGER", "attempt INTEGER NOT NULL DEFAULT 1",
+          "stdout TEXT NOT NULL DEFAULT ''", "stderr TEXT NOT NULL DEFAULT ''"])]:
+      var columns: seq[string]
+      for row in db.iterate("PRAGMA table_info(" & tableName & ")"):
+        columns.add(row[1].fromDb(string))
+      for definition in definitions:
+        if definition.split(' ')[0] notin columns:
+          db.exec("ALTER TABLE " & tableName & " ADD COLUMN " & definition)
+    db.exec("INSERT INTO schema_migrations(version, name, applied_at) VALUES (2, ?, ?)",
+      "Execution resilience and stream capture", timestamp())
 
 proc seedDemoData(db: DbConn) =
   let current = timestamp()
@@ -363,13 +380,17 @@ proc initDatabase*(path = ""; historyDays = 0; historyRows = 0) {.gcsafe.} =
 proc rowToJob(row: ResultRow): Job =
   let (id, kind, expression, intervalSeconds, asyncEnabled, throttleMs, state,
        description, executionCommand, workingDirectory, createdAt, updatedAt,
-       executionTimeoutMs) = row.unpack((string, string, string, int, bool, int,
-         string, string, string, string, string, string, int))
+       executionTimeoutMs, overlapPolicy, maxRetries, retryDelayMs,
+       retryBackoff, jitterMs) = row.unpack((string, string, string, int, bool,
+         int, string, string, string, string, string, string, int, string,
+         int, int, string, int))
   Job(id: id, kind: parseJobKind(kind), expression: expression,
     intervalSeconds: intervalSeconds, asyncEnabled: asyncEnabled,
     throttleMs: throttleMs, state: parseJobState(state), description: description,
     executionCommand: executionCommand, workingDirectory: workingDirectory,
-    createdAt: createdAt, updatedAt: updatedAt, executionTimeoutMs: executionTimeoutMs)
+    createdAt: createdAt, updatedAt: updatedAt, executionTimeoutMs: executionTimeoutMs,
+    overlapPolicy: parseOverlapPolicy(overlapPolicy), maxRetries: maxRetries,
+    retryDelayMs: retryDelayMs, retryBackoff: parseRetryBackoff(retryBackoff), jitterMs: jitterMs)
 
 proc listJobs*(query = ""): seq[Job] {.gcsafe.} =
   {.cast(gcsafe).}:
@@ -378,7 +399,8 @@ proc listJobs*(query = ""): seq[Job] {.gcsafe.} =
     for row in db.iterate("""
       SELECT id, job_type, expression, interval_seconds, async_enabled,
              throttle_ms, state, description, execution_command,
-             working_directory, created_at, updated_at, execution_timeout_ms
+             working_directory, created_at, updated_at, execution_timeout_ms,
+             overlap_policy, max_retries, retry_delay_ms, retry_backoff, jitter_ms
       FROM jobs
       WHERE ? = '' OR id LIKE ? ESCAPE '!' OR description LIKE ? ESCAPE '!'
       ORDER BY CASE state WHEN 'running' THEN 0 WHEN 'paused' THEN 1 ELSE 2 END, id
@@ -391,7 +413,8 @@ proc getJob*(id: string): Job {.gcsafe.} =
     let row = db.one("""
       SELECT id, job_type, expression, interval_seconds, async_enabled,
              throttle_ms, state, description, execution_command,
-             working_directory, created_at, updated_at, execution_timeout_ms
+             working_directory, created_at, updated_at, execution_timeout_ms,
+             overlap_policy, max_retries, retry_delay_ms, retry_backoff, jitter_ms
       FROM jobs WHERE id = ?
     """, id)
     if row.isSome:
@@ -408,11 +431,12 @@ proc insertJob(db: DbConn; job: Job) =
     INSERT INTO jobs
       (id, job_type, expression, interval_seconds, async_enabled, throttle_ms,
        state, description, execution_command, working_directory, created_at,
-       updated_at, execution_timeout_ms)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       updated_at, execution_timeout_ms, overlap_policy, max_retries, retry_delay_ms, retry_backoff, jitter_ms)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   """, job.id, $job.kind, job.expression, job.intervalSeconds,
     int(job.asyncEnabled), job.throttleMs, $job.state, job.description,
-    job.executionCommand, job.workingDirectory, current, current, job.executionTimeoutMs)
+    job.executionCommand, job.workingDirectory, current, current, job.executionTimeoutMs,
+    $job.overlapPolicy, job.maxRetries, job.retryDelayMs, $job.retryBackoff, job.jitterMs)
 
 proc insertJob*(job: Job) {.gcsafe.} =
   {.cast(gcsafe).}:
@@ -456,11 +480,13 @@ proc updateJob*(job: Job) {.gcsafe.} =
       UPDATE jobs
       SET job_type = ?, expression = ?, interval_seconds = ?, async_enabled = ?,
           throttle_ms = ?, state = ?, description = ?, execution_command = ?,
-          working_directory = ?, updated_at = ?, execution_timeout_ms = ?
+          working_directory = ?, updated_at = ?, execution_timeout_ms = ?,
+          overlap_policy = ?, max_retries = ?, retry_delay_ms = ?, retry_backoff = ?, jitter_ms = ?
       WHERE id = ?
     """, $job.kind, job.expression, job.intervalSeconds, int(job.asyncEnabled),
       job.throttleMs, $job.state, job.description, job.executionCommand,
-      job.workingDirectory, timestamp(), job.executionTimeoutMs, job.id)
+      job.workingDirectory, timestamp(), job.executionTimeoutMs, $job.overlapPolicy,
+      job.maxRetries, job.retryDelayMs, $job.retryBackoff, job.jitterMs, job.id)
 
 proc updateJobState*(id: string; state: JobState) {.gcsafe.} =
   {.cast(gcsafe).}:
@@ -476,23 +502,32 @@ proc addLog*(jobId, level, message: string) {.gcsafe.} =
       db.insertLog(jobId, level, message)
       pruneLogs(db, "now")
 
-proc addRun*(jobId, status, message: string; startedAt: string; durationMs: int) {.gcsafe.} =
-  ## Insert and prune completed runs atomically. `startedAt` must use
-  ## `timestamp()`'s UTC format. Retention age is measured from completion.
+proc addRun*(run: Run) {.gcsafe.} =
+  ## Persist one completed attempt and prune history atomically. Stream contents
+  ## retain whitespace; message remains the backward-compatible summary.
   {.cast(gcsafe).}:
     let db = databaseConnection()
     db.transaction(TransactionMode.immediate):
       db.exec("""
-        INSERT INTO runs(job_id, started_at, completed_at, status, duration_ms, message)
-        VALUES (?, ?, ?, ?, ?, ?)
-      """, jobId, startedAt, timestamp(), status, durationMs, message)
+        INSERT INTO runs(job_id, started_at, completed_at, status, duration_ms,
+          message, exit_code, attempt, stdout, stderr)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      """, run.jobId, run.startedAt, timestamp(), run.status, run.durationMs,
+        run.message, run.exitCode, run.attempt, run.stdout, run.stderr)
       pruneRuns(db, "now")
 
+proc addRun*(jobId, status, message: string; startedAt: string; durationMs: int) {.gcsafe.} =
+  ## Compatibility writer for callers without structured execution output.
+  addRun(Run(jobId: jobId, status: status, message: message,
+    startedAt: startedAt, durationMs: durationMs))
+
 proc rowToRun(row: ResultRow): Run =
-  let (id, jobId, startedAt, completedAt, status, durationMs, message) =
-    row.unpack((int, string, string, string, string, int, string))
+  let (id, jobId, startedAt, completedAt, status, durationMs, message,
+      exitCode, attempt, stdout, stderr) =
+    row.unpack((int, string, string, string, string, int, string, Option[int], int, string, string))
   Run(id: id, jobId: jobId, startedAt: startedAt, completedAt: completedAt,
-    status: status, durationMs: durationMs, message: message)
+    status: status, durationMs: durationMs, message: message, exitCode: exitCode,
+    attempt: attempt, stdout: stdout, stderr: stderr)
 
 proc recentRuns*(limit = 10; jobId = ""): seq[Run] {.gcsafe.} =
   ## Read newest insertion IDs, optionally using the per-job ordered index.
@@ -500,12 +535,14 @@ proc recentRuns*(limit = 10; jobId = ""): seq[Run] {.gcsafe.} =
     let db = databaseConnection()
     let rows = if jobId.len == 0:
       db.all("""
-        SELECT id, job_id, started_at, completed_at, status, duration_ms, message
+        SELECT id, job_id, started_at, completed_at, status, duration_ms, message,
+               exit_code, attempt, stdout, stderr
         FROM runs ORDER BY id DESC LIMIT ?
       """, limit)
     else:
       db.all("""
-        SELECT id, job_id, started_at, completed_at, status, duration_ms, message
+        SELECT id, job_id, started_at, completed_at, status, duration_ms, message,
+               exit_code, attempt, stdout, stderr
         FROM runs WHERE job_id = ? ORDER BY id DESC LIMIT ?
       """, jobId, limit)
     for row in rows:
@@ -519,7 +556,7 @@ proc latestRuns*(): seq[Run] {.gcsafe.} =
     let db = databaseConnection()
     for row in db.iterate("""
       SELECT r.id, r.job_id, r.started_at, r.completed_at, r.status,
-             r.duration_ms, r.message
+             r.duration_ms, r.message, r.exit_code, r.attempt, r.stdout, r.stderr
       FROM runs r
       INNER JOIN (
         SELECT job_id, MAX(id) AS latest_id

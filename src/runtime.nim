@@ -1,7 +1,7 @@
 ## Nonblocking POSIX command execution and scheduler lifecycle management.
 ## Commands have bounded output, a per-job deadline, and a process group that
 ## is terminated on timeout, stop, replacement, or graceful server shutdown.
-import std/[asyncdispatch, monotimes, options, os, osproc, sequtils, streams,
+import std/[asyncdispatch, monotimes, options, os, osproc, random, sequtils, streams,
   strutils, tables, times]
 import posix
 
@@ -9,25 +9,29 @@ import metronome
 import metronome/timers
 import metronome/timezones
 
-import database, models
+import config, database, models
 
 const
   OneShotDateTimeFormat* = "yyyy-MM-dd'T'HH:mm"
   DefaultOneShotTimezone* = "Europe/Amsterdam"
-  MaxCapturedOutput = 16_000
-  MaxConcurrentCommands* = 4
+  MaxCapturedOutput* = 16 * 1024
+  MaxConcurrentCommands* = DefaultMaxConcurrentCommands
+    ## Compatibility default; schedulerStatus reports the configured live limit.
+  MaxSummaryOutput = 16_000
   ProcessPollMs = 10
   TerminationGraceMs = 200
 
 type
   CommandResult = object
-    output: string
-    exitCode: int
+    stdout, stderr: string
+    stdoutTruncated, stderrTruncated: bool
+    exitCode: Option[int]
     launchError: string
     timedOut, cancelled: bool
 
   CommandExecution = ref object
     jobId: string
+    reserved: bool
     cancelled: bool
     deleted: bool
 
@@ -63,149 +67,199 @@ proc signalGroup(process: Process; signal: cint) =
   if posix.kill(-Pid(process.processID), signal) != 0 and errno != ESRCH:
     raiseOSError(osLastError())
 
-proc readOutput(process: Process; captured: var string;
+proc readOutput(descriptor: cint; captured: var string;
     truncated: var bool): bool =
-  ## Drain at most 64 KiB per dispatcher turn, including discarded bytes.
-  ## Returning true means EOF, not merely that the pipe is currently empty.
+  ## Drain at most 64 KiB per pipe per dispatcher turn, including discarded bytes.
   var buffer: array[4096, char]
   for _ in 0 ..< 16:
-    let count = posix.read(cint(process.outputHandle), addr buffer[0], buffer.len)
-    if count == 0:
-      return true
+    let count = posix.read(descriptor, addr buffer[0], buffer.len)
+    if count == 0: return true
     if count < 0:
-      if errno in [EAGAIN, EWOULDBLOCK, EINTR]:
-        return false
+      if errno in [EAGAIN, EWOULDBLOCK, EINTR]: return false
       raiseOSError(osLastError())
     let keep = min(count, MaxCapturedOutput - captured.len)
     for index in 0 ..< keep:
       captured.add(buffer[index])
     truncated = truncated or keep < count
 
-proc runCommand(job: Job; execution: CommandExecution): Future[CommandResult] {.async.} =
-  var
-    process: Process
-    truncated = false
-    outputReady = false
+proc configureOutput(descriptor: cint) =
+  let flags = fcntl(descriptor, F_GETFL)
+  if flags < 0 or fcntl(descriptor, F_SETFL, flags or O_NONBLOCK) < 0:
+    raiseOSError(osLastError())
+
+proc drainOutput(process: Process; captured: var CommandResult): bool =
+  let stdoutEof = readOutput(cint(process.outputHandle), captured.stdout, captured.stdoutTruncated)
+  let stderrEof = readOutput(cint(process.errorHandle), captured.stderr, captured.stderrTruncated)
+  stdoutEof and stderrEof
+
+proc spawnAndMonitorCommand(job: Job; execution: CommandExecution): Future[CommandResult] {.async.} =
+  var process: Process
+  var outputReady = false
   try:
-    process = startProcess(
-      job.executionCommand,
-      workingDir = job.workingDirectory,
-      options = {poStdErrToStdOut, poUsePath, poEvalCommand, poDaemon}
-    )
+    process = startProcess(job.executionCommand, workingDir = job.workingDirectory,
+      options = {poUsePath, poEvalCommand, poDaemon})
     close(process.inputStream())
-    let descriptor = cint(process.outputHandle)
-    let flags = fcntl(descriptor, F_GETFL)
-    if flags < 0 or fcntl(descriptor, F_SETFL, flags or O_NONBLOCK) < 0:
-      raiseOSError(osLastError())
+    configureOutput(cint(process.outputHandle))
+    configureOutput(cint(process.errorHandle))
     outputReady = true
-    let timeout = if job.executionTimeoutMs in 1..MaxCommandTimeoutMs:
-      job.executionTimeoutMs else: DefaultCommandTimeoutMs
-    let deadline = getMonoTime() + initDuration(milliseconds = timeout)
+    let deadline = getMonoTime() + initDuration(milliseconds = job.executionTimeoutMs)
     while true:
-      let eof = readOutput(process, result.output, truncated)
-      result.exitCode = process.peekExitCode()
+      let eof = drainOutput(process, result)
+      let exitCode = process.peekExitCode()
       if execution.cancelled or getMonoTime() >= deadline:
         result.cancelled = execution.cancelled
         result.timedOut = not execution.cancelled
         signalGroup(process, SIGTERM)
         let killAt = getMonoTime() + initDuration(milliseconds = TerminationGraceMs)
         while getMonoTime() < killAt:
-          discard readOutput(process, result.output, truncated)
+          discard drainOutput(process, result)
           await sleepAsync(ProcessPollMs)
         signalGroup(process, SIGKILL)
         break
-      if eof and result.exitCode != -1:
-        break
+      if eof and exitCode != -1: break
       await sleepAsync(ProcessPollMs)
   except CatchableError as exc:
-    result.exitCode = -1
     result.launchError = exc.msg
   finally:
     if process != nil:
       defer: process.close()
-      # Also clean up background descendants on an otherwise successful exit.
       signalGroup(process, SIGKILL)
       while process.peekExitCode() == -1:
         await sleepAsync(ProcessPollMs)
-      result.exitCode = process.peekExitCode()
+      result.exitCode = some(process.peekExitCode())
       if outputReady:
-        discard readOutput(process, result.output, truncated)
-  result.output = result.output.strip()
-  if truncated:
-    result.output.add("\n[output truncated]")
+        discard drainOutput(process, result)
 
-proc commandCapacityAvailable(jobId: string): bool =
-  not runtimeStopping and executions.len < MaxConcurrentCommands and
-    not executions.anyIt(it.jobId == jobId)
+proc occupiedSlots(): int =
+  executions.countIt(it.reserved)
+
+proc queuedCount(): int =
+  executions.countIt(not it.reserved and not it.cancelled)
+
+proc reserveAvailableSlots() =
+  # Select the oldest eligible waiter. Same-job waiters cannot block unrelated
+  # jobs, and a cancelled process retains its slot until it has been reaped.
+  let limit = activeAppConfig().maxConcurrentCommands
+  for execution in executions:
+    if occupiedSlots() >= limit: break
+    if execution.cancelled or execution.reserved: continue
+    if executions.anyIt(it != execution and it.jobId == execution.jobId and it.reserved): continue
+    execution.reserved = true
 
 proc cancelCommands(jobId: string) =
   for execution in executions:
     if execution.jobId == jobId:
       execution.cancelled = true
 
-proc executeJob*(jobId: string): Future[void] {.async.} =
-  ## Execute one command with the persisted timeout and pre-run delay. Calls
-  ## share four slots and reject overlap for the same job; saturated scheduled
-  ## launches are skipped with a warning. Stop/replacement records `cancelled`.
-  let job = getJob(jobId)
-  if job.id.len == 0:
-    raise newException(ValueError, "Unknown job: " & jobId)
-  if not commandCapacityAvailable(jobId):
-    addLog(jobId, "warn", "Command skipped: execution capacity is occupied or runtime is stopping.")
-    return
-  let execution = CommandExecution(jobId: jobId)
-  executions.add(execution)
+proc retryWaitMs*(job: Job; failedAttempt: int): int =
+  ## Fixed or doubling backoff, capped at one day without integer overflow.
+  result = job.retryDelayMs
+  if job.retryBackoff == rbExponential:
+    for _ in 1 ..< min(failedAttempt, 11):
+      result = min(result * 2, MaxCommandTimeoutMs)
+
+proc scheduledJitterMs*(job: Job; rng: var Rand): int =
+  ## Only scheduled launches call this; manual triggers run without jitter.
+  rng.rand(job.jitterMs)
+
+proc waitCancellable(execution: CommandExecution; delayMs: int): Future[void] {.async.} =
+  let deadline = getMonoTime() + initDuration(milliseconds = delayMs)
+  while not execution.cancelled and getMonoTime() < deadline:
+    await sleepAsync(ProcessPollMs)
+
+proc completedRun(job: Job; captured: CommandResult): Run =
+  result.jobId = job.id
+  result.stdout = captured.stdout
+  result.stderr = captured.stderr
+  result.exitCode = captured.exitCode
+  var output = (captured.stdout & captured.stderr).strip()
+  let summaryTruncated = output.len > MaxSummaryOutput
+  if summaryTruncated: output.setLen(MaxSummaryOutput)
+  if captured.cancelled:
+    result.status = "cancelled"
+    result.message = "Command cancelled"
+  elif captured.timedOut:
+    result.status = "timeout"
+    result.message = "Command timed out after " & $job.executionTimeoutMs & "ms"
+  elif captured.launchError.len > 0:
+    result.status = "failed"
+    result.message = "Could not execute command: " & captured.launchError
+  elif captured.exitCode == some(0):
+    result.status = "success"
+    result.message = if output.len > 0: output else: "Command completed successfully"
+  else:
+    result.status = "failed"
+    result.message = "Command exited with status " & $captured.exitCode.get(-1)
+  if result.status != "success" and output.len > 0:
+    result.message.add(": " & output)
+  if summaryTruncated or captured.stdoutTruncated or captured.stderrTruncated:
+    result.message.add("\n[output truncated]")
+
+proc runExecution(job: Job; execution: CommandExecution; jitterMs: int): Future[void] {.async.} =
   defer:
     executions.keepItIf(it != execution)
-  let started = timestamp()
-  addLog(jobId, "info", "Triggering '" & jobId & "'.")
-  if job.executionCommand.strip().len == 0:
-    let message = "No execution command is configured for this job"
-    addRun(jobId, "failed", message, started, 0)
-    addLog(jobId, "error", "Job '" & jobId & "' failed: " & message & ".")
-    return
-
-  let delayUntil = getMonoTime() + initDuration(milliseconds = max(0, job.throttleMs))
-  while getMonoTime() < delayUntil and not execution.cancelled:
+    reserveAvailableSlots()
+  while not execution.reserved and not execution.cancelled:
     await sleepAsync(ProcessPollMs)
-  let startedAt = getMonoTime()
-  let commandResult = if execution.cancelled:
-    CommandResult(cancelled: true)
-  else:
-    await runCommand(job, execution)
-  if execution.deleted:
-    return
-  let duration = int((getMonoTime() - startedAt).inMilliseconds)
+  await waitCancellable(execution, jitterMs)
+  for attempt in 1 .. job.maxRetries + 1:
+    await waitCancellable(execution, max(0, job.throttleMs))
+    let started = timestamp()
+    let startedAt = getMonoTime()
+    let captured = if execution.cancelled: CommandResult(cancelled: true)
+      elif job.executionCommand.strip().len == 0:
+        CommandResult(launchError: "No execution command is configured for this job")
+      else: await spawnAndMonitorCommand(job, execution)
+    if execution.deleted: return
+    var run = completedRun(job, captured)
+    run.startedAt = started
+    run.durationMs = int((getMonoTime() - startedAt).inMilliseconds)
+    run.attempt = attempt
+    addRun(run)
+    let level = case run.status
+      of "success": "info"
+      of "failed": "error"
+      else: "warn"
+    addLog(job.id, level,
+      "Job '" & job.id & "' attempt " & $attempt & " " & run.status & ": " & logOutput(run.message))
+    if run.status in ["success", "cancelled"] or execution.cancelled or attempt > job.maxRetries:
+      return
+    # Retain this reservation across retries: both queue memory and per-job
+    # overlap stay bounded even when every pending-queue position is occupied.
+    let delayMs = retryWaitMs(job, attempt)
+    addLog(job.id, "info", "Retrying after " & $delayMs & "ms.")
+    await waitCancellable(execution, delayMs)
+    if execution.cancelled: return
 
-  if commandResult.cancelled or commandResult.timedOut:
-    let status = if commandResult.cancelled: "cancelled" else: "timeout"
-    var message = if commandResult.cancelled: "Command cancelled" else:
-      "Command timed out after " & $job.executionTimeoutMs & "ms"
-    if commandResult.output.len > 0:
-      message.add(": " & commandResult.output)
-    addRun(jobId, status, message, started, duration)
-    addLog(jobId, "warn", "Job '" & jobId & "': " & logOutput(message))
-  elif commandResult.launchError.len > 0:
-    let message = "Could not execute command: " & commandResult.launchError
-    addRun(jobId, "failed", message, started, duration)
-    addLog(jobId, "error", "Job '" & jobId & "' failed: " & message)
-  elif commandResult.exitCode == 0:
-    let message = if commandResult.output.len > 0:
-      commandResult.output
-    else:
-      "Command completed successfully"
-    addRun(jobId, "success", message, started, duration)
-    if commandResult.output.len > 0:
-      addLog(jobId, "info", "Output: " & logOutput(commandResult.output))
-    addLog(jobId, "info", "Job '" & jobId & "' completed in " & $duration & "ms.")
-  else:
-    var message = "Command exited with status " & $commandResult.exitCode
-    if commandResult.output.len > 0:
-      message.add(": " & commandResult.output)
-      addLog(jobId, "error", "Output: " & logOutput(commandResult.output))
-    addRun(jobId, "failed", message, started, duration)
-    addLog(jobId, "error", "Job '" & jobId & "' failed with exit status " &
-      $commandResult.exitCode & ".")
+proc enqueueOrLaunch(job: Job): Option[CommandExecution] =
+  if runtimeStopping or job.state == jsStopped: return
+  let hasWork = executions.anyIt(it.jobId == job.id and not it.cancelled)
+  if hasWork and job.overlapPolicy == opSkip: return
+  let activeForJob = executions.anyIt(it.jobId == job.id and it.reserved)
+  let cfg = activeAppConfig()
+  let canLaunch = occupiedSlots() < cfg.maxConcurrentCommands and not activeForJob and not hasWork
+  let supersededQueued = if job.overlapPolicy == opCancelPrevious:
+    executions.countIt(it.jobId == job.id and not it.reserved and not it.cancelled) else: 0
+  if not canLaunch and queuedCount() - supersededQueued >= cfg.maxQueueSize: return
+  if job.overlapPolicy == opCancelPrevious: cancelCommands(job.id)
+  let execution = CommandExecution(jobId: job.id, reserved: canLaunch)
+  executions.add(execution)
+  reserveAvailableSlots()
+  some(execution)
+
+proc executeWithJitter(jobId: string; jitterMs: int): Future[void] {.async.} =
+  let job = getJob(jobId)
+  if job.id.len == 0: raise newException(ValueError, "Unknown job: " & jobId)
+  let admitted = enqueueOrLaunch(job)
+  if admitted.isNone:
+    addLog(jobId, "warn", "Command skipped: overlap, queue capacity, or runtime is stopping.")
+    return
+  await runExecution(job, admitted.get(), jitterMs)
+
+proc executeJob*(jobId: string): Future[void] {.async.} =
+  ## Await an admitted manual execution and all retries. Full queues and skip
+  ## overlap log a warning. Reservations include delays, retries, and reaping.
+  await executeWithJitter(jobId, 0)
 
 proc intervalForJob(job: Job): TimeInterval =
   let fields = job.expression.splitWhitespace()
@@ -260,7 +314,8 @@ proc buildBeater(job: Job): Beater =
   let callback = proc(): Future[void] {.async, gcsafe.} =
     if beaters.getOrDefault(job.id) != owner:
       return
-    await executeJob(job.id)
+    var rng = initRand()
+    await executeWithJitter(job.id, scheduledJitterMs(job, rng))
     # A replaced one-shot must not stop a newly saved revision of the job.
     if job.kind == jkOneShot and beaters.getOrDefault(job.id) == owner:
       updateJobState(job.id, jsStopped)
@@ -270,7 +325,9 @@ proc buildBeater(job: Job): Beater =
       intervalForJob(job),
       callback,
       id = job.id,
-      throttleNum = 1
+      # Runtime admission owns overlap. Keep Metronome from suppressing a
+      # scheduled occurrence before queue/cancel_previous can evaluate it.
+      throttleNum = high(int)
     )
   of jkCron:
     let fields = validateCronFields(job.expression.split(' '))
@@ -283,12 +340,13 @@ proc buildBeater(job: Job): Beater =
         day_of_week = fields[4]
       ),
       callback,
-      id = job.id
+      id = job.id,
+      throttleNum = high(int)
     )
   of jkTimer:
-    result = initTimerBeater(newTimer(job.expression), callback, id = job.id)
+    result = initTimerBeater(newTimer(job.expression), callback, id = job.id, throttleNum = high(int))
   of jkOneShot:
-    result = initBeater(oneShotTime(job), callback, id = job.id)
+    result = initBeater(oneShotTime(job), callback, id = job.id, throttleNum = high(int))
   owner = result
 
   case job.state
@@ -302,6 +360,8 @@ proc validateJob*(job: Job) {.gcsafe.} =
   ## its evaluator's missing-value/arithmetic defects into a user-facing
   ## ValueError (including parsed zero-step expressions).
   {.cast(gcsafe).}:
+    let resilienceError = resilienceConfigurationError(job)
+    if resilienceError.len > 0: raise newException(ValueError, resilienceError)
     if job.executionTimeoutMs notin 1..MaxCommandTimeoutMs:
       raise newException(ValueError, "Command timeout must be between 1 and 86400000 milliseconds")
     if job.kind == jkOneShot and oneShotTime(job).toTime <= now().toTime:
@@ -378,9 +438,10 @@ proc stopRuntime*(): Future[void] {.async.} =
     await sleepAsync(ProcessPollMs)
   liveBeaters.setLen(0)
 
-proc schedulerStatus*(): tuple[running: bool; occupiedSlots: int] =
-  ## Reserved slots include pre-run delays and executions still being reaped.
-  (runtimeStarted, executions.len)
+proc schedulerStatus*(): tuple[running: bool; occupiedSlots, queuedCount, maxSlots, maxQueue: int] =
+  ## Reservations include pre-run/jitter/retry waits and process reaping.
+  let cfg = activeAppConfig()
+  (runtimeStarted, occupiedSlots(), queuedCount(), cfg.maxConcurrentCommands, cfg.maxQueueSize)
 
 proc runtimeState*(job: Job): JobState =
   if not beaters.hasKey(job.id):
@@ -461,8 +522,10 @@ proc deleteJob*(id: string): bool =
   true
 
 proc triggerJob*(id: string): bool =
-  if not jobExists(id) or not commandCapacityAvailable(id) or
-      (beaters.hasKey(id) and beaters[id].state == bsStopped):
-    return false
-  asyncCheck executeJob(id)
-  result = true
+  ## Admit atomically before returning; false means HTTP 409 with no launch.
+  let job = getJob(id)
+  if job.id.len == 0 or (beaters.hasKey(id) and beaters[id].state == bsStopped): return false
+  let admitted = enqueueOrLaunch(job)
+  if admitted.isNone: return false
+  asyncCheck runExecution(job, admitted.get(), 0)
+  true
