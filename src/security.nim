@@ -52,8 +52,9 @@ proc parseHostAuthority*(value: string): tuple[host: string; port: int] =
   (parts.host, parts.port)
 
 proc isStaticAssetPath*(path: string): bool =
-  path in ["/app.css", "/app.js", "/htmx.min.js", "/echarts.min.js"] or
-    path.startsWith("/fonts/") or path.startsWith("/public/")
+  path in ["/app.css", "/app.js", "/htmx.min.js", "/echarts.min.js",
+    "/favicon.svg", "/favicon-32x32.png", "/apple-touch-icon.png"] or
+    path.startsWith("/fonts/") or path.startsWith("/icons/") or path.startsWith("/public/")
 
 proc browserOriginAllowed(ctx: Context): bool =
   let site = ctx.singleHeader("Sec-Fetch-Site")

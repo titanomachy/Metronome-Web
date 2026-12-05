@@ -173,21 +173,33 @@ proc globalFooter*(): VNode =
       text (if available: "SQLITE AVAILABLE" else: "SQLITE UNAVAILABLE")
     telemetryUnavailable()
 
+proc pageHead(titleText: string; scripts: openArray[string]): VNode =
+  let pngIcon = buildHtml(link(rel = "icon", `type` = "image/png", href = "/favicon-32x32.png"))
+  discard pngIcon.setAttrs([("sizes", "32x32")])
+  let appleIcon = buildHtml(link(rel = "apple-touch-icon", href = "/apple-touch-icon.png"))
+  discard appleIcon.setAttrs([("sizes", "180x180")])
+  buildHtml(head):
+    meta(charset = "utf-8")
+    meta(name = "viewport", content = "width=device-width, initial-scale=1")
+    meta(name = "theme-color", content = "#0d1515")
+    title:
+      text titleText
+    link(rel = "icon", `type` = "image/svg+xml", href = "/favicon.svg")
+    pngIcon
+    appleIcon
+    link(rel = "stylesheet", href = "/app.css")
+    for scriptPath in scripts:
+      script(src = scriptPath, `defer` = "")
+
 proc document(title, active: string; content: VNode; showSearch = true;
     searchForm = ""; searchValue = ""; topbarTitle = "";
     includeCharts = false; role = admin; csrf = ""; user = ""): string =
+  var scripts = @["/htmx.min.js"]
+  if includeCharts:
+    scripts.add("/echarts.min.js")
+  scripts.add("/app.js")
   let page = buildHtml(html(lang = "en", class = "dark")):
-    head:
-      meta(charset = "utf-8")
-      meta(name = "viewport", content = "width=device-width, initial-scale=1")
-      meta(name = "theme-color", content = "#0d1515")
-      title:
-        text title & " · Metronome"
-      link(rel = "stylesheet", href = "/app.css")
-      script(src = "/htmx.min.js", `defer` = "")
-      if includeCharts:
-        script(src = "/echarts.min.js", `defer` = "")
-      script(src = "/app.js", `defer` = "")
+    pageHead(title & " · Metronome", scripts)
     body:
       sidebar(active, role)
       main(class = "app-main"):
@@ -224,14 +236,7 @@ proc loginPage*(csrf = ""; username = ""; nextPath = ""; error = "";
     discard usernameInput.setAttrs([("aria-invalid", "true"), ("aria-describedby", "login-error")])
     discard passwordInput.setAttrs([("aria-invalid", "true"), ("aria-describedby", "login-error")])
   let page = buildHtml(html(lang = "en", class = "dark")):
-    head:
-      meta(charset = "utf-8")
-      meta(name = "viewport", content = "width=device-width, initial-scale=1")
-      meta(name = "theme-color", content = "#0d1515")
-      title:
-        text "Sign in · Metronome"
-      link(rel = "stylesheet", href = "/app.css")
-      script(src = "/app.js", `defer` = "")
+    pageHead("Sign in · Metronome", ["/app.js"])
     body(class = "login-body"):
       main(class = "login-shell"):
         section(class = "login-card", `aria-labelledby` = "login-heading"):

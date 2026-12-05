@@ -23,7 +23,7 @@ The application uses:
 - Prologue for HTTP routing and static assets
 - HTMX for live search, refreshes, lifecycle actions, DSL previews, and playground deployment
 - Tailwind CSS v4 for the compiled design system
-- SQLite for jobs, executions, and runtime logs
+- nim_sqlite 0.5.1 or newer for jobs, executions, and runtime logs
 - Apache ECharts for the graphs
 
 ## Platform support
@@ -33,7 +33,8 @@ process-group signals. Windows is not currently supported.
 
 ## Run locally
 
-Nim 2.2.10 or newer, Node.js, npm, SQLite development libraries, and a C compiler are required.
+Nim 2.2.10 or newer, Node.js, npm, and a C compiler are required.
+SQLite is compiled into the application through `nim_sqlite` / `sqlite3_abi`.
 
 ```bash
 git clone https://github.com/titanomachy/Metronome-Web.git
@@ -57,7 +58,7 @@ Then open <http://127.0.0.1:8080>.
 ```bash
 npm run watch:css  # rebuild Tailwind while editing
 nimble typecheck   # compile-check the application
-nimble test        # run persistence, runtime, UI, DSL, security, and HTTP tests
+nimble test        # run persistence, runtime, UI, DSL, security, config, and HTTP tests
 nimble testBrowser # verify real HTMX and browser interactions in Chromium
 ```
 
@@ -147,6 +148,14 @@ The dashboard and Logs page provide a `metronome-ctl` input. Enter `help`,
 
 ## SQLite persistence
 
+Storage uses [nim_sqlite](https://github.com/titanomachy/nim-sqlite) with typed
+parameters and rows. Startup records additive schema upgrades in
+`schema_migrations(version, name, applied_at)`. Baseline **v1** preserves existing
+jobs, runs, logs, aggregates, indexes, triggers, and host load samples. Migration,
+seeding, and retention pruning commit together in an immediate transaction; a
+failure rolls them back and closes the connection. Newer schema versions are
+rejected, so an older binary cannot silently modify them.
+
 New databases receive nine demo jobs and sample history once. Restarting keeps
 job settings and lifecycle state, including a resumed `index-sweep`. Existing
 databases are upgraded without recreating removed demos, refilling cleared
@@ -168,12 +177,22 @@ backfills these aggregates from the history still present. The job's history
 table and latest-result badges use retained details.
 
 The dispatcher reuses one SQLite connection, with foreign keys, a five-second
-busy timeout, and [WAL journaling](https://www.sqlite.org/wal.html). Per-job
+busy timeout, a 100-statement cache, and
+[WAL journaling](https://www.sqlite.org/wal.html). Hardened mode disables trusted
+schema behavior and enables SQLite defensive mode; regression tests verify the
+existing aggregate trigger under both normal and hardened profiles. Per-job
 history uses `(job_id, id DESC)` indexes. Keep queries and transactions on the
 dispatcher thread without async suspension. Call `closeDatabase()` after
 `await stopRuntime()` and before deleting or replacing database files. A
 `METRONOME_DB` path change closes the previous connection; initialize the target
 database before use. `:memory:` is supported for disposable sessions.
+
+`databaseIntegrityCheck()` returns `seq[string]`: an empty sequence means
+SQLite's `quick_check` passed; otherwise it contains diagnostic lines. I/O
+failures raise `SqliteError`. This synchronous check does not verify foreign
+keys. `databaseStatus()` continues to report read latency without opening a
+connection. The database module confines a Nim GC-effect workaround for
+`nim_sqlite 0.5.1` to its synchronous, thread-local public I/O boundary.
 
 ## Request security
 
@@ -392,23 +411,25 @@ Render with Agg 1.9.0, `--text-font-family 'DejaVu Sans Mono' --font-size 18
 --last-frame-duration 2`.
 
 [`examples/persistence_safety.nim`](examples/persistence_safety.nim) demonstrates
-restart persistence, UTC failure counts, WAL, age and row-cap pruning, and
-per-job history using a disposable database:
+baseline v1, repeat-safe upgrades, hardened WAL storage, UTC failure counts,
+age and row-cap pruning, typed history, and integrity checks using a disposable database:
 
 ```bash
 nim c --out:build/examples/persistence_safety examples/persistence_safety.nim
 ./build/examples/persistence_safety
 ```
 
-![SQLite restart persistence and bounded history demonstration](assets/persistence-safety.gif)
+![Versioned nim_sqlite persistence and integrity checks](assets/persistence-safety.gif)
 
 [Source recording](docs/recordings/persistence-safety.cast). Capture with
 Asciinema 3.2.1 at 80 columns × 12 rows, using the command in the recording
-header (compile the capture binary with
-`--out:/tmp/metronome-web-persistence-demo`). Render with Agg 1.9.0,
+header (copy `build/examples/persistence_safety` to
+`/tmp/metronome-web-persistence-demo`). Render with Agg 1.9.0,
 `--text-font-family 'DejaVu Sans Mono'
 --font-size 18 --line-height 1.4 --renderer swash --theme github-dark
---idle-time-limit 1 --last-frame-duration 2`.
+--idle-time-limit 1 --last-frame-duration 2`. The verified GIF has 8 frames at
+889 × 328 pixels; its first and last frames have no blank flashes, clipping,
+or cursor remnants.
 
 [`examples/runtime_safety.nim`](examples/runtime_safety.nim) demonstrates
 timeouts, dispatcher responsiveness, stopped-job guards, replacement,
@@ -449,11 +470,12 @@ These paths are ignored by Git; tests do not compile executables into `tests/`.
 
 | Suite | Coverage |
 | --- | --- |
-| [`test_database.nim`](tests/test_database.nim) | SQLite upgrades, retention, UTC cutoffs, and restart persistence |
+| [`test_database.nim`](tests/test_database.nim) | Versioned SQLite upgrades, integrity, rollback, retention, and restart persistence |
 | [`test_runtime.nim`](tests/test_runtime.nim) | Scheduling, timeouts, cancellation, capacity, and lifecycle |
 | [`test_ui.nim`](tests/test_ui.nim) | Rendered status, timestamps, navigation, and form markup |
 | [`test_dsl.nim`](tests/test_dsl.nim) | Compilation of copied DSL and Playground snippets |
 | [`test_security.nim`](tests/test_security.nim) | CSRF, port configuration, editor validation, and inventory redirects |
+| [`test_config.nim`](tests/test_config.nim) | Configuration precedence, validation, file updates, and editor permissions |
 | [`test_http.nim`](tests/test_http.nim) | Production pages, saves, validation, actions, load JSON, Playground, and 404s |
 
 The HTTP and security suites share request/session helpers in
@@ -470,8 +492,8 @@ nim doc --outdir:build/docs src/metronome_web.nim
 
 The UI and startup log label the supported scheduler baseline as **0.5.2+**,
 matching `requires "metronome >= 0.5.2"`; this is not runtime version detection.
-This fixes plan retains the existing Prologue, SQLite connector, and Tailwind
-CLI integrations. Migrating to other stack libraries is outside its scope.
+The roadmap retains Prologue, `std/parsecfg`, and the existing Tailwind CLI
+integration while upgrading persistence to `nim_sqlite`.
 
 `nimble test` compile-checks the actual text extracted from every DSL schedule
 preview with async and thread callbacks, escaped literals, numeric interval
@@ -519,7 +541,7 @@ nimble c -r --out:build/tests/test_database tests/test_database.nim
 nim doc --outdir:build/docs src/database.nim
 ```
 
-`initDatabase()` atomically initializes storage and prunes history.
+`initDatabase()` atomically applies versioned migrations, seeds new storage, and prunes history.
 `pruneHistory()` supports history imported directly through SQLite;
 `jobStats(asOf = "2026-06-15T12:34:56")` and `pruneHistory(asOf = ...)` accept
 a UTC reference time for reproducible calculations, defaulting to SQLite's

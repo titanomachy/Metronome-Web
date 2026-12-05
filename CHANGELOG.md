@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+### Roadmap Category 01 — Typed SQLite persistence and versioned migrations
+
+- Replace the SQLite connector with `nim_sqlite >= 0.5.1`, typed parameters and
+  row unpacking, optional single-row reads, structured `SqliteError`, and
+  immediate transactions for multi-statement writes.
+- Record the non-destructive v1 baseline in `schema_migrations`, preserving
+  existing jobs, history, aggregate counts, triggers, and host load samples.
+  Roll back failed upgrades atomically and reject unsupported newer schemas.
+- Keep dispatcher-local WAL connections, foreign keys, a 5000ms busy timeout,
+  and a 100-statement cache. Verify aggregate triggers under normal and hardened
+  profiles and enable hardened mode. Isolate the dependency's GC-effect
+  inference workaround at the thread-local database boundary.
+- Add `databaseIntegrityCheck()` using `quickCheck`, retain read-latency
+  telemetry, and migrate raw SQL test/example clients to the typed API.
+- Add migration preservation, rollback/retry, schema-version, integrity, and
+  security-profile regressions. Refresh the disposable persistence example,
+  its source recording and README GIF, and persistence API documentation.
+
 ### RBAC, job deletion, Playground/terminal, live telemetry, and offline assets
 
 - Add optional password login (`/login` and `POST /logout`) via `METRONOME_AUTH_FILE`

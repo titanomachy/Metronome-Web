@@ -1,8 +1,11 @@
 ## SQLite persistence for the dashboard's single async dispatcher.
 ## Call `initDatabase` before use and `closeDatabase` after runtime shutdown.
 ## Queries/transactions are synchronous and must never span an async suspension.
+## nim_sqlite 0.5.1's forward declarations lose GC-safety inference. The public
+## I/O boundary asserts that effect locally: all handles, cached statements, and
+## transaction bodies belong to this thread; no GC-managed data crosses threads.
 import std/[monotimes, options, os, strutils, times]
-import db_connector/db_sqlite
+import nim_sqlite
 
 import models
 
@@ -23,27 +26,30 @@ proc dbPath*(): string =
   else:
     getEnv("METRONOME_DB", DefaultDbPath)
 
-proc closeDatabase*() =
+proc closeDatabase*() {.gcsafe.} =
   ## Release this dispatcher's connection; repeated calls are safe. First await
   ## `stopRuntime()` so callbacks cannot write after teardown. Close before
   ## deleting/replacing a database file; changing METRONOME_DB also closes it.
-  if managedDb != nil:
-    managedDb.close()
-    managedDb = nil
-    managedDbPath = ""
+  {.cast(gcsafe).}:
+    if managedDb.isOpen:
+      managedDb.close()
+      managedDbPath = ""
 
 proc databaseConnection(): DbConn =
   let configuredPath = dbPath()
   let path = if configuredPath == ":memory:": configuredPath
              else: absolutePath(configuredPath)
-  if managedDb != nil and managedDbPath == path:
+  if managedDb.isOpen and managedDbPath == path:
     return managedDb
   closeDatabase()
-  let db = open(path, "", "", "")
+  var options = defaultOpenOptions
+  options.busyTimeoutMs = 5000
+  options.cacheSize = 100
+  options.securityProfile = SecurityProfile.hardened
+  let db = openDatabase(path, options)
   try:
-    db.exec(sql"PRAGMA busy_timeout = 5000")
-    db.exec(sql"PRAGMA foreign_keys = ON")
-    db.exec(sql"PRAGMA journal_mode = WAL")
+    db.exec("PRAGMA foreign_keys = ON")
+    db.exec("PRAGMA journal_mode = WAL")
   except:
     db.close()
     raise
@@ -51,18 +57,26 @@ proc databaseConnection(): DbConn =
   managedDbPath = path
   db
 
-proc databaseStatus*(): tuple[name: string; readLatency: Option[Duration]] =
+proc databaseStatus*(): tuple[name: string; readLatency: Option[Duration]] {.gcsafe.} =
   ## Probe the serving connection without opening a new database for telemetry.
-  let path = if managedDb == nil: dbPath() else: managedDbPath
-  result.name = path.extractFilename()
-  if managedDb == nil:
-    return
-  let started = getMonoTime()
-  try:
-    discard managedDb.getValue(sql"SELECT 1 FROM jobs LIMIT 1")
-    result.readLatency = some(getMonoTime() - started)
-  except DbError:
-    result.readLatency = none(Duration)
+  {.cast(gcsafe).}:
+    let path = if managedDb.isOpen: managedDbPath else: dbPath()
+    result.name = path.extractFilename()
+    if not managedDb.isOpen:
+      return
+    let started = getMonoTime()
+    try:
+      discard managedDb.value("SELECT 1 FROM jobs LIMIT 1")
+      result.readLatency = some(getMonoTime() - started)
+    except SqliteError:
+      result.readLatency = none(Duration)
+
+proc databaseIntegrityCheck*(): seq[string] {.gcsafe.} =
+  ## Run SQLite's quick check on the serving connection. Empty means healthy;
+  ## otherwise return SQLite's diagnostic lines. I/O failures raise SqliteError.
+  ## This synchronous diagnostic does not check foreign key relationships.
+  {.cast(gcsafe).}:
+    quickCheck(databaseConnection())
 
 proc timestamp*(value = now()): string =
   ## Canonical UTC storage format: `YYYY-MM-DDTHH:mm:ss`, without a suffix.
@@ -79,15 +93,6 @@ proc positiveSetting(name: string; defaultValue: int): int =
   if result <= 0:
     raise newException(ValueError, name & " must be a positive integer")
 
-template withTransaction(db: DbConn; body: untyped) =
-  db.exec(sql"BEGIN IMMEDIATE")
-  try:
-    body
-    db.exec(sql"COMMIT")
-  except:
-    discard db.tryExec(sql"ROLLBACK")
-    raise
-
 proc effectiveRetentionDays(): int =
   if retentionDays > 0: retentionDays else: HistoryRetentionDays
 
@@ -95,39 +100,40 @@ proc effectiveRetentionRows(): int =
   if retentionRows > 0: retentionRows else: MaxHistoryRows
 
 proc pruneRuns(db: DbConn; asOf: string) =
-  db.exec(sql"""
+  db.exec("""
     DELETE FROM runs
     WHERE completed_at < strftime('%Y-%m-%dT%H:%M:%S', ?, ?)
   """, asOf, "-" & $effectiveRetentionDays() & " days")
-  db.exec(sql"""
+  db.exec("""
     DELETE FROM runs WHERE id <= (
       SELECT id FROM runs ORDER BY id DESC LIMIT 1 OFFSET ?
     )
   """, effectiveRetentionRows())
 
 proc pruneLogs(db: DbConn; asOf: string) =
-  db.exec(sql"""
+  db.exec("""
     DELETE FROM logs
     WHERE created_at < strftime('%Y-%m-%dT%H:%M:%S', ?, ?)
   """, asOf, "-" & $effectiveRetentionDays() & " days")
-  db.exec(sql"""
+  db.exec("""
     DELETE FROM logs WHERE id <= (
       SELECT id FROM logs ORDER BY id DESC LIMIT 1 OFFSET ?
     )
   """, effectiveRetentionRows())
 
-proc pruneHistory*(asOf = "now") =
+proc pruneHistory*(asOf = "now") {.gcsafe.} =
   ## Apply the configured age and row limits to each history table.
   ## `asOf` is a UTC timestamp or SQLite's `now`.
   ## Startup and history writes prune automatically; this also supports callers
   ## that import history directly. Freed SQLite pages are reused, not vacuumed.
-  let db = databaseConnection()
-  db.withTransaction:
-    pruneRuns(db, asOf)
-    pruneLogs(db, asOf)
+  {.cast(gcsafe).}:
+    let db = databaseConnection()
+    db.transaction(TransactionMode.immediate):
+      pruneRuns(db, asOf)
+      pruneLogs(db, asOf)
 
 proc initializeSchema(db: DbConn) =
-  db.exec(sql"""
+  db.exec("""
     CREATE TABLE IF NOT EXISTS jobs (
       id TEXT PRIMARY KEY,
       job_type TEXT NOT NULL,
@@ -145,19 +151,17 @@ proc initializeSchema(db: DbConn) =
     )
   """)
 
-  # SQLite has no portable `ADD COLUMN IF NOT EXISTS` across the versions
-  # supported by db_connector, so upgrade databases created by older builds
-  # after inspecting their current schema.
+  # Inspect legacy columns before applying additive, restart-safe upgrades.
   var jobColumns: seq[string]
-  for row in db.fastRows(sql"PRAGMA table_info(jobs)"):
-    jobColumns.add(row[1])
+  for row in db.iterate("PRAGMA table_info(jobs)"):
+    jobColumns.add(row[1].fromDb(string))
   if "execution_command" notin jobColumns:
-    db.exec(sql"ALTER TABLE jobs ADD COLUMN execution_command TEXT NOT NULL DEFAULT ''")
+    db.exec("ALTER TABLE jobs ADD COLUMN execution_command TEXT NOT NULL DEFAULT ''")
   if "working_directory" notin jobColumns:
-    db.exec(sql"ALTER TABLE jobs ADD COLUMN working_directory TEXT NOT NULL DEFAULT ''")
+    db.exec("ALTER TABLE jobs ADD COLUMN working_directory TEXT NOT NULL DEFAULT ''")
   if "execution_timeout_ms" notin jobColumns:
-    db.exec(sql"ALTER TABLE jobs ADD COLUMN execution_timeout_ms INTEGER NOT NULL DEFAULT 60000")
-  db.exec(sql"""
+    db.exec("ALTER TABLE jobs ADD COLUMN execution_timeout_ms INTEGER NOT NULL DEFAULT 60000")
+  db.exec("""
     CREATE TABLE IF NOT EXISTS runs (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       job_id TEXT NOT NULL,
@@ -169,7 +173,7 @@ proc initializeSchema(db: DbConn) =
       FOREIGN KEY(job_id) REFERENCES jobs(id) ON DELETE CASCADE
     )
   """)
-  db.exec(sql"""
+  db.exec("""
     CREATE TABLE IF NOT EXISTS logs (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       job_id TEXT,
@@ -178,12 +182,12 @@ proc initializeSchema(db: DbConn) =
       created_at TEXT NOT NULL
     )
   """)
-  db.exec(sql"CREATE INDEX IF NOT EXISTS idx_runs_job_time ON runs(job_id, started_at DESC)")
-  db.exec(sql"CREATE INDEX IF NOT EXISTS idx_runs_job_id ON runs(job_id, id DESC)")
-  db.exec(sql"CREATE INDEX IF NOT EXISTS idx_runs_completed_time ON runs(completed_at)")
-  db.exec(sql"CREATE INDEX IF NOT EXISTS idx_logs_time ON logs(created_at DESC)")
-  db.exec(sql"CREATE INDEX IF NOT EXISTS idx_logs_job_id ON logs(job_id, id DESC)")
-  db.exec(sql"""
+  db.exec("CREATE INDEX IF NOT EXISTS idx_runs_job_time ON runs(job_id, started_at DESC)")
+  db.exec("CREATE INDEX IF NOT EXISTS idx_runs_job_id ON runs(job_id, id DESC)")
+  db.exec("CREATE INDEX IF NOT EXISTS idx_runs_completed_time ON runs(completed_at)")
+  db.exec("CREATE INDEX IF NOT EXISTS idx_logs_time ON logs(created_at DESC)")
+  db.exec("CREATE INDEX IF NOT EXISTS idx_logs_job_id ON logs(job_id, id DESC)")
+  db.exec("""
     CREATE TABLE IF NOT EXISTS system_load_samples (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       sampled_at TEXT NOT NULL,
@@ -193,21 +197,22 @@ proc initializeSchema(db: DbConn) =
       cpu_count INTEGER NOT NULL
     )
   """)
-  db.exec(sql"CREATE INDEX IF NOT EXISTS idx_system_load_time ON system_load_samples(sampled_at)")
+  db.exec("CREATE INDEX IF NOT EXISTS idx_system_load_time ON system_load_samples(sampled_at)")
 
+proc normalizeRunTimestamps(db: DbConn) =
   # Older demo runs used SQLite's space separator. Normalize them so indexed
   # text comparisons use the same UTC representation as live writes.
-  db.exec(sql"""
+  db.exec("""
     UPDATE runs SET started_at = replace(started_at, ' ', 'T'),
                     completed_at = replace(completed_at, ' ', 'T')
     WHERE substr(started_at, 11, 1) = ' ' OR substr(completed_at, 11, 1) = ' '
   """)
 
 proc initializeRunAggregates(db: DbConn) =
-  let firstMigration = db.getValue(sql"""
+  let firstMigration = db.value("""
     SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'run_aggregates'
-  """) == "0"
-  db.exec(sql"""
+  """).get.fromDb(int) == 0
+  db.exec("""
     CREATE TABLE IF NOT EXISTS run_aggregates (
       job_id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
       total INTEGER NOT NULL,
@@ -217,14 +222,14 @@ proc initializeRunAggregates(db: DbConn) =
     )
   """)
   if firstMigration:
-    db.exec(sql"""
+    db.exec("""
       INSERT INTO run_aggregates
       SELECT job_id, COUNT(*), SUM(status IN ('failed', 'timeout')),
              SUM(duration_ms),
              MAX(CASE WHEN status IN ('failed', 'timeout') THEN started_at END)
       FROM runs WHERE job_id IN (SELECT id FROM jobs) GROUP BY job_id
     """)
-  db.exec(sql"""
+  db.exec("""
     CREATE TRIGGER IF NOT EXISTS count_completed_run AFTER INSERT ON runs
     BEGIN
       INSERT INTO run_aggregates(job_id, total, failed, duration_ms, latest_failure)
@@ -240,9 +245,27 @@ proc initializeRunAggregates(db: DbConn) =
           THEN excluded.latest_failure ELSE latest_failure END;
     END
   """)
-  db.exec(sql"""
+  db.exec("""
     CREATE INDEX IF NOT EXISTS idx_aggregates_failure ON run_aggregates(latest_failure)
   """)
+
+proc migrateSchema(db: DbConn) =
+  db.exec("""
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+      version INTEGER PRIMARY KEY,
+      name TEXT NOT NULL,
+      applied_at TEXT NOT NULL
+    )
+  """)
+  let version = db.value("SELECT COALESCE(MAX(version), 0) FROM schema_migrations").get.fromDb(int)
+  if version > 1:
+    raise newException(ValueError, "Database schema is newer than this application supports")
+  if version < 1:
+    initializeSchema(db)
+    normalizeRunTimestamps(db)
+    initializeRunAggregates(db)
+    db.exec("INSERT INTO schema_migrations(version, name, applied_at) VALUES (1, ?, ?)",
+      "nim_sqlite baseline", timestamp())
 
 proc seedDemoData(db: DbConn) =
   let current = timestamp()
@@ -267,7 +290,7 @@ proc seedDemoData(db: DbConn) =
       "printf '%s\\n' 'Daily report generated'")
   ]
   for (id, kind, expression, intervalSeconds, description, executionCommand) in jobs:
-    db.exec(sql"""
+    db.exec("""
       INSERT INTO jobs
         (id, job_type, expression, interval_seconds, async_enabled, throttle_ms,
          state, description, execution_command, created_at, updated_at)
@@ -286,7 +309,7 @@ proc seedDemoData(db: DbConn) =
     ("email-burst", "success", 133, "Email batch accepted")
   ]
   for (jobId, status, duration, message) in seedRuns:
-    db.exec(sql"""
+    db.exec("""
       INSERT INTO runs(job_id, started_at, completed_at, status, duration_ms, message)
       VALUES (?, strftime('%Y-%m-%dT%H:%M:%S', 'now', '-' || ? || ' minutes'),
         strftime('%Y-%m-%dT%H:%M:%S', 'now'), ?, ?, ?)
@@ -301,87 +324,87 @@ proc seedDemoData(db: DbConn) =
     ("warm-cache", "info", "Retry (1/3) for 'warm-cache' starting...")
   ]
   for (jobId, level, message) in seedLogs:
-    db.exec(sql"INSERT INTO logs(job_id, level, message, created_at) VALUES (?, ?, ?, ?)",
+    db.exec("INSERT INTO logs(job_id, level, message, created_at) VALUES (?, ?, ?, ?)",
       jobId, level, message, current)
 
-proc initDatabase*(path = ""; historyDays = 0; historyRows = 0) =
-  ## Reopen a managed connection, atomically upgrade/seed, and prune history.
+proc initDatabase*(path = ""; historyDays = 0; historyRows = 0) {.gcsafe.} =
+  ## Reopen a managed connection and apply versioned additive migrations,
+  ## seeding, and retention pruning in one immediate transaction. Unsupported
+  ## newer schemas raise ValueError; SQLite failures raise SqliteError.
   ## Only a database without user tables is seeded, including empty SQLite
   ## files. Existing schemas with no remaining jobs/history stay empty.
   ## Await runtime shutdown before reinitializing a live database.
-  let days = if historyDays > 0: historyDays
-             else: positiveSetting("METRONOME_HISTORY_DAYS", HistoryRetentionDays)
-  let rows = if historyRows > 0: historyRows
-             else: positiveSetting("METRONOME_HISTORY_ROWS", MaxHistoryRows)
-  configuredDbPath = path
-  closeDatabase()
-  let db = databaseConnection()
-  retentionDays = days
-  retentionRows = rows
-  try:
-    db.withTransaction:
-      let isNewDatabase = db.getValue(sql"""
-        SELECT COUNT(*) FROM sqlite_master
-        WHERE type = 'table' AND name NOT LIKE 'sqlite_%'
-      """) == "0"
-      initializeSchema(db)
-      initializeRunAggregates(db)
-      if isNewDatabase:
-        seedDemoData(db)
-      pruneRuns(db, "now")
-      pruneLogs(db, "now")
-  except:
+  {.cast(gcsafe).}:
+    let days = if historyDays > 0: historyDays
+               else: positiveSetting("METRONOME_HISTORY_DAYS", HistoryRetentionDays)
+    let rows = if historyRows > 0: historyRows
+               else: positiveSetting("METRONOME_HISTORY_ROWS", MaxHistoryRows)
+    configuredDbPath = path
     closeDatabase()
-    raise
+    let db = databaseConnection()
+    retentionDays = days
+    retentionRows = rows
+    try:
+      db.transaction(TransactionMode.immediate):
+        let isNewDatabase = db.value("""
+          SELECT COUNT(*) FROM sqlite_master
+          WHERE type = 'table' AND name NOT LIKE 'sqlite_%'
+        """).get.fromDb(int) == 0
+        migrateSchema(db)
+        normalizeRunTimestamps(db)
+        if isNewDatabase:
+          seedDemoData(db)
+        pruneRuns(db, "now")
+        pruneLogs(db, "now")
+    except:
+      closeDatabase()
+      raise
 
-proc rowToJob(row: Row): Job =
-  Job(
-    id: row[0],
-    kind: parseJobKind(row[1]),
-    expression: row[2],
-    intervalSeconds: row[3].parseIntOr(),
-    asyncEnabled: row[4] == "1",
-    throttleMs: row[5].parseIntOr(),
-    state: parseJobState(row[6]),
-    description: row[7],
-    executionCommand: row[8],
-    workingDirectory: row[9],
-    createdAt: row[10],
-    updatedAt: row[11],
-    executionTimeoutMs: row[12].parseIntOr(DefaultCommandTimeoutMs)
-  )
+proc rowToJob(row: ResultRow): Job =
+  let (id, kind, expression, intervalSeconds, asyncEnabled, throttleMs, state,
+       description, executionCommand, workingDirectory, createdAt, updatedAt,
+       executionTimeoutMs) = row.unpack((string, string, string, int, bool, int,
+         string, string, string, string, string, string, int))
+  Job(id: id, kind: parseJobKind(kind), expression: expression,
+    intervalSeconds: intervalSeconds, asyncEnabled: asyncEnabled,
+    throttleMs: throttleMs, state: parseJobState(state), description: description,
+    executionCommand: executionCommand, workingDirectory: workingDirectory,
+    createdAt: createdAt, updatedAt: updatedAt, executionTimeoutMs: executionTimeoutMs)
 
-proc listJobs*(query = ""): seq[Job] =
-  let db = databaseConnection()
-  let pattern = "%" & query.multiReplace(("!", "!!"), ("%", "!%"), ("_", "!_")) & "%"
-  for row in db.fastRows(sql"""
-    SELECT id, job_type, expression, interval_seconds, async_enabled,
-           throttle_ms, state, description, execution_command,
-           working_directory, created_at, updated_at, execution_timeout_ms
-    FROM jobs
-    WHERE ? = '' OR id LIKE ? ESCAPE '!' OR description LIKE ? ESCAPE '!'
-    ORDER BY CASE state WHEN 'running' THEN 0 WHEN 'paused' THEN 1 ELSE 2 END, id
-  """, query, pattern, pattern):
-    result.add rowToJob(row)
+proc listJobs*(query = ""): seq[Job] {.gcsafe.} =
+  {.cast(gcsafe).}:
+    let db = databaseConnection()
+    let pattern = "%" & query.multiReplace(("!", "!!"), ("%", "!%"), ("_", "!_")) & "%"
+    for row in db.iterate("""
+      SELECT id, job_type, expression, interval_seconds, async_enabled,
+             throttle_ms, state, description, execution_command,
+             working_directory, created_at, updated_at, execution_timeout_ms
+      FROM jobs
+      WHERE ? = '' OR id LIKE ? ESCAPE '!' OR description LIKE ? ESCAPE '!'
+      ORDER BY CASE state WHEN 'running' THEN 0 WHEN 'paused' THEN 1 ELSE 2 END, id
+    """, query, pattern, pattern):
+      result.add rowToJob(row)
 
-proc getJob*(id: string): Job =
-  let db = databaseConnection()
-  let row = db.getRow(sql"""
-    SELECT id, job_type, expression, interval_seconds, async_enabled,
-           throttle_ms, state, description, execution_command,
-           working_directory, created_at, updated_at, execution_timeout_ms
-    FROM jobs WHERE id = ?
-  """, id)
-  if row.len > 0 and row[0].len > 0:
-    result = rowToJob(row)
+proc getJob*(id: string): Job {.gcsafe.} =
+  {.cast(gcsafe).}:
+    let db = databaseConnection()
+    let row = db.one("""
+      SELECT id, job_type, expression, interval_seconds, async_enabled,
+             throttle_ms, state, description, execution_command,
+             working_directory, created_at, updated_at, execution_timeout_ms
+      FROM jobs WHERE id = ?
+    """, id)
+    if row.isSome:
+      result = rowToJob(row.get)
 
-proc jobExists*(id: string): bool =
-  let db = databaseConnection()
-  db.getValue(sql"SELECT COUNT(*) FROM jobs WHERE id = ?", id).parseIntOr() > 0
+proc jobExists*(id: string): bool {.gcsafe.} =
+  {.cast(gcsafe).}:
+    let db = databaseConnection()
+    db.value("SELECT COUNT(*) FROM jobs WHERE id = ?", id).get.fromDb(int) > 0
 
 proc insertJob(db: DbConn; job: Job) =
   let current = timestamp()
-  db.exec(sql"""
+  db.exec("""
     INSERT INTO jobs
       (id, job_type, expression, interval_seconds, async_enabled, throttle_ms,
        state, description, execution_command, working_directory, created_at,
@@ -391,188 +414,194 @@ proc insertJob(db: DbConn; job: Job) =
     int(job.asyncEnabled), job.throttleMs, $job.state, job.description,
     job.executionCommand, job.workingDirectory, current, current, job.executionTimeoutMs)
 
-proc insertJob*(job: Job) =
-  databaseConnection().insertJob(job)
+proc insertJob*(job: Job) {.gcsafe.} =
+  {.cast(gcsafe).}:
+    databaseConnection().insertJob(job)
 
 proc insertLog(db: DbConn; jobId, level, message: string) =
-  db.exec(sql"INSERT INTO logs(job_id, level, message, created_at) VALUES (?, ?, ?, ?)",
+  db.exec("INSERT INTO logs(job_id, level, message, created_at) VALUES (?, ?, ?, ?)",
     jobId, level, message, timestamp())
 
-proc deployJobs*(jobs: openArray[Job]): string =
+proc deployJobs*(jobs: openArray[Job]): string {.gcsafe.} =
   ## Persist the batch and deployment logs together, or return the existing ID.
-  let db = databaseConnection()
-  db.withTransaction:
-    for job in jobs:
-      if db.getValue(sql"SELECT id FROM jobs WHERE id = ?", job.id).len > 0:
-        result = job.id
-        break
-    if result.len == 0:
+  {.cast(gcsafe).}:
+    let db = databaseConnection()
+    db.transaction(TransactionMode.immediate):
       for job in jobs:
-        db.insertJob(job)
-        db.insertLog(job.id, "info", "Job '" & job.id & "' deployed from the Playground.")
-      pruneLogs(db, "now")
+        if db.value("SELECT id FROM jobs WHERE id = ?", job.id).isSome:
+          result = job.id
+          break
+      if result.len == 0:
+        for job in jobs:
+          db.insertJob(job)
+          db.insertLog(job.id, "info", "Job '" & job.id & "' deployed from the Playground.")
+        pruneLogs(db, "now")
 
-proc deleteJobData*(id: string): bool =
+proc deleteJobData*(id: string): bool {.gcsafe.} =
   ## Delete the job, its runs, aggregates, and associated logs atomically.
-  let db = databaseConnection()
-  db.withTransaction:
-    result = db.execAffectedRows(sql"DELETE FROM jobs WHERE id = ?", id) > 0
-    if result:
-      db.exec(sql"DELETE FROM logs WHERE job_id = ?", id)
-      db.insertLog("", "warn", "Job '" & id & "' deleted.")
+  {.cast(gcsafe).}:
+    let db = databaseConnection()
+    db.transaction(TransactionMode.immediate):
+      db.exec("DELETE FROM jobs WHERE id = ?", id)
+      result = db.changes() > 0
+      if result:
+        db.exec("DELETE FROM logs WHERE job_id = ?", id)
+        db.insertLog("", "warn", "Job '" & id & "' deleted.")
+        pruneLogs(db, "now")
+
+proc updateJob*(job: Job) {.gcsafe.} =
+  {.cast(gcsafe).}:
+    let db = databaseConnection()
+    db.exec("""
+      UPDATE jobs
+      SET job_type = ?, expression = ?, interval_seconds = ?, async_enabled = ?,
+          throttle_ms = ?, state = ?, description = ?, execution_command = ?,
+          working_directory = ?, updated_at = ?, execution_timeout_ms = ?
+      WHERE id = ?
+    """, $job.kind, job.expression, job.intervalSeconds, int(job.asyncEnabled),
+      job.throttleMs, $job.state, job.description, job.executionCommand,
+      job.workingDirectory, timestamp(), job.executionTimeoutMs, job.id)
+
+proc updateJobState*(id: string; state: JobState) {.gcsafe.} =
+  {.cast(gcsafe).}:
+    let db = databaseConnection()
+    db.exec("UPDATE jobs SET state = ?, updated_at = ? WHERE id = ?",
+      $state, timestamp(), id)
+
+proc addLog*(jobId, level, message: string) {.gcsafe.} =
+  ## Insert and prune logs in one transaction. Empty job IDs are global logs.
+  {.cast(gcsafe).}:
+    let db = databaseConnection()
+    db.transaction(TransactionMode.immediate):
+      db.insertLog(jobId, level, message)
       pruneLogs(db, "now")
 
-proc updateJob*(job: Job) =
-  let db = databaseConnection()
-  db.exec(sql"""
-    UPDATE jobs
-    SET job_type = ?, expression = ?, interval_seconds = ?, async_enabled = ?,
-        throttle_ms = ?, state = ?, description = ?, execution_command = ?,
-        working_directory = ?, updated_at = ?, execution_timeout_ms = ?
-    WHERE id = ?
-  """, $job.kind, job.expression, job.intervalSeconds, int(job.asyncEnabled),
-    job.throttleMs, $job.state, job.description, job.executionCommand,
-    job.workingDirectory, timestamp(), job.executionTimeoutMs, job.id)
-
-proc updateJobState*(id: string; state: JobState) =
-  let db = databaseConnection()
-  db.exec(sql"UPDATE jobs SET state = ?, updated_at = ? WHERE id = ?",
-    $state, timestamp(), id)
-
-proc addLog*(jobId, level, message: string) =
-  ## Insert and prune logs in one transaction. Empty job IDs are global logs.
-  let db = databaseConnection()
-  db.withTransaction:
-    db.insertLog(jobId, level, message)
-    pruneLogs(db, "now")
-
-proc addRun*(jobId, status, message: string; startedAt: string; durationMs: int) =
+proc addRun*(jobId, status, message: string; startedAt: string; durationMs: int) {.gcsafe.} =
   ## Insert and prune completed runs atomically. `startedAt` must use
   ## `timestamp()`'s UTC format. Retention age is measured from completion.
-  let db = databaseConnection()
-  db.withTransaction:
-    db.exec(sql"""
-      INSERT INTO runs(job_id, started_at, completed_at, status, duration_ms, message)
-      VALUES (?, ?, ?, ?, ?, ?)
-    """, jobId, startedAt, timestamp(), status, durationMs, message)
-    pruneRuns(db, "now")
+  {.cast(gcsafe).}:
+    let db = databaseConnection()
+    db.transaction(TransactionMode.immediate):
+      db.exec("""
+        INSERT INTO runs(job_id, started_at, completed_at, status, duration_ms, message)
+        VALUES (?, ?, ?, ?, ?, ?)
+      """, jobId, startedAt, timestamp(), status, durationMs, message)
+      pruneRuns(db, "now")
 
-proc rowToRun(row: Row): Run =
-  Run(id: row[0].parseIntOr(), jobId: row[1], startedAt: row[2],
-    completedAt: row[3], status: row[4], durationMs: row[5].parseIntOr(),
-    message: row[6])
+proc rowToRun(row: ResultRow): Run =
+  let (id, jobId, startedAt, completedAt, status, durationMs, message) =
+    row.unpack((int, string, string, string, string, int, string))
+  Run(id: id, jobId: jobId, startedAt: startedAt, completedAt: completedAt,
+    status: status, durationMs: durationMs, message: message)
 
-proc recentRuns*(limit = 10; jobId = ""): seq[Run] =
+proc recentRuns*(limit = 10; jobId = ""): seq[Run] {.gcsafe.} =
   ## Read newest insertion IDs, optionally using the per-job ordered index.
-  let db = databaseConnection()
-  let rows = if jobId.len == 0:
-    db.getAllRows(sql"""
-      SELECT id, job_id, started_at, completed_at, status, duration_ms, message
-      FROM runs ORDER BY id DESC LIMIT ?
-    """, limit)
-  else:
-    db.getAllRows(sql"""
-      SELECT id, job_id, started_at, completed_at, status, duration_ms, message
-      FROM runs WHERE job_id = ? ORDER BY id DESC LIMIT ?
-    """, jobId, limit)
-  for row in rows:
-    result.add rowToRun(row)
+  {.cast(gcsafe).}:
+    let db = databaseConnection()
+    let rows = if jobId.len == 0:
+      db.all("""
+        SELECT id, job_id, started_at, completed_at, status, duration_ms, message
+        FROM runs ORDER BY id DESC LIMIT ?
+      """, limit)
+    else:
+      db.all("""
+        SELECT id, job_id, started_at, completed_at, status, duration_ms, message
+        FROM runs WHERE job_id = ? ORDER BY id DESC LIMIT ?
+      """, jobId, limit)
+    for row in rows:
+      result.add rowToRun(row)
 
-proc latestRuns*(): seq[Run] =
+proc latestRuns*(): seq[Run] {.gcsafe.} =
   ## Return the most recent persisted execution for every job. Keeping this as
   ## one query avoids both an N+1 lookup and high-frequency jobs hiding older
   ## jobs from dashboard and inventory status calculations.
-  let db = databaseConnection()
-  for row in db.fastRows(sql"""
-    SELECT r.id, r.job_id, r.started_at, r.completed_at, r.status,
-           r.duration_ms, r.message
-    FROM runs r
-    INNER JOIN (
-      SELECT job_id, MAX(id) AS latest_id
-      FROM runs
-      GROUP BY job_id
-    ) latest ON latest.latest_id = r.id
-    ORDER BY r.id DESC
-  """):
-    result.add rowToRun(row)
+  {.cast(gcsafe).}:
+    let db = databaseConnection()
+    for row in db.iterate("""
+      SELECT r.id, r.job_id, r.started_at, r.completed_at, r.status,
+             r.duration_ms, r.message
+      FROM runs r
+      INNER JOIN (
+        SELECT job_id, MAX(id) AS latest_id
+        FROM runs
+        GROUP BY job_id
+      ) latest ON latest.latest_id = r.id
+      ORDER BY r.id DESC
+    """):
+      result.add rowToRun(row)
 
-proc recentLogs*(limit = 12; jobId = ""): seq[LogEntry] =
+proc recentLogs*(limit = 12; jobId = ""): seq[LogEntry] {.gcsafe.} =
   ## Read newest insertion IDs; an empty job ID includes global log entries.
-  let db = databaseConnection()
-  let rows = if jobId.len == 0:
-    db.getAllRows(sql"""
-      SELECT id, COALESCE(job_id, ''), level, message, created_at
-      FROM logs ORDER BY id DESC LIMIT ?
-    """, limit)
-  else:
-    db.getAllRows(sql"""
-      SELECT id, COALESCE(job_id, ''), level, message, created_at
-      FROM logs WHERE job_id = ? ORDER BY id DESC LIMIT ?
-    """, jobId, limit)
-  for row in rows:
-    result.add LogEntry(
-      id: row[0].parseIntOr(), jobId: row[1], level: row[2],
-      message: row[3], createdAt: row[4]
-    )
+  {.cast(gcsafe).}:
+    let db = databaseConnection()
+    let rows = if jobId.len == 0:
+      db.all("""
+        SELECT id, COALESCE(job_id, ''), level, message, created_at
+        FROM logs ORDER BY id DESC LIMIT ?
+      """, limit)
+    else:
+      db.all("""
+        SELECT id, COALESCE(job_id, ''), level, message, created_at
+        FROM logs WHERE job_id = ? ORDER BY id DESC LIMIT ?
+      """, jobId, limit)
+    for row in rows:
+      let (id, jobId, level, message, createdAt) =
+        row.unpack((int, string, string, string, string))
+      result.add LogEntry(id: id, jobId: jobId, level: level,
+        message: message, createdAt: createdAt)
 
-proc parseFloatOr(value: string; fallback = 0.0): float =
-  try:
-    value.parseFloat
-  except ValueError:
-    fallback
+proc addSystemLoadSample*(sample: SystemLoadSample) {.gcsafe.} =
+  {.cast(gcsafe).}:
+    let db = databaseConnection()
+    db.transaction(TransactionMode.immediate):
+      db.exec("""
+        INSERT INTO system_load_samples
+          (sampled_at, load_1, load_5, load_15, cpu_count)
+        VALUES (?, ?, ?, ?, ?)
+      """, sample.sampledAt, sample.oneMinute, sample.fiveMinutes,
+        sample.fifteenMinutes, sample.cpuCount)
+      db.exec("""
+        DELETE FROM system_load_samples
+        WHERE sampled_at < strftime('%Y-%m-%dT%H:%M:%S', 'now', '-7 hours')
+      """)
 
-proc addSystemLoadSample*(sample: SystemLoadSample) =
-  let db = databaseConnection()
-  db.exec(sql"""
-    INSERT INTO system_load_samples
-      (sampled_at, load_1, load_5, load_15, cpu_count)
-    VALUES (?, ?, ?, ?, ?)
-  """, sample.sampledAt, sample.oneMinute, sample.fiveMinutes,
-    sample.fifteenMinutes, sample.cpuCount)
-  db.exec(sql"""
-    DELETE FROM system_load_samples
-    WHERE sampled_at < strftime('%Y-%m-%dT%H:%M:%S', 'now', '-7 hours')
-  """)
+proc recentSystemLoad*(hours = 6): seq[SystemLoadSample] {.gcsafe.} =
+  {.cast(gcsafe).}:
+    let db = databaseConnection()
+    let window = "-" & $max(1, hours) & " hours"
+    for row in db.iterate("""
+      SELECT sampled_at, load_1, load_5, load_15, cpu_count
+      FROM system_load_samples
+      WHERE sampled_at >= strftime('%Y-%m-%dT%H:%M:%S', 'now', ?)
+      ORDER BY sampled_at ASC, id ASC
+    """, window):
+      let (sampledAt, oneMinute, fiveMinutes, fifteenMinutes, cpuCount) =
+        row.unpack((string, float, float, float, int))
+      result.add SystemLoadSample(sampledAt: sampledAt, oneMinute: oneMinute,
+        fiveMinutes: fiveMinutes, fifteenMinutes: fifteenMinutes, cpuCount: cpuCount)
 
-proc recentSystemLoad*(hours = 6): seq[SystemLoadSample] =
-  let db = databaseConnection()
-  let window = "-" & $max(1, hours) & " hours"
-  for row in db.fastRows(sql"""
-    SELECT sampled_at, load_1, load_5, load_15, cpu_count
-    FROM system_load_samples
-    WHERE sampled_at >= strftime('%Y-%m-%dT%H:%M:%S', 'now', ?)
-    ORDER BY sampled_at ASC, id ASC
-  """, window):
-    result.add SystemLoadSample(
-      sampledAt: row[0],
-      oneMinute: row[1].parseFloatOr(),
-      fiveMinutes: row[2].parseFloatOr(),
-      fifteenMinutes: row[3].parseFloatOr(),
-      cpuCount: row[4].parseIntOr()
-    )
-
-proc jobStats*(asOf = "now"): tuple[total, running, paused, failed: int] =
+proc jobStats*(asOf = "now"): tuple[total, running, paused, failed: int] {.gcsafe.} =
   ## Count jobs and distinct jobs that failed since the inclusive 24-hour cutoff.
   ## `asOf` is a UTC timestamp or SQLite's `now`, useful for reproducible reports.
   ## The newest failure of each job remains available after detail pruning.
-  let db = databaseConnection()
-  result.total = db.getValue(sql"SELECT COUNT(*) FROM jobs").parseIntOr()
-  result.running = db.getValue(sql"SELECT COUNT(*) FROM jobs WHERE state = 'running'").parseIntOr()
-  result.paused = db.getValue(sql"SELECT COUNT(*) FROM jobs WHERE state = 'paused'").parseIntOr()
-  result.failed = db.getValue(sql"""
-    SELECT COUNT(*) FROM run_aggregates JOIN jobs ON jobs.id = run_aggregates.job_id
-    WHERE latest_failure >= strftime('%Y-%m-%dT%H:%M:%S', ?, '-1 day')
-  """, asOf).parseIntOr()
+  {.cast(gcsafe).}:
+    let db = databaseConnection()
+    result.total = db.value("SELECT COUNT(*) FROM jobs").get.fromDb(int)
+    result.running = db.value("SELECT COUNT(*) FROM jobs WHERE state = 'running'").get.fromDb(int)
+    result.paused = db.value("SELECT COUNT(*) FROM jobs WHERE state = 'paused'").get.fromDb(int)
+    result.failed = db.value("""
+      SELECT COUNT(*) FROM run_aggregates JOIN jobs ON jobs.id = run_aggregates.job_id
+      WHERE latest_failure >= strftime('%Y-%m-%dT%H:%M:%S', ?, '-1 day')
+    """, asOf).get.fromDb(int)
 
-proc runTotals*(jobId: string): tuple[total, failed: int; avgDuration: float] =
+proc runTotals*(jobId: string): tuple[total, failed: int; avgDuration: float] {.gcsafe.} =
   ## Aggregate all executions tracked since migration, including retained
   ## history backfilled when upgrading an existing database.
-  let db = databaseConnection()
-  let row = db.getRow(sql"""
-    SELECT total, failed, CAST(duration_ms AS REAL) / total
-    FROM run_aggregates WHERE job_id = ?
-  """, jobId)
-  result.total = row[0].parseIntOr()
-  result.failed = row[1].parseIntOr()
-  try: result.avgDuration = row[2].parseFloat
-  except ValueError: result.avgDuration = 0
+  {.cast(gcsafe).}:
+    let db = databaseConnection()
+    let row = db.one("""
+      SELECT total, failed, CAST(duration_ms AS REAL) / total
+      FROM run_aggregates WHERE job_id = ?
+    """, jobId)
+    if row.isSome:
+      result = row.get.unpack((int, int, float))

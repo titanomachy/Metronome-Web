@@ -538,6 +538,12 @@ proc newDashboardApp*(cfg: AppConfig; installShutdownHook = true): Prologue =
   app.use(staticFileMiddleware("public", "node_modules/htmx.org/dist"))
   app.addRoute("/app.css", redirectTo("public/app.css"), HttpGet)
   app.addRoute("/app.js", redirectTo("public/app.js"), HttpGet)
+  app.addRoute("/favicon.svg",
+    redirectTo("public/favicon.svg", mimetype = "image/svg+xml", charset = ""), HttpGet)
+  for pngIcon in ["/favicon-32x32.png", "/apple-touch-icon.png",
+      "/icons/icon-192.png", "/icons/icon-512.png"]:
+    app.addRoute(pngIcon,
+      redirectTo("public" & pngIcon, mimetype = "image/png", charset = ""), HttpGet)
   for font in ["inter", "jetbrains-mono", "material-symbols-outlined"]:
     let path = "/fonts/" & font & ".woff2"
     app.addRoute(path, redirectTo("public" & path, mimetype = "font/woff2", charset = ""), HttpGet)

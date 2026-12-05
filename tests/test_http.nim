@@ -441,6 +441,22 @@ scheduler schedules:
         check response.headers["referrer-policy"] == "same-origin"
         check not response.headers.hasKey("set-cookie")
         check response.body.startsWith("wOF2")
+      let svgIcon = client.get("http://127.0.0.1:" & $port & "/favicon.svg")
+      check svgIcon.code == Http200
+      check svgIcon.headers["content-type"] == "image/svg+xml"
+      check svgIcon.headers["cache-control"] == "private, max-age=3600"
+      check svgIcon.headers["referrer-policy"] == "same-origin"
+      check not svgIcon.headers.hasKey("set-cookie")
+      check svgIcon.body.contains("<svg")
+      for pngPath in ["/favicon-32x32.png", "/apple-touch-icon.png",
+          "/icons/icon-192.png", "/icons/icon-512.png"]:
+        let response = client.get("http://127.0.0.1:" & $port & pngPath)
+        check response.code == Http200
+        check response.headers["content-type"] == "image/png"
+        check response.headers["cache-control"] == "private, max-age=3600"
+        check response.headers["referrer-policy"] == "same-origin"
+        check not response.headers.hasKey("set-cookie")
+        check response.body.startsWith("\x89PNG\r\n\x1a\n")
       let missing = client.get("http://127.0.0.1:" & $port & "/fonts/missing.woff2")
       check missing.code == Http404
       check missing.headers["cache-control"] == "no-store"

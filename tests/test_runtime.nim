@@ -1,6 +1,6 @@
 import std/[asyncdispatch, options, os, sequtils, strutils, times, unittest]
 import metronome
-import db_connector/db_sqlite
+import nim_sqlite
 
 import ../src/[database, models, runtime, system_metrics]
 
@@ -181,8 +181,8 @@ suite "Metronome dashboard runtime":
       registerJob(job, startImmediately = true)
       if revision == "replaced-error":
         replaceJob(job)
-      let db = open(TestDb, "", "", "")
-      db.exec(sql"DELETE FROM jobs WHERE id = ?", job.id)
+      let db = openDatabase(TestDb)
+      db.exec("DELETE FROM jobs WHERE id = ?", job.id)
       db.close()
       check waitFor waitUntilRuntimeError("Unknown job: " & job.id)
       discard stopJob(job.id)

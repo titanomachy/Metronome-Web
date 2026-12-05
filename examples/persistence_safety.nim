@@ -1,32 +1,32 @@
 ## Finite persistence demo; all changes use a disposable SQLite database.
 ## Compile: nim c --out:build/examples/persistence_safety examples/persistence_safety.nim
 ## Run: ./build/examples/persistence_safety
-import std/[os, parseopt, strutils, tempfiles, times]
-import db_connector/db_sqlite
+import std/[os, parseopt, tempfiles, times]
+import nim_sqlite
 
 import ../src/[database, models]
 
 proc importHistory() =
   # Direct imports bypass application writes, so explicitly prune afterward.
-  let db = open(dbPath(), "", "", "")
+  let db = openDatabase(dbPath())
   defer: db.close()
-  doAssert db.getValue(sql"PRAGMA journal_mode") == "wal"
-  db.exec(sql"""
+  doAssert db.value("PRAGMA journal_mode").get.fromDb(string) == "wal"
+  db.exec("""
     INSERT INTO runs(job_id, started_at, completed_at, status, message)
     VALUES ('tick', '2000-01-01T00:00:00', '2000-01-01T00:00:00',
       'failed', 'expired import')
   """)
-  db.exec(sql"""
+  db.exec("""
     INSERT INTO logs(level, message, created_at)
     VALUES ('info', 'expired import', '2000-01-01T00:00:00')
   """)
   pruneHistory()
-  doAssert db.getValue(sql"SELECT COUNT(*) FROM runs WHERE message = 'expired import'") == "0"
-  doAssert db.getValue(sql"SELECT COUNT(*) FROM logs WHERE message = 'expired import'") == "0"
+  doAssert db.value("SELECT COUNT(*) FROM runs WHERE message = 'expired import'").get.fromDb(int) == 0
+  doAssert db.value("SELECT COUNT(*) FROM logs WHERE message = 'expired import'").get.fromDb(int) == 0
   echo "5. Imported history: expired runs and logs removed."
   sleep(400)
 
-  db.exec(sql"""
+  db.exec("""
     WITH RECURSIVE n(i) AS (
       SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < CAST(? AS INTEGER)
     )
@@ -34,7 +34,7 @@ proc importHistory() =
     SELECT 'tick', strftime('%Y-%m-%dT%H:%M:%S', 'now'),
       strftime('%Y-%m-%dT%H:%M:%S', 'now'), 'success' FROM n
   """, MaxHistoryRows + 2)
-  db.exec(sql"""
+  db.exec("""
     WITH RECURSIVE n(i) AS (
       SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < CAST(? AS INTEGER)
     )
@@ -42,8 +42,8 @@ proc importHistory() =
     SELECT 'info', 'bulk import', strftime('%Y-%m-%dT%H:%M:%S', 'now') FROM n
   """, MaxHistoryRows + 2)
   pruneHistory()
-  doAssert db.getValue(sql"SELECT COUNT(*) FROM runs").parseInt == MaxHistoryRows
-  doAssert db.getValue(sql"SELECT COUNT(*) FROM logs").parseInt == MaxHistoryRows
+  doAssert db.value("SELECT COUNT(*) FROM runs").get.fromDb(int) == MaxHistoryRows
+  doAssert db.value("SELECT COUNT(*) FROM logs").get.fromDb(int) == MaxHistoryRows
 
 proc demo() =
   let directory = createTempDir("metronome-persistence-", "")
@@ -53,9 +53,15 @@ proc demo() =
   try:
     initDatabase()
     doAssert jobStats().total == 9
-    echo "METRONOME WEB | SQLite persistence"
+    echo "METRONOME WEB | nim_sqlite persistence"
     echo ""
-    echo "1. New database: 9 demo jobs; WAL journaling."
+    block:
+      let db = openDatabase(dbPath())
+      defer: db.close()
+      let (version, name) = db.one("SELECT version, name FROM schema_migrations").get.unpack((int, string))
+      doAssert version == 1 and name == "nim_sqlite baseline"
+    doAssert databaseIntegrityCheck().len == 0
+    echo "1. Baseline v1: 9 demo jobs; WAL; hardened connection; quick check OK."
     sleep(400)
 
     updateJobState("index-sweep", jsRunning)
@@ -64,7 +70,7 @@ proc demo() =
     initDatabase()
     doAssert getJob("index-sweep").state == jsRunning
     doAssert recentRuns(100).len == runsBeforeRestart
-    echo "2. Restart: index-sweep stays running; no duplicate demos."
+    echo "2. Restart: state preserved; migration and demos applied only once."
     sleep(400)
 
     addRun("tick", "failed", "older failure",
@@ -86,7 +92,9 @@ proc demo() =
     addLog("tick", "info", "newest")
     doAssert recentRuns(1, "tick")[0].message == "newest"
     doAssert recentLogs(1, "tick")[0].message == "newest"
-    echo "7. Per-job history returns the newest run and log first."
+    doAssert runTotals("tick").total > recentRuns(10, "tick").len
+    doAssert databaseIntegrityCheck().len == 0
+    echo "7. Typed history reads; aggregate trigger and integrity check OK."
     sleep(400)
   finally:
     closeDatabase()

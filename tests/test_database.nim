@@ -1,5 +1,5 @@
-import std/[os, sequtils, strutils, typedthreads, unittest]
-import db_connector/db_sqlite
+import std/[options, os, sequtils, strutils, typedthreads, unittest]
+import nim_sqlite
 
 import ../src/[database, models]
 
@@ -35,10 +35,10 @@ suite "Metronome dashboard persistence":
       check run.completedAt[10] == 'T'
 
   test "failure statistics include exactly the previous 24 hours":
-    let db = open(TestDb, "", "", "")
+    let db = openDatabase(TestDb)
     defer: db.close()
-    db.exec(sql"DELETE FROM runs")
-    db.exec(sql"DELETE FROM run_aggregates")
+    db.exec("DELETE FROM runs")
+    db.exec("DELETE FROM run_aggregates")
     for (jobId, startedAt, status) in [
         ("tick", "2026-06-14T12:34:55", "failed"),
         ("atick", "2026-06-14T12:34:56", "failed"),
@@ -46,17 +46,17 @@ suite "Metronome dashboard persistence":
         ("warm-cache", "2026-06-15T10:00:00", "failed"),
         ("report-gen", "2026-06-15T10:00:00", "success"),
         ("email-burst", "2026-06-15T10:00:00", "cancelled")]:
-      db.exec(sql"""
+      db.exec("""
         INSERT INTO runs(job_id, started_at, completed_at, status)
         VALUES (?, ?, ?, ?)
       """, jobId, startedAt, startedAt, status)
     check jobStats(asOf = "2026-06-15T12:34:56").failed == 2
 
   test "startup normalizes legacy seeded timestamps without losing run data":
-    let db = open(TestDb, "", "", "")
-    db.exec(sql"DELETE FROM runs")
-    db.exec(sql"DELETE FROM run_aggregates")
-    db.exec(sql"""
+    let db = openDatabase(TestDb)
+    db.exec("DELETE FROM runs")
+    db.exec("DELETE FROM run_aggregates")
+    db.exec("""
       INSERT INTO runs(job_id, started_at, completed_at, status, message)
       VALUES ('tick', datetime('now', '-23 hours'), datetime('now'),
         'failed', 'legacy failure')
@@ -77,11 +77,11 @@ suite "Metronome dashboard persistence":
       check getJob("index-sweep").state == state
 
   test "restart does not recreate removed demos or cleared histories":
-    let db = open(TestDb, "", "", "")
-    db.exec(sql"DELETE FROM runs")
-    db.exec(sql"DELETE FROM logs")
-    db.exec(sql"DELETE FROM jobs WHERE id = 'tick'")
-    db.exec(sql"UPDATE jobs SET execution_command = '' WHERE id = 'warm-cache'")
+    let db = openDatabase(TestDb)
+    db.exec("DELETE FROM runs")
+    db.exec("DELETE FROM logs")
+    db.exec("DELETE FROM jobs WHERE id = 'tick'")
+    db.exec("UPDATE jobs SET execution_command = '' WHERE id = 'warm-cache'")
     db.close()
     initDatabase()
     check not jobExists("tick")
@@ -91,10 +91,10 @@ suite "Metronome dashboard persistence":
     check getJob("warm-cache").executionCommand == ""
 
   test "an existing empty jobs table stays empty on restart":
-    let db = open(TestDb, "", "", "")
-    db.exec(sql"DELETE FROM runs")
-    db.exec(sql"DELETE FROM logs")
-    db.exec(sql"DELETE FROM jobs")
+    let db = openDatabase(TestDb)
+    db.exec("DELETE FROM runs")
+    db.exec("DELETE FROM logs")
+    db.exec("DELETE FROM jobs")
     db.close()
     initDatabase()
     check jobStats().total == 0
@@ -102,24 +102,24 @@ suite "Metronome dashboard persistence":
     check recentLogs(100).len == 0
 
   test "file databases use WAL journaling":
-    let db = open(TestDb, "", "", "")
+    let db = openDatabase(TestDb)
     defer: db.close()
-    check db.getValue(sql"PRAGMA journal_mode") == "wal"
+    check db.value("PRAGMA journal_mode").get.fromDb(string) == "wal"
 
   test "history pruning keeps the inclusive seven-day boundary":
-    let db = open(TestDb, "", "", "")
+    let db = openDatabase(TestDb)
     defer: db.close()
-    db.exec(sql"DELETE FROM runs")
-    db.exec(sql"DELETE FROM logs")
+    db.exec("DELETE FROM runs")
+    db.exec("DELETE FROM logs")
     for (time, message) in [
         ("2026-06-08T12:34:55", "expired"),
         ("2026-06-08T12:34:56", "boundary"),
         ("2026-06-08T12:34:57", "retained")]:
-      db.exec(sql"""
+      db.exec("""
         INSERT INTO runs(job_id, started_at, completed_at, status, message)
         VALUES ('tick', '2026-06-01T00:00:00', ?, 'success', ?)
       """, time, message)
-      db.exec(sql"""
+      db.exec("""
         INSERT INTO logs(job_id, level, message, created_at)
         VALUES ('tick', 'info', ?, ?)
       """, message, time)
@@ -133,15 +133,15 @@ suite "Metronome dashboard persistence":
     check recentLogs(10).len == 2
 
   test "startup and writes prune expired history including global logs":
-    let db = open(TestDb, "", "", "")
+    let db = openDatabase(TestDb)
     defer: db.close()
     for restart in [true, false]:
-      db.exec(sql"""
+      db.exec("""
         INSERT INTO runs(job_id, started_at, completed_at, status, message)
         VALUES ('tick', strftime('%Y-%m-%dT%H:%M:%S', 'now', '-8 days'),
           strftime('%Y-%m-%dT%H:%M:%S', 'now', '-8 days'), 'success', 'expired')
       """)
-      db.exec(sql"""
+      db.exec("""
         INSERT INTO logs(job_id, level, message, created_at)
         VALUES (NULL, 'info', 'expired',
           strftime('%Y-%m-%dT%H:%M:%S', 'now', '-8 days'))
@@ -151,18 +151,18 @@ suite "Metronome dashboard persistence":
       else:
         addRun("tick", "success", "newest", timestamp(), 42)
         addLog("", "info", "newest")
-      check db.getValue(sql"SELECT COUNT(*) FROM runs WHERE message = 'expired'") == "0"
-      check db.getValue(sql"SELECT COUNT(*) FROM logs WHERE message = 'expired'") == "0"
+      check db.value("SELECT COUNT(*) FROM runs WHERE message = 'expired'").get.fromDb(int) == 0
+      check db.value("SELECT COUNT(*) FROM logs WHERE message = 'expired'").get.fromDb(int) == 0
     check recentRuns(1)[0].message == "newest"
     check recentLogs(1)[0].message == "newest"
 
   test "startup and writes retain only the newest history rows by insertion ID":
-    let db = open(TestDb, "", "", "")
+    let db = openDatabase(TestDb)
     defer: db.close()
     for restart in [true, false]:
-      db.exec(sql"DELETE FROM runs")
-      db.exec(sql"DELETE FROM logs")
-      db.exec(sql"""
+      db.exec("DELETE FROM runs")
+      db.exec("DELETE FROM logs")
+      db.exec("""
         WITH RECURSIVE n(i) AS (
           SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < CAST(? AS INTEGER)
         )
@@ -170,7 +170,7 @@ suite "Metronome dashboard persistence":
         SELECT 'tick', strftime('%Y-%m-%dT%H:%M:%S', 'now'),
           strftime('%Y-%m-%dT%H:%M:%S', 'now'), 'success', 'row ' || i FROM n
       """, MaxHistoryRows + 2)
-      db.exec(sql"""
+      db.exec("""
         WITH RECURSIVE n(i) AS (
           SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < CAST(? AS INTEGER)
         )
@@ -192,15 +192,15 @@ suite "Metronome dashboard persistence":
     check recentLogs(1)[0].message == "newest"
 
   test "recent history filters before applying newest-first limits":
-    let db = open(TestDb, "", "", "")
+    let db = openDatabase(TestDb)
     defer: db.close()
-    db.exec(sql"DELETE FROM runs")
-    db.exec(sql"DELETE FROM logs")
+    db.exec("DELETE FROM runs")
+    db.exec("DELETE FROM logs")
     for (jobId, message) in [("tick", "first"), ("atick", "other"),
         ("tick", "last")]:
       addRun(jobId, "success", message, timestamp(), 42)
       addLog(jobId, "info", message)
-    db.exec(sql"""
+    db.exec("""
       INSERT INTO logs(job_id, level, message, created_at)
       VALUES (NULL, 'info', 'global', strftime('%Y-%m-%dT%H:%M:%S', 'now'))
     """)
@@ -218,12 +218,12 @@ suite "Metronome dashboard persistence":
     check recentLogs(10, "missing' OR 1=1 --").len == 0
 
   test "per-job history queries use ordered composite indexes without sorting":
-    let db = open(TestDb, "", "", "")
+    let db = openDatabase(TestDb)
     defer: db.close()
     for query in [
-        sql"EXPLAIN QUERY PLAN SELECT * FROM runs WHERE job_id = 'tick' ORDER BY id DESC LIMIT 10",
-        sql"EXPLAIN QUERY PLAN SELECT * FROM logs WHERE job_id = 'tick' ORDER BY id DESC LIMIT 10"]:
-      let plan = db.getAllRows(query).join(" ")
+        "EXPLAIN QUERY PLAN SELECT * FROM runs WHERE job_id = 'tick' ORDER BY id DESC LIMIT 10",
+        "EXPLAIN QUERY PLAN SELECT * FROM logs WHERE job_id = 'tick' ORDER BY id DESC LIMIT 10"]:
+      let plan = db.all(query).mapIt(it[3].fromDb(string)).join(" ")
       check plan.contains("SEARCH")
       check plan.contains("job_id=?")
       check not plan.contains("TEMP B-TREE")
@@ -254,66 +254,66 @@ suite "Metronome dashboard persistence":
 
   test "a failed history write rolls back and the connection remains usable":
     let before = recentRuns(100).len
-    expect DbError:
+    expect SqliteError:
       addRun("nonexistent-job", "success", "invalid reference", timestamp(), 42)
     check recentRuns(100).len == before
     addRun("tick", "success", "valid reference", timestamp(), 42)
     check recentRuns(1)[0].message == "valid reference"
 
   test "pruning failure rolls back the insert and a later write can succeed":
-    let db = open(TestDb, "", "", "")
+    let db = openDatabase(TestDb)
     defer: db.close()
-    db.exec(sql"""
+    db.exec("""
       INSERT INTO logs(level, message, created_at)
       VALUES ('info', 'expired', '2000-01-01T00:00:00')
     """)
-    db.exec(sql"""
+    db.exec("""
       CREATE TRIGGER reject_prune BEFORE DELETE ON logs
       BEGIN SELECT RAISE(ABORT, 'test pruning failure'); END
     """)
-    expect DbError:
+    expect SqliteError:
       addLog("tick", "info", "rolled back")
-    check db.getValue(sql"SELECT COUNT(*) FROM logs WHERE message = 'rolled back'") == "0"
-    check db.getValue(sql"SELECT COUNT(*) FROM logs WHERE message = 'expired'") == "1"
-    db.exec(sql"DROP TRIGGER reject_prune")
+    check db.value("SELECT COUNT(*) FROM logs WHERE message = 'rolled back'").get.fromDb(int) == 0
+    check db.value("SELECT COUNT(*) FROM logs WHERE message = 'expired'").get.fromDb(int) == 1
+    db.exec("DROP TRIGGER reject_prune")
     addLog("tick", "info", "recovered")
     check recentLogs(1)[0].message == "recovered"
-    check db.getValue(sql"SELECT COUNT(*) FROM logs WHERE message = 'expired'") == "0"
+    check db.value("SELECT COUNT(*) FROM logs WHERE message = 'expired'").get.fromDb(int) == 0
 
   test "failed initialization rolls back normalization and can be retried":
-    let db = open(TestDb, "", "", "")
+    let db = openDatabase(TestDb)
     defer: db.close()
-    db.exec(sql"DELETE FROM runs")
-    db.exec(sql"""
+    db.exec("DELETE FROM runs")
+    db.exec("""
       INSERT INTO runs(job_id, started_at, completed_at, status)
       VALUES ('tick', datetime('now', '-23 hours'), datetime('now'), 'success')
     """)
-    db.exec(sql"""
+    db.exec("""
       INSERT INTO logs(level, message, created_at)
       VALUES ('info', 'expired', '2000-01-01T00:00:00')
     """)
-    db.exec(sql"""
+    db.exec("""
       CREATE TRIGGER reject_startup_prune BEFORE DELETE ON logs
       BEGIN SELECT RAISE(ABORT, 'test initialization failure'); END
     """)
-    expect DbError:
+    expect SqliteError:
       initDatabase()
-    check db.getValue(sql"SELECT started_at FROM runs")[10] == ' '
-    db.exec(sql"DROP TRIGGER reject_startup_prune")
+    check db.value("SELECT started_at FROM runs").get.fromDb(string)[10] == ' '
+    db.exec("DROP TRIGGER reject_startup_prune")
     initDatabase()
     check recentRuns(1)[0].startedAt[10] == 'T'
     check jobStats().total == 9
-    check db.getValue(sql"SELECT COUNT(*) FROM logs WHERE message = 'expired'") == "0"
+    check db.value("SELECT COUNT(*) FROM logs WHERE message = 'expired'").get.fromDb(int) == 0
 
   test "a WAL reader snapshot does not block dashboard writes":
-    let reader = open(TestDb, "", "", "")
+    let reader = openDatabase(TestDb)
     defer: reader.close()
-    reader.exec(sql"BEGIN")
-    let before = reader.getValue(sql"SELECT COUNT(*) FROM runs").parseInt()
+    reader.exec("BEGIN")
+    let before = reader.value("SELECT COUNT(*) FROM runs").get.fromDb(int)
     addRun("tick", "success", "concurrent reader", timestamp(), 42)
-    check reader.getValue(sql"SELECT COUNT(*) FROM runs").parseInt() == before
-    reader.exec(sql"COMMIT")
-    check reader.getValue(sql"SELECT COUNT(*) FROM runs").parseInt() == before + 1
+    check reader.value("SELECT COUNT(*) FROM runs").get.fromDb(int) == before
+    reader.exec("COMMIT")
+    check reader.value("SELECT COUNT(*) FROM runs").get.fromDb(int) == before + 1
 
   test "persists jobs, runs, logs, and lifecycle state":
     let job = Job(
@@ -376,8 +376,8 @@ suite "Metronome dashboard persistence":
 
   test "upgrades jobs created before execution actions were introduced":
     removeTestDatabase()
-    let legacy = open(TestDb, "", "", "")
-    legacy.exec(sql"""
+    let legacy = openDatabase(TestDb)
+    legacy.exec("""
       CREATE TABLE jobs (
         id TEXT PRIMARY KEY,
         job_type TEXT NOT NULL,
@@ -391,7 +391,7 @@ suite "Metronome dashboard persistence":
         updated_at TEXT NOT NULL
       )
     """)
-    legacy.exec(sql"""
+    legacy.exec("""
       INSERT INTO jobs (
         id, job_type, expression, interval_seconds, state, description,
         created_at, updated_at
@@ -434,9 +434,10 @@ suite "Metronome dashboard persistence":
       after.total.float) < 0.0001
 
   test "existing retained runs are backfilled once during the aggregate migration":
-    let db = open(TestDb, "", "", "")
-    db.exec(sql"DROP TRIGGER count_completed_run")
-    db.exec(sql"DROP TABLE run_aggregates")
+    let db = openDatabase(TestDb)
+    db.exec("DROP TRIGGER count_completed_run")
+    db.exec("DROP TABLE run_aggregates")
+    db.exec("DROP TABLE schema_migrations")
     db.close()
     initDatabase()
     check runTotals("tick") == (total: 1, failed: 0, avgDuration: 45.0)
@@ -444,14 +445,14 @@ suite "Metronome dashboard persistence":
     check runTotals("tick").total == 1
 
   test "a failed deletion log rolls back the job and its history cascade":
-    let db = open(TestDb, "", "", "")
+    let db = openDatabase(TestDb)
     defer: db.close()
-    db.exec(sql"""
+    db.exec("""
       CREATE TRIGGER reject_delete_log BEFORE INSERT ON logs
       WHEN NEW.message = 'Job ''tick'' deleted.'
       BEGIN SELECT RAISE(ABORT, 'test deletion log failure'); END
     """)
-    expect DbError:
+    expect SqliteError:
       discard deleteJobData("tick")
     check jobExists("tick")
     check recentRuns(10, "tick").len == 1
@@ -482,3 +483,111 @@ suite "Metronome dashboard persistence":
     joinThread(thread)
     check recentRuns(100).len == initialRuns + 1
     check recentLogs(100).len == initialLogs + 1
+
+  test "baseline migration is recorded once with a UTC timestamp":
+    let db = openDatabase(TestDb)
+    defer: db.close()
+    let before = db.one("SELECT version, name, applied_at FROM schema_migrations").get
+    let (version, name, appliedAt) = before.unpack((int, string, string))
+    check version == 1
+    check name == "nim_sqlite baseline"
+    check appliedAt.len == 19 and appliedAt[10] == 'T'
+    initDatabase()
+    check db.value("SELECT COUNT(*) FROM schema_migrations").get.fromDb(int) == 1
+    check db.one("SELECT version, name, applied_at FROM schema_migrations").get.unpack(
+      (int, string, string)) == (version, name, appliedAt)
+
+  test "integrity diagnostics and telemetry use the managed connection":
+    check databaseIntegrityCheck().len == 0
+    check databaseStatus().readLatency.isSome
+    closeDatabase()
+    check databaseStatus().readLatency.isNone
+
+  test "quick check returns constraint diagnostics without hiding them":
+    let db = openDatabase(TestDb)
+    defer: db.close()
+    db.exec("CREATE TABLE integrity_probe(value INTEGER CHECK(value > 0))")
+    db.exec("PRAGMA ignore_check_constraints = ON")
+    db.exec("INSERT INTO integrity_probe VALUES (-1)")
+    check databaseIntegrityCheck().anyIt(it.contains("CHECK constraint failed"))
+    db.exec("DROP TABLE integrity_probe")
+    check databaseIntegrityCheck().len == 0
+
+  test "both security profiles support aggregate triggers and foreign key cascades":
+    for profile in [SecurityProfile.normal, SecurityProfile.hardened]:
+      var options = defaultOpenOptions
+      options.securityProfile = profile
+      let db = openDatabase(TestDb, options)
+      db.exec("PRAGMA foreign_keys = ON")
+      db.exec("INSERT INTO runs(job_id, started_at, completed_at, status, duration_ms) " &
+        "VALUES ('tick', ?, ?, 'failed', 17)", timestamp(), timestamp())
+      let insertedId = db.lastInsertRowId()
+      check insertedId > 0
+      check db.value("SELECT failed FROM run_aggregates WHERE job_id = 'tick'").get.fromDb(int) > 0
+      check db.value("SELECT id FROM runs WHERE id = ?", insertedId).isSome
+      check db.quickCheck().len == 0
+      db.close()
+    check deleteJobData("tick")
+    check runTotals("tick").total == 0
+    check recentRuns(10, "tick").len == 0
+
+  test "baselining an unversioned database preserves all existing records and schema":
+    addSystemLoadSample(SystemLoadSample(sampledAt: timestamp(), oneMinute: 0.25,
+      fiveMinutes: 0.5, fifteenMinutes: 0.75, cpuCount: 4))
+    updateJobState("index-sweep", jsStopped)
+    let db = openDatabase(TestDb)
+    defer: db.close()
+    db.exec("DROP TABLE schema_migrations")
+    let tables = ["jobs", "runs", "logs", "run_aggregates", "system_load_samples"]
+    var snapshots: seq[seq[seq[DbValue]]]
+    for table in tables:
+      snapshots.add db.all("SELECT * FROM " & table & " ORDER BY rowid").mapIt(it.values)
+    let trigger = db.value("SELECT sql FROM sqlite_master WHERE name = 'count_completed_run'").get
+    initDatabase()
+    for index, table in tables:
+      check db.all("SELECT * FROM " & table & " ORDER BY rowid").mapIt(it.values) == snapshots[index]
+    check db.value("SELECT sql FROM sqlite_master WHERE name = 'count_completed_run'").get == trigger
+    check db.value("SELECT version FROM schema_migrations").get.fromDb(int) == 1
+    let before = runTotals("tick").total
+    addRun("tick", "success", "trigger after upgrade", timestamp(), 3)
+    check runTotals("tick").total == before + 1
+    check databaseIntegrityCheck().len == 0
+
+  test "failed baseline rolls back metadata and can be retried without reseeding":
+    let db = openDatabase(TestDb)
+    defer: db.close()
+    db.exec("DROP TABLE schema_migrations")
+    db.exec("INSERT INTO logs(level, message, created_at) VALUES ('info', 'expired', '2000-01-01T00:00:00')")
+    db.exec("""
+      CREATE TRIGGER reject_baseline_prune BEFORE DELETE ON logs
+      BEGIN SELECT RAISE(ABORT, 'test migration failure'); END
+    """)
+    expect SqliteError:
+      initDatabase()
+    check databaseStatus().readLatency.isNone
+    check db.value("SELECT COUNT(*) FROM sqlite_master WHERE name = 'schema_migrations'").get.fromDb(int) == 0
+    db.exec("DROP TRIGGER reject_baseline_prune")
+    initDatabase()
+    check db.value("SELECT COUNT(*) FROM schema_migrations").get.fromDb(int) == 1
+    check jobStats().total == 9
+    check runTotals("tick").total == 1
+
+  test "a newer schema is rejected without modifying stored records":
+    let db = openDatabase(TestDb)
+    defer: db.close()
+    db.exec("INSERT INTO schema_migrations VALUES (2, 'future migration', ?)", timestamp())
+    expect ValueError:
+      initDatabase()
+    check databaseStatus().readLatency.isNone
+    check db.value("SELECT COUNT(*) FROM schema_migrations").get.fromDb(int) == 2
+    check db.value("SELECT COUNT(*) FROM jobs").get.fromDb(int) == 9
+
+  test "a pre-created empty SQLite file receives the baseline and demos once":
+    removeTestDatabase()
+    openDatabase(TestDb).close()
+    initDatabase()
+    check jobStats().total == 9
+    check databaseIntegrityCheck().len == 0
+    initDatabase()
+    check jobStats().total == 9
+    check runTotals("tick").total == 1

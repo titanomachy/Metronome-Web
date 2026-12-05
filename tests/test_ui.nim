@@ -392,3 +392,14 @@ suite "Metronome dashboard UI":
       submitted = {"interval_value": "-2", "interval_unit": "days"}.toTable))
     check interval.findAll("input").anyIt(it.attr("name") == "interval_value" and
       it.attr("value") == "-2")
+
+  test "document and login pages include local favicon and touch icon links":
+    for htmlText in [dashboardPage(), loginPage()]:
+      let page = parseHtml(htmlText)
+      let links = page.findAll("link")
+      check links.anyIt(it.attr("rel") == "icon" and it.attr("type") == "image/svg+xml" and
+        it.attr("href") == "/favicon.svg")
+      check links.anyIt(it.attr("rel") == "icon" and it.attr("type") == "image/png" and
+        it.attr("sizes") == "32x32" and it.attr("href") == "/favicon-32x32.png")
+      check links.anyIt(it.attr("rel") == "apple-touch-icon" and
+        it.attr("sizes") == "180x180" and it.attr("href") == "/apple-touch-icon.png")
