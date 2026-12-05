@@ -396,3 +396,21 @@ history_rows = 50
         ("history_days", "7"), ("history_rows", "10000"), ("auth_file", "")])
     check denied.response.code == Http403
     check not fileExists(cfgPath)
+
+
+suite "Notification allowlist configuration":
+  test "exact-host exceptions survive serialization and unrelated config saves":
+    let path = "build/tests/notification-config.cfg"
+    defer:
+      if fileExists(path): removeFile(path)
+    var cfg = defaultAppConfig()
+    cfg.notificationAllowedHosts = @["hooks.internal", "127.0.0.1"]
+    writeAppConfig(cfg, path)
+    let parsed = loadConfigFileOnly(path)
+    check parsed.notificationAllowedHosts == cfg.notificationAllowedHosts
+    check configsMatch(parsed, cfg)
+
+  test "allowlist entries normalize and reject wildcard or URL exceptions":
+    check parseNotificationHosts("Hooks.Internal, ::1, hooks.internal") == @["hooks.internal", "::1"]
+    for value in ["*.internal", "https://example.com", "10.0.0.0/8", "host\nname", "-bad.host"]:
+      expect ValueError: discard parseNotificationHosts(value)

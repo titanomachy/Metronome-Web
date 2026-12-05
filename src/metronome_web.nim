@@ -6,7 +6,7 @@ import prologue/middlewares/staticfile
 import karax/vdom
 import posix
 
-import access, config, database, models, playground, runtime, security, system_metrics, ui
+import access, config, database, models, notifications, playground, runtime, security, system_metrics, ui
 
 export config.configuredPort, config.AppConfig, config.loadAppConfig, config.envAppConfig
 
@@ -188,6 +188,27 @@ proc submittedEditorFields(ctx: Context): Table[string, string] =
     let value = ctx.getFormParamsOption(name)
     if value.isSome:
       result[name] = value.get()
+  if ctx.getFormParams("hooks_present") == "true":
+    result["hooks_present"] = "true"
+    for channel in listNotificationChannels():
+      for suffix in ["enabled", "failure", "timeout", "skip", "recovery", "threshold"]:
+        let name = "hook_" & channel.id & "_" & suffix
+        result[name] = ctx.getFormParams(name)
+
+proc submittedJobHooks(ctx: Context; jobId: string): seq[JobNotification] =
+  if ctx.getFormParams("hooks_present") != "true":
+    return jobNotifications(jobId)
+  for channel in listNotificationChannels():
+    let prefix = "hook_" & channel.id & "_"
+    if ctx.getFormParams(prefix & "enabled") != "true": continue
+    let hook = JobNotification(channelId: channel.id,
+      onFailure: ctx.getFormParams(prefix & "failure") == "true",
+      onTimeout: ctx.getFormParams(prefix & "timeout") == "true",
+      onSkip: ctx.getFormParams(prefix & "skip") == "true",
+      onRecovery: ctx.getFormParams(prefix & "recovery") == "true",
+      failureThreshold: ctx.getFormParams(prefix & "threshold").parseIntOr())
+    result.add(hook)
+  validateJobNotifications(result)
 
 proc jobFromForm(ctx: Context; id: string; state: JobState; description: string;
     error: var string): Job =
@@ -255,6 +276,7 @@ proc createJob(ctx: Context) {.async, gcsafe.} =
   if error.len == 0:
     try:
       validateJob(job)
+      discard ctx.submittedJobHooks(job.id)
     except CatchableError as exc:
       error = "Metronome rejected this schedule: " & exc.msg
 
@@ -262,7 +284,7 @@ proc createJob(ctx: Context) {.async, gcsafe.} =
     resp htmlResponse(newJobPage(job, error, ctx.csrfToken(),
       ctx.submittedEditorFields(), ctx.requestUser()), Http400)
   else:
-    insertJob(job)
+    insertJobWithNotifications(job, ctx.submittedJobHooks(job.id))
     registerJob(job, startImmediately = true)
     addLog(id, "info", "Job '" & id & "' deployed from the dashboard.")
     resp redirect("/jobs/" & id, Http303)
@@ -290,6 +312,7 @@ proc saveJobChanges(ctx: Context) {.async, gcsafe.} =
   if error.len == 0:
     try:
       validateJob(job)
+      discard ctx.submittedJobHooks(job.id)
     except CatchableError as exc:
       error = "Metronome rejected this schedule: " & exc.msg
 
@@ -301,7 +324,7 @@ proc saveJobChanges(ctx: Context) {.async, gcsafe.} =
     # running revision. One-shots must pass the future-date check above first.
     if job.state == jsStopped:
       job.state = jsRunning
-    updateJob(job)
+    updateJobWithNotifications(job, ctx.submittedJobHooks(job.id))
     replaceJob(job)
     addLog(id, "info", "Job '" & id & "' configuration updated.")
     resp redirect("/jobs/" & id, Http303)
@@ -411,6 +434,7 @@ proc saveConfig(ctx: Context) {.async, gcsafe.} =
     rawDays = ctx.getFormParams("history_days", $activeCfg.historyDays).strip()
     rawRows = ctx.getFormParams("history_rows", $activeCfg.historyRows).strip()
     rawAuthFile = ctx.getFormParams("auth_file", "").strip()
+    rawAllowedHosts = ctx.getFormParams("notification_allowed_hosts", activeCfg.notificationAllowedHosts.join(","))
     rawSlots = ctx.getFormParams("max_concurrent_commands", $activeCfg.maxConcurrentCommands)
     rawQueue = ctx.getFormParams("max_queue_size", $activeCfg.maxQueueSize)
   var submitted = {
@@ -421,6 +445,7 @@ proc saveConfig(ctx: Context) {.async, gcsafe.} =
     "history_days": rawDays,
     "history_rows": rawRows,
     "auth_file": rawAuthFile,
+    "notification_allowed_hosts": rawAllowedHosts,
     "max_concurrent_commands": rawSlots,
     "max_queue_size": rawQueue
   }.toTable
@@ -456,6 +481,7 @@ proc saveConfig(ctx: Context) {.async, gcsafe.} =
 
   if error.len == 0:
     try:
+      candidate.notificationAllowedHosts = parseNotificationHosts(rawAllowedHosts)
       candidate.maxConcurrentCommands = parseRuntimeLimit(rawSlots, "max_concurrent_commands")
       candidate.maxQueueSize = parseRuntimeLimit(rawQueue, "max_queue_size")
       writeAppConfig(candidate, targetPath)
@@ -628,6 +654,69 @@ proc acceptWhileRunning(ctx: Context) {.async, gcsafe.} =
   else:
     await switch(ctx)
 
+proc notificationsView(ctx: Context) {.async, gcsafe.} =
+  resp htmlResponse(notificationsPage(ctx.csrfToken(), ctx.requestUser()))
+
+proc saveChannel(ctx: Context) {.async, gcsafe.} =
+  var channel = NotificationChannel(id: ctx.getFormParams("id").strip(),
+    name: ctx.getFormParams("name").strip(), target: ctx.getFormParams("target").strip(),
+    enabled: ctx.getFormParams("enabled") == "true")
+  try:
+    channel.kind = parseEnum[ChannelKind](ctx.getFormParams("kind"))
+    validateNotificationChannel(channel)
+    saveNotificationChannel(channel)
+    cancelChannelHooks(channel.id)
+    resp redirect("/notifications", Http303)
+  except ValueError as exc:
+    resp htmlResponse(notificationsPage(ctx.csrfToken(), ctx.requestUser(), exc.msg, some(channel)), Http400)
+
+proc testChannel(ctx: Context) {.async, gcsafe.} =
+  let id = ctx.getPathParams("id")
+  if getNotificationChannel(id).isNone:
+    resp plainTextResponse("Unknown channel", Http404)
+    return
+  try:
+    testNotificationChannel(id)
+    resp redirect("/notifications", Http303)
+  except ValueError as exc:
+    resp htmlResponse(notificationsPage(ctx.csrfToken(), ctx.requestUser(), exc.msg), Http400)
+
+proc removeChannel(ctx: Context) {.async, gcsafe.} =
+  let id = ctx.getPathParams("id")
+  if getNotificationChannel(id).isNone:
+    resp plainTextResponse("Unknown channel", Http404)
+    return
+  cancelChannelHooks(id)
+  deleteNotificationChannel(id)
+  resp redirect("/notifications", Http303)
+
+proc maintenanceView(ctx: Context) {.async, gcsafe.} =
+  resp htmlResponse(maintenancePage(ctx.csrfToken(), ctx.requestUser()))
+
+proc saveMaintenance(ctx: Context) {.async, gcsafe.} =
+  var window = MaintenanceWindow(id: ctx.getFormParams("id").strip(),
+    name: ctx.getFormParams("name").strip(), target: ctx.getFormParams("target").strip(),
+    startsAt: ctx.getFormParams("starts_at").strip(), endsAt: ctx.getFormParams("ends_at").strip(),
+    suppressRuns: ctx.getFormParams("suppress_runs") == "true",
+    suppressHooks: ctx.getFormParams("suppress_hooks") == "true")
+  try:
+    window.scope = parseEnum[MaintenanceScope](ctx.getFormParams("scope"))
+    saveMaintenanceWindow(window)
+    resp redirect("/maintenance", Http303)
+  except ValueError as exc:
+    resp htmlResponse(maintenancePage(ctx.csrfToken(), ctx.requestUser(), exc.msg, some(window)), Http400)
+
+proc removeMaintenance(ctx: Context) {.async, gcsafe.} =
+  let id = ctx.getPathParams("id")
+  var found = false
+  for window in listMaintenanceWindows():
+    if window.id == id: found = true
+  if not found:
+    resp plainTextResponse("Unknown maintenance window", Http404)
+    return
+  deleteMaintenanceWindow(id)
+  resp redirect("/maintenance", Http303)
+
 proc newDashboardApp*(cfg: AppConfig; installShutdownHook = true): Prologue =
   ## Assemble the production middleware and routes without starting services.
   ## Initialize storage and the runtime separately before serving requests.
@@ -688,6 +777,13 @@ proc newDashboardApp*(cfg: AppConfig; installShutdownHook = true): Prologue =
   app.addRoute("/partials/job-preview", previewPartial, HttpGet)
   app.addRoute("/playground", playgroundView, HttpGet, middlewares = [requireRole(admin)])
   app.addRoute("/playground/deploy", deployPlayground, HttpPost, middlewares = [requireRole(admin)])
+  app.addRoute("/notifications", notificationsView, HttpGet, middlewares = [requireRole(admin)])
+  app.addRoute("/notifications", saveChannel, HttpPost, middlewares = [requireRole(admin)])
+  app.addRoute("/notifications/{id}/test", testChannel, HttpPost, middlewares = [requireRole(admin)])
+  app.addRoute("/notifications/{id}/delete", removeChannel, HttpPost, middlewares = [requireRole(admin)])
+  app.addRoute("/maintenance", maintenanceView, HttpGet, middlewares = [requireRole(admin)])
+  app.addRoute("/maintenance", saveMaintenance, HttpPost, middlewares = [requireRole(admin)])
+  app.addRoute("/maintenance/{id}/delete", removeMaintenance, HttpPost, middlewares = [requireRole(admin)])
   app.addRoute("/config", configView, HttpGet)
   app.addRoute("/config", saveConfig, HttpPost, middlewares = [requireRole(admin)])
   app.addRoute("/jobs/{id}/delete", confirmDeletion, HttpGet, middlewares = [requireRole(admin)])

@@ -8,7 +8,7 @@ import nim_sqlite
 import prologue
 import prologue/mocking
 
-import ../src/[config, database, metronome_web, models, playground, runtime, security, ui]
+import ../src/[config, database, metronome_web, models, notifications, playground, runtime, security, ui]
 import http_helpers
 
 const JobFields = [("name", "http-job"), ("scheduler_type", "interval"),
@@ -49,6 +49,66 @@ suite "Production HTTP routes and handlers":
     closeDatabase()
     if hadDb: putEnv("METRONOME_DB", previousDb)
     else: delEnv("METRONOME_DB")
+
+  test "notification CRUD, test dispatch, editor attachments and maintenance forms":
+    proc mock(channel: NotificationChannel; payload: JsonNode): Future[HookResult] {.async, gcsafe.} =
+      return HookResult(status: "success", detail: "offline mock")
+    setHookDispatcher(mock)
+    defer: resetHookDispatcher()
+    let channelFields = [("id", "http-alert"), ("name", "<Alert>"), ("kind", "command"),
+      ("target", "printf 'private'"), ("enabled", "true")]
+    check app.request(HttpPost, "/notifications", session.cookie, session.token,
+      fields = channelFields).response.code == Http303
+    check getNotificationChannel("http-alert").isSome
+    let page = app.request(HttpGet, "/notifications", session.cookie)
+    check page.response.code == Http200
+    check page.response.body.contains("&lt;Alert&gt;")
+    check page.response.body.contains("Test Channel")
+    check page.response.body.contains("value=\"" & session.token & "\"")
+    check app.request(HttpPost, "/notifications/http-alert/test", session.cookie,
+      session.token).response.code == Http303
+    waitFor drainNotifications()
+    check recentNotificationDeliveries()[0].detail == "offline mock"
+    let edit = app.request(HttpGet, "/jobs/tick/edit", session.cookie)
+    check edit.response.body.contains("hook_http-alert_threshold")
+    let hooks = @[("hooks_present", "true"), ("hook_http-alert_enabled", "true"),
+      ("hook_http-alert_failure", "true"), ("hook_http-alert_timeout", "true"),
+      ("hook_http-alert_recovery", "true"), ("hook_http-alert_threshold", "3")]
+    check app.request(HttpPost, "/jobs", session.cookie, session.token,
+      fields = @JobFields & hooks).response.code == Http303
+    check jobNotifications("http-job")[0].failureThreshold == 3
+    let invalid = hooks[0..^2] & @[("hook_http-alert_threshold", "0")]
+    check app.request(HttpPost, "/jobs/http-job", session.cookie, session.token,
+      fields = @JobFields & invalid).response.code == Http400
+    check jobNotifications("http-job")[0].failureThreshold == 3
+    let windows = [("id", "http-window"), ("name", "<Deploy>"), ("scope", "job"),
+      ("target", "http-job"), ("starts_at", "2030-01-01T10:00:00"),
+      ("ends_at", "2030-01-01T11:00:00"), ("suppress_runs", "true"), ("suppress_hooks", "true")]
+    check app.request(HttpPost, "/maintenance", session.cookie, session.token,
+      fields = windows).response.code == Http303
+    check app.request(HttpGet, "/maintenance", session.cookie).response.body.contains("&lt;Deploy&gt;")
+    check app.request(HttpPost, "/maintenance/http-window/delete", session.cookie,
+      session.token).response.code == Http303
+    check listMaintenanceWindows().len == 0
+    check app.request(HttpPost, "/notifications/http-alert/delete", session.cookie,
+      session.token).response.code == Http303
+    check jobNotifications("http-job").len == 0
+    for path in ["/notifications/missing/test", "/notifications/missing/delete", "/maintenance/missing/delete"]:
+      check app.request(HttpPost, path, session.cookie, session.token).response.code == Http404
+
+  test "hook forms reject unsafe targets and preserve correction fields":
+    let response = app.request(HttpPost, "/notifications", session.cookie, session.token,
+      fields = [("id", "unsafe"), ("name", "Unsafe"), ("kind", "webhook"),
+        ("target", "http://169.254.169.254/latest/meta-data"), ("enabled", "true")])
+    check response.response.code == Http400
+    check response.response.body.contains("value=\"unsafe\"")
+    check getNotificationChannel("unsafe").isNone
+    let window = app.request(HttpPost, "/maintenance", session.cookie, session.token,
+      fields = [("id", "bad-window"), ("name", "Bad window"), ("scope", "global"),
+        ("starts_at", "invalid"), ("ends_at", "invalid"), ("suppress_hooks", "true")])
+    check window.response.code == Http400
+    check window.response.body.contains("value=\"invalid\"")
+    check listMaintenanceWindows().len == 0
 
   test "history pagination, retained output and tool-agnostic trend JSON":
     for index in 1..26:

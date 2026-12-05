@@ -11,6 +11,46 @@ document.addEventListener('DOMContentLoaded', async () => {
     throw new Error('Timed out waiting for polling/chart initialization');
   };
   try {
+    if (['/notifications', '/maintenance', '/jobs/tick/edit'].includes(location.pathname)) {
+      check(document.querySelector('a[aria-label="Notifications"]').getAttribute('href') === '/notifications',
+        'Bell does not link to notification history');
+      const forms = [...document.querySelectorAll('form[method="post"]')];
+      check(forms.length > 0, 'No management forms');
+      for (const form of forms) {
+        check(new FormData(form).get('csrf_token'), 'Management form lost CSRF token');
+      }
+      if (location.pathname === '/notifications') {
+        const form = forms.find((item) => item.querySelector('input[name="id"][type="text"]'));
+        form.elements.id.value = 'browser-created';
+        form.elements.name.value = 'Browser channel';
+        form.elements.target.value = 'https://example.com/hook';
+        form.elements.enabled.checked = false;
+        check(form.checkValidity(), 'Valid channel form fails native validation');
+        const data = new FormData(form);
+        check(data.get('id') === 'browser-created' && !data.has('enabled'), 'Channel serialization changed');
+        check(forms.some((item) => item.action.endsWith('/notifications/browser-alerts/test')), 'Missing Test Channel form');
+        check(document.getElementById('notification-deliveries'), 'Delivery history missing');
+      } else if (location.pathname === '/maintenance') {
+        const form = forms.find((item) => item.querySelector('input[name="id"][type="text"]'));
+        form.elements.id.value = 'browser-window';
+        form.elements.name.value = 'Deployment';
+        form.elements.starts_at.value = '2030-01-01T10:00:00';
+        form.elements.ends_at.value = '2030-01-01T11:00:00';
+        form.elements.suppress_hooks.checked = false;
+        const data = new FormData(form);
+        check(form.checkValidity() && data.get('suppress_runs') === 'true' && !data.has('suppress_hooks'),
+          'Maintenance suppression controls are coupled');
+      } else {
+        const form = forms.find((item) => item.elements.hooks_present);
+        const data = new FormData(form);
+        check(data.get('hooks_present') === 'true' && data.get('hook_browser-alerts_enabled') === 'true',
+          'Attached channel not serialized');
+        check(data.get('hook_browser-alerts_threshold') === '3', 'Attachment threshold lost');
+        check(!data.has('hook_browser-alerts_skip'), 'Unchecked event was submitted');
+      }
+      result.textContent = 'PASS';
+      return;
+    }
     const filtered = location.pathname === '/logs' && location.search;
     if (filtered) {
       const entries = document.getElementById('runtime-log-entries');

@@ -33,6 +33,9 @@ process-group signals. Windows is not currently supported.
 
 ## Run locally
 
+Webhook hostname resolution requires `getent` (glibc NSS utilities on Linux).
+HTTPS hooks use OpenSSL and system CA certificates; builds enable `-d:ssl`.
+
 Nim 2.2.10 or newer, Node.js, npm, and a C compiler are required.
 SQLite is compiled into the application through `nim_sqlite` / `sqlite3_abi`.
 
@@ -208,6 +211,65 @@ The log routes also accept `since=YYYY-MM-DDTHH:mm:ss` in UTC, inclusive.
 Invalid levels, dates, formats, and limits return HTTP 400. These read routes
 use the dashboard's existing authentication and are available to viewers.
 
+## Lifecycle hooks and maintenance
+
+Admins manage channels and delivery history at `/notifications` (also linked
+from the bell), and attach channels in the Job Editor. Each attachment selects
+failure/launch error, timeout, skipped, and recovery events plus a consecutive
+failure threshold of 1–1000. A settled retry chain counts once. The threshold
+emits one failure edge; the next successful execution emits one recovery edge.
+Skips notify independently and do not change the failure streak. Attachment
+state survives restart; removing an attachment resets its state.
+
+Webhook channels POST versioned JSON:
+
+```json
+{"schemaVersion":1,"targetKey":"job:tick","jobId":"tick","event":"failed","time":"2030-01-01T10:00:00Z"}
+```
+
+Only HTTP(S) URLs without credentials, fragments, or control characters are
+accepted. DNS runs in a supervised `getent ahosts` child on Linux, and every
+resolved address is checked before connecting to a pinned IP. Loopback,
+private, link-local, metadata, mapped and reserved addresses are blocked.
+Internal targets require an explicit exact-host exception in the config file:
+
+```ini
+[notifications]
+allowed_hosts = "hooks.internal.example"
+```
+
+Use exceptions only for trusted targets. HTTPS verifies certificates against
+the original host. Redirects are delivery failures. Response headers are bounded
+at 8 KiB and response bodies are never consumed. Transport/command deadlines
+are 5 seconds; DNS has a separate 5-second bound. Eight independent hook slots
+keep notification work bounded; overflow records a failed delivery.
+Delivery failures do not change job results, and hooks are never retried.
+In-flight delivery work is in memory; restart does not replay pending edges.
+
+Local command hooks run as the server's OS account and receive the same JSON
+in `METRONOME_HOOK_PAYLOAD`, without shell interpolation. For example:
+
+```sh
+printf '%s\n' "$METRONOME_HOOK_PAYLOAD" >> /tmp/metronome-events.jsonl
+```
+
+Treat hook commands as trusted administrator code. Delivery diagnostics exclude
+URLs, command output and transport exception details. Delivery history uses the
+configured history age/row limits. **Test Channel** sends through the same
+bounded dispatcher; refresh to see its result. Disabled channels reject tests.
+
+At `/maintenance`, create UTC windows with global or exact-job scope and
+independent suppression for scheduled runs and hooks. Windows include their
+start and exclude their end; overlapping policies combine. Scheduled work
+checks at admission and again before spawn after queue, jitter and pre-run
+waits. Manual execution remains available. A blackout does not terminate an
+already-running process. Hook state continues tracking while delivery is
+suppressed; suppressed edges are not replayed after the window ends.
+
+All management pages/actions require admin access, and all mutations require
+CSRF. Job/channel deletion cascades attachment state and delivery history;
+pending deliveries are cancelled and drained before database shutdown.
+
 ## SQLite persistence
 
 Storage uses [nim_sqlite](https://github.com/titanomachy/nim-sqlite) with typed
@@ -247,7 +309,8 @@ boundary, pruned on startup and run writes.
 
 Migration coordination: Category 03 extends the existing v2 schema with
 `run_rollups`; its table's creation is the atomic, one-time backfill marker.
-The numbered v3 migration remains reserved for lifecycle hooks in Category 04.
+Migration **v3** adds lifecycle channels, job attachments and failure state,
+delivery history, and maintenance windows with foreign-key cascade cleanup.
 
 The dispatcher reuses one SQLite connection, with foreign keys, a five-second
 busy timeout, a 100-statement cache, and
@@ -576,6 +639,23 @@ The client sends the same `X-CSRF-Token` header as the dashboard's HTMX controls
 Ordinary HTML clients can instead submit the `csrf_token` form field with the
 session cookie.
 
+[`examples/lifecycle_hooks.nim`](examples/lifecycle_hooks.nim) demonstrates
+failure thresholds, recovery edges, scheduled blackouts and a harmless manual
+`printf` using in-memory SQLite and a mock delivery boundary:
+
+```bash
+nim c --out:build/examples/lifecycle_hooks examples/lifecycle_hooks.nim
+./build/examples/lifecycle_hooks
+```
+
+![Lifecycle failure edges, recovery and scheduled maintenance](assets/lifecycle-hooks.gif)
+
+[Source recording](docs/recordings/lifecycle-hooks.cast). Recorded at 80 × 12
+with Asciinema 3.2.1; render with Agg 1.9.0, `JetBrainsMono Nerd Font Mono`,
+18px, line height 1.4, `swash`, and the `github-dark` theme (886 × 328,
+9 frames). First/last coalesced frames were checked for clipping and cursor artifacts. Copy the compiled
+example to `/tmp/metronome-web-lifecycle-hooks-demo` to repeat the cast command.
+
 ## Development and documentation
 
 `nimble test` runs the following suites; `nimble testBrowser` runs separately
@@ -585,6 +665,7 @@ These paths are ignored by Git; tests do not compile executables into `tests/`.
 
 | Suite | Coverage |
 | --- | --- |
+| [`test_notifications.nim`](tests/test_notifications.nim) | Threshold/recovery edges, blackouts, URL/address protection, bounded mock dispatch and local HTTP/command transports |
 | [`test_database.nim`](tests/test_database.nim) | SQLite upgrades, rollup backfill/retention, pagination, filtered logs, streams, integrity, and rollback |
 | [`test_runtime.nim`](tests/test_runtime.nim) | Scheduling, queue limits, overlap, retries/jitter, streams, cancellation, and lifecycle |
 | [`test_ui.nim`](tests/test_ui.nim) | Rendered status, timestamps, navigation, and form markup |
@@ -689,6 +770,13 @@ nimble c -r --out:build/tests/test_runtime tests/test_runtime.nim
 nim doc --outdir:build/docs src/runtime.nim
 nim doc --outdir:build/docs src/models.nim
 nim doc --outdir:build/docs src/config.nim
+```
+
+Hook API documentation can be generated with:
+
+```bash
+nim doc --outdir:build/docs src/notifications.nim
+nim doc --outdir:build/docs src/commands.nim
 ```
 
 ## Attribution and license

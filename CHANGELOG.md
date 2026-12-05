@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+### Roadmap Category 04 — Lifecycle hooks and maintenance windows
+
+- Add additive SQLite migration v3 for notification channels, per-job attachments
+  and failure state, bounded delivery history, and global/job maintenance windows
+  with cascade cleanup and transactional job/attachment saves.
+- Emit failure, timeout, launch error, skip and single-edge recovery notifications
+  after settled retry chains. Deliver through an injectable async boundary using
+  bounded HTTP(S) POST or supervised local commands, isolated from job results.
+- Validate webhook URLs and resolved public addresses, pin IP connections, verify
+  TLS hosts, reject redirects, bound response headers and discard response bodies.
+  Add explicit `[notifications] allowed_hosts` for trusted internal endpoints.
+- Add admin `/notifications` channel CRUD/testing/history, `/maintenance` CRUD,
+  Job Editor attachment controls, and a working Notifications bell link.
+- Recheck scheduled run blackouts before spawn; retain manual execution and
+  independent hook suppression, with UTC inclusive-start/exclusive-end windows.
+- Share POSIX command supervision across jobs, hooks and isolated DNS resolution;
+  cancel and drain hook work during shutdown and job/channel deletion.
+- Add offline unit, persistence, runtime, URL-security, RBAC, CSRF, HTTP and UI
+  regressions, API documentation, and a finite example with a reproducible GIF.
+
 ### Roadmap Category 03 — Run history, hourly trends, and filtered logs
 
 - Add paginated per-job Run History with UTC timestamps, attempt numbers, exit

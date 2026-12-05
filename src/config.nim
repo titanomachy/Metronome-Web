@@ -27,6 +27,7 @@ type
     historyRows*: int
     maxConcurrentCommands*: int = DefaultMaxConcurrentCommands
     maxQueueSize*: int = DefaultMaxQueueSize
+    notificationAllowedHosts*: seq[string]
     authFile*: string
     showHelp*: bool
     hashPassword*: bool
@@ -67,7 +68,8 @@ proc configsMatch*(a, b: AppConfig): bool =
     a.historyRows == b.historyRows and
     a.authFile == b.authFile and
     a.maxConcurrentCommands == b.maxConcurrentCommands and
-    a.maxQueueSize == b.maxQueueSize
+    a.maxQueueSize == b.maxQueueSize and
+    a.notificationAllowedHosts == b.notificationAllowedHosts
 
 proc usageText*(): string =
   """Metronome Web — dashboard for the Metronome job scheduler
@@ -202,6 +204,20 @@ proc parseCli(args: seq[string]): CliOverrides =
       raise newException(ValueError, "Unexpected argument: " & tok.key)
     inc i
 
+proc parseNotificationHosts*(value: string): seq[string] =
+  ## Exact DNS names or IP literals only: no schemes, CIDRs or wildcards.
+  for item in value.split(','):
+    let host = item.strip.toLowerAscii()
+    if host.len == 0: continue
+    if not isIpAddress(host):
+      if host.len > 253 or not host.allCharsInSet(Letters + Digits + {'.', '-'}) or
+          host.allCharsInSet(Digits + {'.'}):
+        raise newException(ValueError, "Notification exceptions must be exact hostnames or IP addresses")
+      for label in host.split('.'):
+        if label.len notin 1..63 or label[0] == '-' or label[^1] == '-':
+          raise newException(ValueError, "Invalid notification exception hostname")
+    if host notin result: result.add(host)
+
 proc applyConfigFile(cfg: var AppConfig; path: string) =
   let parsed =
     try:
@@ -223,7 +239,7 @@ proc applyConfigFile(cfg: var AppConfig; path: string) =
       raise newException(ValueError,
         "Top-level keys are not supported in " & path &
         "; place keys under [server], [database], [runtime], or [auth]")
-    if section notin ["server", "database", "runtime", "auth"]:
+    if section notin ["server", "database", "runtime", "auth", "notifications"]:
       raise newException(ValueError,
         "Unknown section [" & rawSection & "] in " & path)
     for rawKey, rawValue in entries.pairs:
@@ -262,6 +278,9 @@ proc applyConfigFile(cfg: var AppConfig; path: string) =
           cfg.maxQueueSize = parseRuntimeLimit(value, key)
         else:
           raise newException(ValueError, "Unknown runtime key: " & rawKey)
+      of "notifications":
+        if key != "allowed_hosts": raise newException(ValueError, "Unknown notifications key: " & rawKey)
+        cfg.notificationAllowedHosts = parseNotificationHosts(value)
       of "auth":
         case key
         of "file":
@@ -349,6 +368,7 @@ proc validateConfigValues*(cfg: AppConfig) =
     raise newException(ValueError, "History row limit must be a positive integer")
   discard parseRuntimeLimit($cfg.maxConcurrentCommands, "max_concurrent_commands")
   discard parseRuntimeLimit($cfg.maxQueueSize, "max_queue_size")
+  discard parseNotificationHosts(cfg.notificationAllowedHosts.join(","))
   let auth = cfg.authFile.strip()
   if auth.hasControlChars():
     raise newException(ValueError, "Auth file path contains invalid characters")
@@ -374,6 +394,9 @@ proc renderConfigFile*(cfg: AppConfig): string =
     "[runtime]",
     "max_concurrent_commands = " & $cfg.maxConcurrentCommands,
     "max_queue_size = " & $cfg.maxQueueSize,
+    "",
+    "[notifications]",
+    "allowed_hosts = " & escape(cfg.notificationAllowedHosts.join(",")),
     "",
     "[auth]",
     "file = " & escape(cfg.authFile.strip()),

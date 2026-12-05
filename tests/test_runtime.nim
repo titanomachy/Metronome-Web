@@ -1,8 +1,8 @@
-import std/[asyncdispatch, options, os, random, sequtils, strutils, times, unittest]
+import std/[asyncdispatch, json, options, os, random, sequtils, strutils, times, unittest]
 import metronome
 import nim_sqlite
 
-import ../src/[config, database, models, runtime, system_metrics]
+import ../src/[config, database, models, notifications, runtime, system_metrics]
 
 const TestDb = "/tmp/metronome-web-runtime-test.db"
 
@@ -51,6 +51,102 @@ suite "Metronome dashboard runtime":
   teardown:
     waitFor stopRuntime()
     removeTestDatabase()
+
+  test "runtime hooks count settled retry chains and emit recovery once":
+    var events: seq[string]
+    proc record(channel: NotificationChannel; payload: JsonNode): Future[HookResult] {.async, gcsafe.} =
+      {.cast(gcsafe).}: events.add(payload["event"].getStr)
+      return HookResult(status: "success", detail: "local mock")
+    setHookDispatcher(record)
+    defer: resetHookDispatcher()
+    saveNotificationChannel(NotificationChannel(id: "alerts", name: "Alerts", kind: ckCommand, target: "true"))
+    var job = commandJob("hook-retries", "exit 7")
+    job.maxRetries = 1
+    job.retryDelayMs = 0
+    updateJob(job)
+    replaceJobNotifications(job.id, @[JobNotification(channelId: "alerts", failureThreshold: 2)])
+    waitFor executeJob(job.id)
+    check events.len == 0
+    check getHookState(job.id, "alerts").consecutiveFailures == 1
+    waitFor executeJob(job.id)
+    waitFor drainNotifications()
+    check events == @["failed"]
+    job.executionCommand = "true"
+    updateJob(job)
+    waitFor executeJob(job.id)
+    waitFor executeJob(job.id)
+    waitFor drainNotifications()
+    check events == @["failed", "recovered"]
+
+  test "scheduled maintenance suppresses at admission and after pre-run delay; manual triggers work":
+    let job = commandJob("blackout-job", "printf ok")
+    let window = MaintenanceWindow(id: "deploy", name: "Deploy", scope: msJob,
+      target: job.id, startsAt: "2000-01-01T00:00:00", endsAt: "2099-01-01T00:00:00")
+    saveMaintenanceWindow(window)
+    waitFor executeScheduledJob(job.id)
+    check recentRuns(1, job.id).len == 0
+    waitFor executeJob(job.id)
+    check recentRuns(1, job.id).len == 1
+    deleteMaintenanceWindow(window.id)
+    var delayed = job
+    delayed.throttleMs = 100
+    updateJob(delayed)
+    let scheduled = executeScheduledJob(job.id)
+    waitFor sleepAsync(20)
+    saveMaintenanceWindow(window)
+    waitFor scheduled
+    check recentRuns(10, job.id).len == 1
+    check schedulerStatus().occupiedSlots == 0
+
+  test "launch errors and capacity skips dispatch distinct lifecycle events":
+    var events: seq[string]
+    proc record(channel: NotificationChannel; payload: JsonNode): Future[HookResult] {.async, gcsafe.} =
+      {.cast(gcsafe).}: events.add(payload["event"].getStr)
+      return HookResult(status: "success")
+    setHookDispatcher(record)
+    defer: resetHookDispatcher()
+    saveNotificationChannel(NotificationChannel(id: "alerts", name: "Alerts", kind: ckCommand, target: "true"))
+    var job = commandJob("hook-launch", "true")
+    job.workingDirectory = "/nonexistent-metronome-hook-directory"
+    updateJob(job)
+    replaceJobNotifications(job.id, @[JobNotification(channelId: "alerts", onSkip: true)])
+    waitFor executeJob(job.id)
+    job.workingDirectory = ""
+    job.executionCommand = "sleep .1"
+    updateJob(job)
+    let first = executeJob(job.id)
+    waitFor executeScheduledJob(job.id)
+    waitFor first
+    waitFor drainNotifications()
+    check events == @["launch_error", "skipped", "recovered"]
+
+  test "execution timeouts emit timeout hooks while cancellation emits no failure":
+    var events: seq[string]
+    proc record(channel: NotificationChannel; payload: JsonNode): Future[HookResult] {.async, gcsafe.} =
+      {.cast(gcsafe).}: events.add(payload["event"].getStr)
+      return HookResult(status: "success")
+    setHookDispatcher(record)
+    defer: resetHookDispatcher()
+    saveNotificationChannel(NotificationChannel(id: "alerts", name: "Alerts", kind: ckCommand, target: "true"))
+    let job = commandJob("hook-timeout", "sleep 10", timeoutMs = 30)
+    replaceJobNotifications(job.id, @[JobNotification(channelId: "alerts")])
+    waitFor executeJob(job.id)
+    waitFor drainNotifications()
+    check events == @["timeout"]
+    let cancelled = executeJob(job.id)
+    waitFor sleepAsync(10)
+    waitFor stopRuntime()
+    waitFor cancelled
+    check events == @["timeout"]
+
+  test "stopRuntime cancels command hooks and waits for their reaping":
+    saveNotificationChannel(NotificationChannel(id: "slow-hook", name: "Slow", kind: ckCommand, target: "sleep 10"))
+    testNotificationChannel("slow-hook")
+    let timer = sleepAsync(20)
+    waitFor timer
+    let stopped = stopRuntime()
+    check waitFor stopped.withTimeout(1500)
+    check recentNotificationDeliveries()[0].status == "cancelled"
 
   test "stopped jobs reject pause and resume without changing storage or logs":
     check stopJob("tick")

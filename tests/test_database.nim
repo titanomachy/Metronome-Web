@@ -20,6 +20,53 @@ suite "Metronome dashboard persistence":
   teardown:
     removeTestDatabase()
 
+  test "v3 migrates atomically and preserves lifecycle configuration across restart":
+    let db = openDatabase(TestDb)
+    defer: db.close()
+    for table in ["job_hook_state", "job_notifications", "notification_deliveries", "maintenance_windows", "notification_channels"]:
+      db.exec("DROP TABLE " & table)
+    db.exec("DELETE FROM schema_migrations WHERE version = 3")
+    db.exec("""CREATE TRIGGER reject_v3 BEFORE INSERT ON schema_migrations WHEN NEW.version = 3
+      BEGIN SELECT RAISE(ABORT, 'v3 rejected'); END""")
+    expect SqliteError: initDatabase()
+    check db.value("SELECT COUNT(*) FROM sqlite_master WHERE name = 'notification_channels'").get.fromDb(int) == 0
+    check db.value("SELECT COUNT(*) FROM jobs").get.fromDb(int) == 9
+    db.exec("DROP TRIGGER reject_v3")
+    initDatabase()
+    saveNotificationChannel(NotificationChannel(id: "alerts", name: "Alerts", kind: ckCommand, target: "true"))
+    replaceJobNotifications("tick", @[JobNotification(channelId: "alerts", failureThreshold: 3)])
+    saveHookState("tick", "alerts", HookState(consecutiveFailures: 2))
+    initDatabase()
+    check getHookState("tick", "alerts").consecutiveFailures == 2
+    check jobNotifications("tick")[0].failureThreshold == 3
+    check db.value("SELECT COUNT(*) FROM schema_migrations").get.fromDb(int) == 3
+    check databaseIntegrityCheck().len == 0
+
+  test "notification delivery pruning and job/channel cascades are complete":
+    initDatabase(historyRows = 2)
+    saveNotificationChannel(NotificationChannel(id: "alerts", name: "Alerts", kind: ckCommand, target: "true"))
+    replaceJobNotifications("tick", @[JobNotification(channelId: "alerts")])
+    saveHookState("tick", "alerts", HookState(consecutiveFailures: 1))
+    saveMaintenanceWindow(MaintenanceWindow(id: "deploy", name: "Deploy", scope: msJob, target: "tick",
+      startsAt: "2030-01-01T00:00:00", endsAt: "2030-01-02T00:00:00"))
+    for index in 1..3:
+      addNotificationDelivery(NotificationDelivery(channelId: "alerts", targetKey: "job:tick",
+        eventKind: "failed", status: "success", detail: $index), "tick")
+    check recentNotificationDeliveries().mapIt(it.detail) == @["3", "2"]
+    addNotificationDelivery(NotificationDelivery(channelId: "alerts", targetKey: "job:tick",
+      eventKind: "failed", status: "success", createdAt: "2000-01-01T00:00:00"), "tick")
+    check recentNotificationDeliveries().len == 2
+    check deleteJobData("tick")
+    check jobNotifications("tick").len == 0
+    check recentNotificationDeliveries().len == 0
+    check listMaintenanceWindows().len == 0
+    check getHookState("tick", "alerts").consecutiveFailures == 0
+    replaceJobNotifications("atick", @[JobNotification(channelId: "alerts")])
+    saveHookState("atick", "alerts", HookState(consecutiveFailures: 1))
+    deleteNotificationChannel("alerts")
+    check jobNotifications("atick").len == 0
+    check getHookState("atick", "alerts").consecutiveFailures == 0
+
   test "run pages are bounded, scoped and newest first with optional lookup":
     for index in 1..5:
       addRun(Run(jobId: "ingest_logs", status: "failed", startedAt: timestamp(),
@@ -127,7 +174,7 @@ suite "Metronome dashboard persistence":
   test "v1 databases upgrade additively and preserve legacy summaries":
     let db = openDatabase(TestDb)
     defer: db.close()
-    db.exec("DELETE FROM schema_migrations WHERE version = 2")
+    db.exec("DELETE FROM schema_migrations WHERE version >= 2")
     for (tableName, columns) in [("jobs", @["overlap_policy", "max_retries", "retry_delay_ms", "retry_backoff", "jitter_ms"]),
         ("runs", @["exit_code", "attempt", "stdout", "stderr"])]:
       for column in columns:
@@ -150,12 +197,12 @@ suite "Metronome dashboard persistence":
     let applied = db.value("SELECT applied_at FROM schema_migrations WHERE version = 2").get.fromDb(string)
     initDatabase()
     check db.value("SELECT applied_at FROM schema_migrations WHERE version = 2").get.fromDb(string) == applied
-    check db.value("SELECT COUNT(*) FROM schema_migrations").get.fromDb(int) == 2
+    check db.value("SELECT COUNT(*) FROM schema_migrations").get.fromDb(int) == 3
 
   test "failed v2 migration rolls back columns and can retry safely":
     let db = openDatabase(TestDb)
     defer: db.close()
-    db.exec("DELETE FROM schema_migrations WHERE version = 2")
+    db.exec("DELETE FROM schema_migrations WHERE version >= 2")
     db.exec("ALTER TABLE jobs DROP COLUMN max_retries")
     db.exec("""CREATE TRIGGER reject_v2 BEFORE INSERT ON schema_migrations
       WHEN NEW.version = 2 BEGIN SELECT RAISE(ABORT, 'v2 rejected'); END""")
@@ -640,7 +687,7 @@ suite "Metronome dashboard persistence":
     check name == "nim_sqlite baseline"
     check appliedAt.len == 19 and appliedAt[10] == 'T'
     initDatabase()
-    check db.value("SELECT COUNT(*) FROM schema_migrations").get.fromDb(int) == 2
+    check db.value("SELECT COUNT(*) FROM schema_migrations").get.fromDb(int) == 3
     check db.one("SELECT version, name, applied_at FROM schema_migrations WHERE version = 1").get.unpack(
       (int, string, string)) == (version, name, appliedAt)
 
@@ -715,18 +762,18 @@ suite "Metronome dashboard persistence":
     check db.value("SELECT COUNT(*) FROM sqlite_master WHERE name = 'schema_migrations'").get.fromDb(int) == 0
     db.exec("DROP TRIGGER reject_baseline_prune")
     initDatabase()
-    check db.value("SELECT COUNT(*) FROM schema_migrations").get.fromDb(int) == 2
+    check db.value("SELECT COUNT(*) FROM schema_migrations").get.fromDb(int) == 3
     check jobStats().total == 9
     check runTotals("tick").total == 1
 
   test "a newer schema is rejected without modifying stored records":
     let db = openDatabase(TestDb)
     defer: db.close()
-    db.exec("INSERT INTO schema_migrations VALUES (3, 'future migration', ?)", timestamp())
+    db.exec("INSERT INTO schema_migrations VALUES (4, 'future migration', ?)", timestamp())
     expect ValueError:
       initDatabase()
     check databaseStatus().readLatency.isNone
-    check db.value("SELECT COUNT(*) FROM schema_migrations").get.fromDb(int) == 3
+    check db.value("SELECT COUNT(*) FROM schema_migrations").get.fromDb(int) == 4
     check db.value("SELECT COUNT(*) FROM jobs").get.fromDb(int) == 9
 
   test "a pre-created empty SQLite file receives the baseline and demos once":

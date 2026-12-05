@@ -82,6 +82,54 @@ type
     level*, jobId*, q*, since*: string
     limit*: int = 12
 
+  ChannelKind* = enum
+    ckWebhook = "webhook"
+    ckCommand = "command"
+
+  HookEvent* = enum
+    heSuccess = "success"
+    heFailed = "failed"
+    heTimeout = "timeout"
+    heSkipped = "skipped"
+    heLaunchError = "launch_error"
+    heRecovered = "recovered"
+    heTest = "test"
+
+  NotificationChannel* = object
+    id*, name*, target*: string
+    kind*: ChannelKind
+    enabled*: bool = true
+    createdAt*, updatedAt*: string
+
+  JobNotification* = object
+    channelId*: string
+    onFailure*, onTimeout*, onRecovery*: bool = true
+    onSkip*: bool
+    failureThreshold*: int = 1
+
+  HookState* = object
+    consecutiveFailures*: int
+    inFailureState*: bool
+    lastNotifiedAt*: string
+
+  NotificationDelivery* = object
+    id*: int
+    channelId*, targetKey*, eventKind*, status*, detail*, createdAt*: string
+
+  MaintenanceScope* = enum
+    msGlobal = "global"
+    msJob = "job"
+
+  MaintenanceWindow* = object
+    id*, name*: string
+    scope*: MaintenanceScope
+    target*, startsAt*, endsAt*: string
+    suppressRuns*, suppressHooks*: bool = true
+    createdAt*: string
+
+  MaintenancePolicy* = object
+    suppressRuns*, suppressHooks*: bool
+
   SystemLoadSample* = object
     sampledAt*: string
     oneMinute*: float

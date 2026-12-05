@@ -1,38 +1,34 @@
 ## Nonblocking POSIX command execution and scheduler lifecycle management.
 ## Commands have bounded output, a per-job deadline, and a process group that
 ## is terminated on timeout, stop, replacement, or graceful server shutdown.
-import std/[asyncdispatch, monotimes, options, os, osproc, random, sequtils, streams,
+import std/[asyncdispatch, monotimes, options, random, sequtils,
   strutils, tables, times]
-import posix
 
 import metronome
 import metronome/timers
 import metronome/timezones
 
-import config, database, models
+import commands, config, database, models, notifications
+
+export commands.MaxCapturedOutput
 
 const
   OneShotDateTimeFormat* = "yyyy-MM-dd'T'HH:mm"
   DefaultOneShotTimezone* = "Europe/Amsterdam"
-  MaxCapturedOutput* = 16 * 1024
   MaxConcurrentCommands* = DefaultMaxConcurrentCommands
     ## Compatibility default; schedulerStatus reports the configured live limit.
   MaxSummaryOutput = 16_000
   ProcessPollMs = 10
-  TerminationGraceMs = 200
 
 type
-  CommandResult = object
-    stdout, stderr: string
-    stdoutTruncated, stderrTruncated: bool
-    exitCode: Option[int]
-    launchError: string
-    timedOut, cancelled: bool
+  ExecutionSource = enum
+    esManual, esScheduled
 
   CommandExecution = ref object
     jobId: string
+    source: ExecutionSource
     reserved: bool
-    cancelled: bool
+    control: CommandControl
     deleted: bool
 
   LiveBeater = object
@@ -61,80 +57,11 @@ proc logOutput(value: string): string =
     result.setLen(500)
     result.add("…")
 
-proc signalGroup(process: Process; signal: cint) =
-  # poDaemon gives the shell its own POSIX process group. Signal that group so
-  # descendants cannot keep running or keep stdout open after the shell exits.
-  if posix.kill(-Pid(process.processID), signal) != 0 and errno != ESRCH:
-    raiseOSError(osLastError())
-
-proc readOutput(descriptor: cint; captured: var string;
-    truncated: var bool): bool =
-  ## Drain at most 64 KiB per pipe per dispatcher turn, including discarded bytes.
-  var buffer: array[4096, char]
-  for _ in 0 ..< 16:
-    let count = posix.read(descriptor, addr buffer[0], buffer.len)
-    if count == 0: return true
-    if count < 0:
-      if errno in [EAGAIN, EWOULDBLOCK, EINTR]: return false
-      raiseOSError(osLastError())
-    let keep = min(count, MaxCapturedOutput - captured.len)
-    for index in 0 ..< keep:
-      captured.add(buffer[index])
-    truncated = truncated or keep < count
-
-proc configureOutput(descriptor: cint) =
-  let flags = fcntl(descriptor, F_GETFL)
-  if flags < 0 or fcntl(descriptor, F_SETFL, flags or O_NONBLOCK) < 0:
-    raiseOSError(osLastError())
-
-proc drainOutput(process: Process; captured: var CommandResult): bool =
-  let stdoutEof = readOutput(cint(process.outputHandle), captured.stdout, captured.stdoutTruncated)
-  let stderrEof = readOutput(cint(process.errorHandle), captured.stderr, captured.stderrTruncated)
-  stdoutEof and stderrEof
-
-proc spawnAndMonitorCommand(job: Job; execution: CommandExecution): Future[CommandResult] {.async.} =
-  var process: Process
-  var outputReady = false
-  try:
-    process = startProcess(job.executionCommand, workingDir = job.workingDirectory,
-      options = {poUsePath, poEvalCommand, poDaemon})
-    close(process.inputStream())
-    configureOutput(cint(process.outputHandle))
-    configureOutput(cint(process.errorHandle))
-    outputReady = true
-    let deadline = getMonoTime() + initDuration(milliseconds = job.executionTimeoutMs)
-    while true:
-      let eof = drainOutput(process, result)
-      let exitCode = process.peekExitCode()
-      if execution.cancelled or getMonoTime() >= deadline:
-        result.cancelled = execution.cancelled
-        result.timedOut = not execution.cancelled
-        signalGroup(process, SIGTERM)
-        let killAt = getMonoTime() + initDuration(milliseconds = TerminationGraceMs)
-        while getMonoTime() < killAt:
-          discard drainOutput(process, result)
-          await sleepAsync(ProcessPollMs)
-        signalGroup(process, SIGKILL)
-        break
-      if eof and exitCode != -1: break
-      await sleepAsync(ProcessPollMs)
-  except CatchableError as exc:
-    result.launchError = exc.msg
-  finally:
-    if process != nil:
-      defer: process.close()
-      signalGroup(process, SIGKILL)
-      while process.peekExitCode() == -1:
-        await sleepAsync(ProcessPollMs)
-      result.exitCode = some(process.peekExitCode())
-      if outputReady:
-        discard drainOutput(process, result)
-
 proc occupiedSlots(): int =
   executions.countIt(it.reserved)
 
 proc queuedCount(): int =
-  executions.countIt(not it.reserved and not it.cancelled)
+  executions.countIt(not it.reserved and not it.control.cancelled)
 
 proc reserveAvailableSlots() =
   # Select the oldest eligible waiter. Same-job waiters cannot block unrelated
@@ -142,14 +69,14 @@ proc reserveAvailableSlots() =
   let limit = activeAppConfig().maxConcurrentCommands
   for execution in executions:
     if occupiedSlots() >= limit: break
-    if execution.cancelled or execution.reserved: continue
+    if execution.control.cancelled or execution.reserved: continue
     if executions.anyIt(it != execution and it.jobId == execution.jobId and it.reserved): continue
     execution.reserved = true
 
 proc cancelCommands(jobId: string) =
   for execution in executions:
     if execution.jobId == jobId:
-      execution.cancelled = true
+      execution.control.cancelled = true
 
 proc retryWaitMs*(job: Job; failedAttempt: int): int =
   ## Fixed or doubling backoff, capped at one day without integer overflow.
@@ -164,7 +91,7 @@ proc scheduledJitterMs*(job: Job; rng: var Rand): int =
 
 proc waitCancellable(execution: CommandExecution; delayMs: int): Future[void] {.async.} =
   let deadline = getMonoTime() + initDuration(milliseconds = delayMs)
-  while not execution.cancelled and getMonoTime() < deadline:
+  while not execution.control.cancelled and getMonoTime() < deadline:
     await sleepAsync(ProcessPollMs)
 
 proc completedRun(job: Job; captured: CommandResult): Run =
@@ -199,17 +126,23 @@ proc runExecution(job: Job; execution: CommandExecution; jitterMs: int): Future[
   defer:
     executions.keepItIf(it != execution)
     reserveAvailableSlots()
-  while not execution.reserved and not execution.cancelled:
+  while not execution.reserved and not execution.control.cancelled:
     await sleepAsync(ProcessPollMs)
   await waitCancellable(execution, jitterMs)
   for attempt in 1 .. job.maxRetries + 1:
     await waitCancellable(execution, max(0, job.throttleMs))
+    if execution.source == esScheduled and not execution.control.cancelled and
+        maintenancePolicy(job.id).suppressRuns:
+      addLog(job.id, "info", "Scheduled execution suppressed by maintenance")
+      emitJobEvent(job.id, heSkipped)
+      return
     let started = timestamp()
     let startedAt = getMonoTime()
-    let captured = if execution.cancelled: CommandResult(cancelled: true)
+    let captured = if execution.control.cancelled: CommandResult(cancelled: true)
       elif job.executionCommand.strip().len == 0:
         CommandResult(launchError: "No execution command is configured for this job")
-      else: await spawnAndMonitorCommand(job, execution)
+      else: await spawnAndMonitorCommand(CommandSpec(command: job.executionCommand,
+        workingDirectory: job.workingDirectory, timeoutMs: job.executionTimeoutMs), execution.control)
     if execution.deleted: return
     var run = completedRun(job, captured)
     run.startedAt = started
@@ -222,44 +155,60 @@ proc runExecution(job: Job; execution: CommandExecution; jitterMs: int): Future[
       else: "warn"
     addLog(job.id, level,
       "Job '" & job.id & "' attempt " & $attempt & " " & run.status & ": " & logOutput(run.message))
-    if run.status in ["success", "cancelled"] or execution.cancelled or attempt > job.maxRetries:
+    if run.status in ["success", "cancelled"] or execution.control.cancelled or attempt > job.maxRetries:
+      if not execution.control.cancelled and run.status != "cancelled":
+        let event = if captured.launchError.len > 0: heLaunchError
+          elif run.status == "timeout": heTimeout
+          elif run.status == "success": heSuccess else: heFailed
+        emitJobEvent(job.id, event)
       return
     # Retain this reservation across retries: both queue memory and per-job
     # overlap stay bounded even when every pending-queue position is occupied.
     let delayMs = retryWaitMs(job, attempt)
     addLog(job.id, "info", "Retrying after " & $delayMs & "ms.")
     await waitCancellable(execution, delayMs)
-    if execution.cancelled: return
+    if execution.control.cancelled: return
 
 proc enqueueOrLaunch(job: Job): Option[CommandExecution] =
   if runtimeStopping or job.state == jsStopped: return
-  let hasWork = executions.anyIt(it.jobId == job.id and not it.cancelled)
+  let hasWork = executions.anyIt(it.jobId == job.id and not it.control.cancelled)
   if hasWork and job.overlapPolicy == opSkip: return
   let activeForJob = executions.anyIt(it.jobId == job.id and it.reserved)
   let cfg = activeAppConfig()
   let canLaunch = occupiedSlots() < cfg.maxConcurrentCommands and not activeForJob and not hasWork
   let supersededQueued = if job.overlapPolicy == opCancelPrevious:
-    executions.countIt(it.jobId == job.id and not it.reserved and not it.cancelled) else: 0
+    executions.countIt(it.jobId == job.id and not it.reserved and not it.control.cancelled) else: 0
   if not canLaunch and queuedCount() - supersededQueued >= cfg.maxQueueSize: return
   if job.overlapPolicy == opCancelPrevious: cancelCommands(job.id)
-  let execution = CommandExecution(jobId: job.id, reserved: canLaunch)
+  let execution = CommandExecution(jobId: job.id, reserved: canLaunch, control: CommandControl())
   executions.add(execution)
   reserveAvailableSlots()
   some(execution)
 
-proc executeWithJitter(jobId: string; jitterMs: int): Future[void] {.async.} =
+proc executeWithJitter(jobId: string; jitterMs: int; source = esManual): Future[void] {.async.} =
   let job = getJob(jobId)
   if job.id.len == 0: raise newException(ValueError, "Unknown job: " & jobId)
+  if source == esScheduled and maintenancePolicy(jobId).suppressRuns:
+    addLog(jobId, "info", "Scheduled execution suppressed by maintenance")
+    emitJobEvent(jobId, heSkipped)
+    return
   let admitted = enqueueOrLaunch(job)
   if admitted.isNone:
+    emitJobEvent(jobId, heSkipped)
     addLog(jobId, "warn", "Command skipped: overlap, queue capacity, or runtime is stopping.")
     return
+  admitted.get.source = source
   await runExecution(job, admitted.get(), jitterMs)
 
 proc executeJob*(jobId: string): Future[void] {.async.} =
   ## Await an admitted manual execution and all retries. Full queues and skip
   ## overlap log a warning. Reservations include delays, retries, and reaping.
   await executeWithJitter(jobId, 0)
+
+proc executeScheduledJob*(jobId: string): Future[void] {.async.} =
+  ## Scheduled launches obey run blackouts at admission and again before spawn.
+  var rng = initRand()
+  await executeWithJitter(jobId, scheduledJitterMs(getJob(jobId), rng), esScheduled)
 
 proc intervalForJob(job: Job): TimeInterval =
   let fields = job.expression.splitWhitespace()
@@ -314,8 +263,7 @@ proc buildBeater(job: Job): Beater =
   let callback = proc(): Future[void] {.async, gcsafe.} =
     if beaters.getOrDefault(job.id) != owner:
       return
-    var rng = initRand()
-    await executeWithJitter(job.id, scheduledJitterMs(job, rng))
+    await executeScheduledJob(job.id)
     # A replaced one-shot must not stop a newly saved revision of the job.
     if job.kind == jkOneShot and beaters.getOrDefault(job.id) == owner:
       updateJobState(job.id, jsStopped)
@@ -431,12 +379,13 @@ proc stopRuntime*(): Future[void] {.async.} =
   for entry in liveBeaters:
     entry.beater.stop()
   for execution in executions:
-    execution.cancelled = true
+    execution.control.cancelled = true
   for entry in liveBeaters:
     await entry.loop
   while executions.len > 0 or liveBeaters.anyIt(it.beater.runningCount > 0):
     await sleepAsync(ProcessPollMs)
   liveBeaters.setLen(0)
+  await stopNotifications()
 
 proc schedulerStatus*(): tuple[running: bool; occupiedSlots, queuedCount, maxSlots, maxQueue: int] =
   ## Reservations include pre-run/jitter/retry waits and process reaping.
@@ -512,13 +461,14 @@ proc deleteJob*(id: string): bool =
   ## occurs before the beater is detached and its active command cancelled.
   if not deleteJobData(id):
     return false
+  cancelJobHooks(id)
   if beaters.hasKey(id):
     beaters[id].stop()
     beaters.del(id)
   for execution in executions:
     if execution.jobId == id:
       execution.deleted = true
-      execution.cancelled = true
+      execution.control.cancelled = true
   true
 
 proc triggerJob*(id: string): bool =
@@ -526,6 +476,8 @@ proc triggerJob*(id: string): bool =
   let job = getJob(id)
   if job.id.len == 0 or (beaters.hasKey(id) and beaters[id].state == bsStopped): return false
   let admitted = enqueueOrLaunch(job)
-  if admitted.isNone: return false
+  if admitted.isNone:
+    emitJobEvent(id, heSkipped)
+    return false
   asyncCheck runExecution(job, admitted.get(), 0)
   true

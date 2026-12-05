@@ -21,6 +21,22 @@ suite "Metronome dashboard UI":
   teardown:
     removeTestDatabase()
 
+  test "admin hook pages escape values and give every mutation a CSRF field":
+    saveNotificationChannel(NotificationChannel(id: "alerts", name: "<Alerts>", kind: ckCommand, target: "printf '<secret>'"))
+    replaceJobNotifications("tick", @[JobNotification(channelId: "alerts", failureThreshold: 4)])
+    for html in [notificationsPage("csrf-value"), maintenancePage("csrf-value")]:
+      let page = parseHtml(html)
+      for form in page.findAll("form"):
+        check form.attr("method") == "post"
+        check form.findAll("input").anyIt(it.attr("name") == "csrf_token" and it.attr("value") == "csrf-value")
+    check notificationsPage().contains("&lt;Alerts&gt;")
+    let editor = parseHtml(editJobPage(getJob("tick")))
+    check editor.findAll("input").anyIt(it.attr("name") == "hook_alerts_threshold" and it.attr("value") == "4")
+    check editor.findAll("input").anyIt(it.attr("name") == "hook_alerts_enabled" and it.attrs.hasKey("checked"))
+    let submitted = {"hooks_present": "true", "hook_alerts_enabled": "true", "hook_alerts_threshold": "invalid"}.toTable
+    let invalid = parseHtml(editJobPage(getJob("tick"), submitted = submitted))
+    check invalid.findAll("input").anyIt(it.attr("name") == "hook_alerts_threshold" and it.attr("value") == "invalid")
+
   test "run history pages and output inspection escape text and preserve newlines":
     for index in 1..27:
       addRun(Run(jobId: "ingest_logs", status: "failed", startedAt: timestamp(),
@@ -107,10 +123,9 @@ suite "Metronome dashboard UI":
       check not html.contains("data_copy_target=")
       let header = parseHtml(html).findAll("header")
       require header.len == 1
-      let buttons = header[0].findAll("button")
-      require buttons.len == 1
-      for button in buttons:
-        check button.attr("aria-label").len > 0
+      let notifications = header[0].findAll("a").filterIt(it.attr("aria-label") == "Notifications")
+      require notifications.len == 1
+      check notifications[0].attr("href") == "/notifications"
     let editor = parseHtml(newJobPage())
     let copy = editor.findAll("button").filterIt(it.attr("data-copy-target") == "dsl-preview")
     require copy.len == 1

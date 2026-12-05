@@ -1,0 +1,278 @@
+## Lifecycle hook edges and bounded, nonblocking delivery on the async dispatcher.
+## State is persisted before I/O. Hook failures never change a job's run result.
+import std/[asyncdispatch, asyncnet, json, net, options, os, sequtils, strtabs,
+  strutils, uri]
+import commands, config, database, models
+
+const
+  HookTimeoutMs* = 5000
+  MaxActiveHooks* = 8
+  MaxResponseHeaderBytes = 8192
+
+type
+  HookResult* = object
+    status*, detail*: string
+  HookDispatcher* = proc(channel: NotificationChannel; payload: JsonNode): Future[HookResult] {.closure, gcsafe.}
+  HookTask = ref object
+    channelId, jobId: string
+    control: CommandControl
+    socket: Option[AsyncSocket]
+    discardDelivery: bool
+    future: Future[void]
+
+var
+  dispatcher {.threadvar.}: HookDispatcher
+  tasks {.threadvar.}: seq[HookTask]
+
+proc logHookWarning(jobId, message: string) =
+  try: addLog(jobId, "warn", message)
+  except CatchableError: discard # Storage failure must not escape a hook boundary.
+
+proc publicWebhookAddress*(address: string): bool =
+  ## Reject nonpublic, mapped, transition, multicast and reserved ranges.
+  try:
+    let ip = parseIpAddress(address)
+    if ip.family == IpAddressFamily.IPv4:
+      let octets = ip.address_v4
+      return octets[0] notin [0'u8, 10, 127] and octets[0] < 224 and
+        not (octets[0] == 100 and octets[1] in 64'u8..127'u8) and
+        not (octets[0] == 169 and octets[1] == 254) and
+        not (octets[0] == 172 and octets[1] in 16'u8..31'u8) and
+        not (octets[0] == 192 and (octets[1] in [0'u8, 168] or (octets[1] == 88 and octets[2] == 99))) and
+        not (octets[0] == 198 and (octets[1] in [18'u8, 19] or (octets[1] == 51 and octets[2] == 100))) and
+        not (octets[0] == 203 and octets[1] == 0 and octets[2] == 113)
+    let octets = ip.address_v6
+    return (octets[0] and 0xe0) == 0x20 and
+      not (octets[0] == 0x20 and octets[1] == 0x01 and
+        (octets[2] < 2 or (octets[2] == 0x0d and octets[3] == 0xb8))) and
+      not (octets[0] == 0x20 and octets[1] == 0x02)
+  except ValueError:
+    return false
+
+proc validateWebhookUrl*(target: string; allowedHosts: seq[string] = @[]): Uri =
+  ## Validate syntax without DNS or network access. Dispatch validates every
+  ## resolved address and pins the connection to it, retaining TLS host checks.
+  if target.len notin 1..4096 or target.find({'\x00'..'\x20', '\x7f', '\\'}) >= 0:
+    raise newException(ValueError, "Webhook URL contains invalid characters")
+  result = parseUri(target)
+  let host = result.hostname.toLowerAscii()
+  let parts = target.split('/')
+  let authority = parts[min(2, parts.high)]
+  if result.scheme notin ["http", "https"] or host.len == 0 or
+      result.username.len > 0 or result.password.len > 0 or result.anchor.len > 0 or
+      '@' in authority:
+    raise newException(ValueError, "Webhook requires an http/https URL without credentials or fragment")
+  if result.port.len > 0:
+    let port = result.port.parseInt()
+    if port notin 1..65535: raise newException(ValueError, "Invalid webhook port")
+  if isIpAddress(host):
+    if not publicWebhookAddress(host) and host notin allowedHosts:
+      raise newException(ValueError, "Nonpublic webhook address is not allowlisted")
+  else:
+    if host.len > 253 or not host.allCharsInSet(Letters + Digits + {'.', '-'}) or
+        host.split('.').anyIt(it.len notin 1..63 or it[0] == '-' or it[^1] == '-') or
+        host.allCharsInSet(Digits + {'.'}) or host.startsWith("0x"):
+      raise newException(ValueError, "Invalid webhook hostname")
+    if (host == "localhost" or host.endsWith(".localhost") or host.endsWith(".local")) and host notin allowedHosts:
+      raise newException(ValueError, "Local webhook hostname is not allowlisted")
+
+proc validateNotificationChannel*(channel: NotificationChannel) =
+  if channel.kind == ckWebhook:
+    discard validateWebhookUrl(channel.target, activeAppConfig().notificationAllowedHosts)
+  elif channel.target.len notin 1..4096 or '\0' in channel.target:
+    raise newException(ValueError, "Command hook requires a command of at most 4096 characters")
+
+proc maintenancePolicy*(jobId: string; asOf = ""): MaintenancePolicy =
+  ## Windows are UTC, inclusive at start and exclusive at end; matching policies OR.
+  let instant = if asOf.len == 0: timestamp() else: asOf
+  for window in listMaintenanceWindows():
+    if window.startsAt <= instant and instant < window.endsAt and
+        (window.scope == msGlobal or window.target == jobId):
+      result.suppressRuns = result.suppressRuns or window.suppressRuns
+      result.suppressHooks = result.suppressHooks or window.suppressHooks
+
+proc resolveWebhookAddress(url: Uri; control: CommandControl): Future[string] {.async.} =
+  let allowed = activeAppConfig().notificationAllowedHosts
+  if isIpAddress(url.hostname): return url.hostname
+  # libc's synchronous resolver can stall the dispatcher. Isolate NSS/getaddrinfo
+  # in a supervised getent child; no shell expansion of the validated hostname.
+  let resolved = await spawnAndMonitorCommand(CommandSpec(
+    command: "getent ahosts " & quoteShell(url.hostname), timeoutMs: HookTimeoutMs), control)
+  if resolved.exitCode != some(0) or resolved.stdoutTruncated or control.cancelled:
+    raise newException(ValueError, "Webhook DNS lookup failed")
+  for line in resolved.stdout.splitLines():
+    let fields = line.splitWhitespace()
+    if fields.len == 0: continue
+    if not publicWebhookAddress(fields[0]) and url.hostname.toLowerAscii() notin allowed:
+      raise newException(ValueError, "Webhook DNS resolved to a nonpublic address")
+    if result.len == 0: result = fields[0]
+  if result.len == 0: raise newException(ValueError, "Webhook DNS returned no addresses")
+
+proc exchangeWebhook(socket: AsyncSocket; url: Uri; payload: JsonNode): Future[HookResult] {.async.} =
+  let host = if ':' in url.hostname: "[" & url.hostname & "]" else: url.hostname
+  let authority = host & (if url.port.len > 0: ":" & url.port else: "")
+  let path = (if url.path.len > 0: url.path else: "/") &
+    (if url.query.len > 0: "?" & url.query else: "")
+  let body = $payload
+  await socket.send("POST " & path & " HTTP/1.1\r\nHost: " & authority &
+    "\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: " &
+    $body.len & "\r\n\r\n" & body)
+  let status = await socket.recvLine(maxLength = 256)
+  let fields = status.splitWhitespace()
+  if fields.len < 2 or fields[0] notin ["HTTP/1.0", "HTTP/1.1"]:
+    raise newException(ValueError, "Invalid webhook response")
+  let code = fields[1].parseInt()
+  var headerBytes = status.len
+  while true:
+    let line = await socket.recvLine(maxLength = 1024)
+    headerBytes += line.len
+    if headerBytes > MaxResponseHeaderBytes: raise newException(ValueError, "Webhook headers too large")
+    if line == "\r\n": break
+    if line.len == 0: raise newException(ValueError, "Incomplete webhook response headers")
+  # Do not consume a response body or follow redirects. This bounds response
+  # memory independently of Content-Length/chunked encoding or server behavior.
+  return HookResult(status: (if code in 200..299: "success" else: "failed"), detail: "HTTP " & $code)
+
+proc sendWebhook(channel: NotificationChannel; payload: JsonNode; task: HookTask): Future[HookResult] {.async.} =
+  let url = validateWebhookUrl(channel.target, activeAppConfig().notificationAllowedHosts)
+  let address = await resolveWebhookAddress(url, task.control)
+  if task.control.cancelled: return HookResult(status: "cancelled", detail: "Delivery cancelled")
+  let family = if parseIpAddress(address).family == IpAddressFamily.IPv6: AF_INET6 else: AF_INET
+  let socket = newAsyncSocket(domain = family)
+  task.socket = some(socket)
+  defer: socket.close()
+  let port = if url.port.len > 0: Port(url.port.parseInt())
+    elif url.scheme == "https": Port(443) else: Port(80)
+  proc connectAndSend(): Future[HookResult] {.async.} =
+    await socket.connect(address, port)
+    if url.scheme == "https":
+      when defined(ssl):
+        let context = newContext(verifyMode = CVerifyPeer)
+        context.wrapConnectedSocket(socket, handshakeAsClient, url.hostname)
+      else:
+        raise newException(ValueError, "HTTPS hooks require an SSL-enabled build")
+    return await exchangeWebhook(socket, url, payload)
+  let pending = connectAndSend()
+  if not await pending.withTimeout(HookTimeoutMs):
+    socket.close()
+    try: discard await pending
+    except CatchableError: discard
+    return HookResult(status: "timeout", detail: "Webhook deadline exceeded")
+  return await pending
+
+proc sendCommand(channel: NotificationChannel; payload: JsonNode; task: HookTask): Future[HookResult] {.async.} =
+  let environment = newStringTable(modeCaseSensitive)
+  for key, value in envPairs(): environment[key] = value
+  environment["METRONOME_HOOK_PAYLOAD"] = $payload
+  let output = await spawnAndMonitorCommand(CommandSpec(command: channel.target,
+    timeoutMs: HookTimeoutMs, environment: environment), task.control)
+  if output.cancelled: return HookResult(status: "cancelled", detail: "Delivery cancelled")
+  if output.timedOut: return HookResult(status: "timeout", detail: "Command deadline exceeded")
+  # Neither target URLs nor command output/errors belong in delivery diagnostics.
+  return HookResult(status: (if output.exitCode == some(0): "success" else: "failed"),
+    detail: (if output.launchError.len > 0: "Command launch failed" else: "Command exit " & $output.exitCode.get(-1)))
+
+proc deliver(channel: NotificationChannel; payload: JsonNode; task: HookTask) {.async.} =
+  var outcome: HookResult
+  try:
+    validateNotificationChannel(channel)
+    if dispatcher != nil: outcome = await dispatcher(channel, payload)
+    elif channel.kind == ckCommand: outcome = await sendCommand(channel, payload, task)
+    else: outcome = await sendWebhook(channel, payload, task)
+  except CatchableError:
+    outcome = HookResult(status: "failed", detail: "Delivery failed (target or transport rejected)")
+  try:
+    if not task.discardDelivery and getNotificationChannel(channel.id).isSome and
+        (task.jobId.len == 0 or jobExists(task.jobId)):
+      addNotificationDelivery(NotificationDelivery(channelId: channel.id,
+        targetKey: payload["targetKey"].getStr, eventKind: payload["event"].getStr,
+        status: outcome.status, detail: outcome.detail), task.jobId)
+  except CatchableError:
+    logHookWarning(task.jobId, "Could not persist notification delivery")
+  finally:
+    tasks.keepItIf(it != task)
+
+proc dispatchHook(channel: NotificationChannel; payload: JsonNode; jobId = "") =
+  if not channel.enabled: return
+  if tasks.len >= MaxActiveHooks:
+    addNotificationDelivery(NotificationDelivery(channelId: channel.id,
+      targetKey: payload["targetKey"].getStr, eventKind: payload["event"].getStr,
+      status: "failed", detail: "Hook capacity exhausted"), jobId)
+    return
+  let task = HookTask(channelId: channel.id, jobId: jobId, control: CommandControl())
+  tasks.add(task)
+  task.future = deliver(channel, payload, task)
+
+proc hookPayload(jobId: string; event: HookEvent): JsonNode =
+  %* {"schemaVersion": 1, "targetKey": (if jobId.len > 0: "job:" & jobId else: "channel-test"),
+    "jobId": jobId, "event": $event, "time": timestamp() & "Z"}
+
+proc advanceHookState(jobId: string; hook: JobNotification; event: HookEvent): Option[HookEvent] =
+  var state = getHookState(jobId, hook.channelId)
+  if event == heSuccess:
+    if state.inFailureState and hook.onRecovery: result = some(heRecovered)
+    state.consecutiveFailures = 0
+    state.inFailureState = false
+  elif event == heSkipped:
+    if hook.onSkip: result = some(event)
+  elif event in [heFailed, heTimeout, heLaunchError]:
+    state.consecutiveFailures = min(1000, state.consecutiveFailures + 1)
+    let selected = if event == heTimeout: hook.onTimeout else: hook.onFailure
+    if selected and state.consecutiveFailures >= hook.failureThreshold and not state.inFailureState:
+      state.inFailureState = true
+      result = some(event)
+  saveHookState(jobId, hook.channelId, state)
+
+proc emitJobEvent*(jobId: string; event: HookEvent) =
+  ## Emit once per settled retry chain. Skips are independent notifications;
+  ## they neither increment failures nor recover a previously failing job.
+  try:
+    for hook in jobNotifications(jobId):
+      let edge = advanceHookState(jobId, hook, event)
+      let channel = getNotificationChannel(hook.channelId)
+      if edge.isSome and channel.isSome and channel.get.enabled and not maintenancePolicy(jobId).suppressHooks:
+        var state = getHookState(jobId, hook.channelId)
+        state.lastNotifiedAt = timestamp()
+        saveHookState(jobId, hook.channelId, state)
+        dispatchHook(channel.get, hookPayload(jobId, edge.get), jobId)
+  except CatchableError:
+    logHookWarning(jobId, "Lifecycle hook evaluation failed")
+
+proc testNotificationChannel*(id: string) =
+  let channel = getNotificationChannel(id)
+  if channel.isNone: raise newException(ValueError, "Unknown notification channel")
+  if not channel.get.enabled: raise newException(ValueError, "Enable this channel before testing it")
+  dispatchHook(channel.get, hookPayload("", heTest))
+
+proc setHookDispatcher*(value: HookDispatcher) =
+  ## Install a local deterministic boundary before emitting events in tests.
+  dispatcher = value
+
+proc resetHookDispatcher*() =
+  dispatcher = nil
+
+proc cancelTask(task: HookTask) =
+  task.control.cancelled = true
+  if task.socket.isSome: task.socket.get.close()
+
+proc cancelJobHooks*(jobId: string) =
+  for task in tasks:
+    if task.jobId == jobId:
+      task.discardDelivery = true
+      cancelTask(task)
+
+proc cancelChannelHooks*(channelId: string) =
+  for task in tasks:
+    if task.channelId == channelId:
+      task.discardDelivery = true
+      cancelTask(task)
+
+proc drainNotifications*(): Future[void] {.async.} =
+  ## Await before closing/replacing SQLite; production transports are bounded.
+  while tasks.len > 0:
+    let pending = tasks.mapIt(it.future)
+    for future in pending: await future
+
+proc stopNotifications*(): Future[void] {.async.} =
+  for task in tasks: cancelTask(task)
+  await drainNotifications()

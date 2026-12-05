@@ -1,0 +1,12 @@
+{"version":3,"term":{"cols":80,"rows":12},"timestamp":1796481389,"command":"printf '\\033[?25l'\nexec /tmp/metronome-web-lifecycle-hooks-demo","title":"Metronome Web: lifecycle hooks and maintenance","env":{"TERM":"xterm-256color"}}
+[0.002, "o", "\u001b[?25l"]
+[0.007, "o", "Metronome Web: lifecycle hooks and maintenance (offline mock)\r\n"]
+[0.401, "o", "  Failed execution 1: below threshold 2; no delivery.\r\n"]
+[0.401, "o", "  Failed execution 2: one timeout notification delivered.\r\n"]
+[0.400, "o", "  Failed execution 3: failure edge already sent; no duplicate.\r\n"]
+[0.403, "o", "  Success: one recovered notification; repeated success stays quiet.\r\n"]
+[0.400, "o", "  Active UTC blackout: scheduled execution suppressed before launch.\r\n"]
+[0.411, "o", "  Manual execution: still available; completed successfully.\r\n"]
+[0.401, "o", "  Admin pages: /notifications, /maintenance and Job Editor hooks.\r\n"]
+[0.400, "o", "  Safe delivery: bounded hooks, target validation, no output parsing.\r\n"]
+[0.402, "x", "0"]

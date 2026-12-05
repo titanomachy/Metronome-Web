@@ -18,6 +18,11 @@ proc main() =
   addLog("tick", "error", "Literal 100%_ + failure")
   addLog("atick", "error", "Not selected")
 
+  saveNotificationChannel(NotificationChannel(id: "browser-alerts", name: "Browser alerts", kind: ckCommand, target: "true"))
+  replaceJobNotifications("tick", @[JobNotification(channelId: "browser-alerts", failureThreshold: 3)])
+  saveMaintenanceWindow(MaintenanceWindow(id: "browser-deploy", name: "Deployment", scope: msJob,
+    target: "tick", startsAt: "2030-01-01T10:00:00", endsAt: "2030-01-01T11:00:00"))
+
   let path = if paramCount() > 0: paramStr(1) else: "/"
   let app = newDashboardApp(installShutdownHook = false)
   app.middlewares.insert(mockingMiddleware(), 0)

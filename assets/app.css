@@ -501,3 +501,19 @@
   .new-job-form-pane { @apply px-4 py-7; }
   .editor-pane { @apply m-3 min-h-[650px]; }
 }
+
+@layer components {
+  .hook-page { @apply p-6 space-y-6; }
+  .hook-page h1 { @apply text-2xl font-bold; }
+  .hook-page h2 { @apply text-xl font-semibold; }
+  .hook-grid { @apply grid grid-cols-1 xl:grid-cols-2 gap-6; }
+  .hook-card, .hook-attachment { @apply border border-slate-700 rounded-lg p-5 space-y-4 min-w-0; }
+  .hook-card textarea { @apply w-full rounded border border-slate-600 bg-transparent p-3 font-mono; }
+  .hook-fields { @apply space-y-4; }
+  .hook-checkbox { @apply inline-flex items-center gap-2 mr-4; }
+  .hook-checkbox input { width: auto; }
+  .hook-inline-form { @apply inline-block mt-2 mr-3; }
+  .hook-table-scroll { @apply overflow-x-auto; }
+  .hook-table { @apply w-full text-sm text-left; }
+  .hook-table th, .hook-table td { @apply p-3 border-b border-slate-700; }
+}

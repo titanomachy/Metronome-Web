@@ -12,7 +12,8 @@ const
   TestDb = "/tmp/metronome-web-security-test.db"
   Origin = "http://127.0.0.1:8080"
   Mutations = ["/jobs", "/jobs/tick", "/jobs/tick/action?action=pause",
-    "/playground/deploy", "/jobs/tick/delete", "/terminal"]
+    "/playground/deploy", "/jobs/tick/delete", "/terminal", "/notifications", "/notifications/test/test",
+    "/notifications/test/delete", "/maintenance", "/maintenance/test/delete"]
   ReaderPass = "reader-correct-horse-1"
   RunnerPass = "runner-correct-horse-2"
   ManagerPass = "manager-correct-horse-3"
@@ -556,17 +557,21 @@ suite "Dashboard CSRF policy on production routes":
     require readerSession.ctx.response.code == Http303
     require operatorSession.ctx.response.code == Http303
     require adminSession.ctx.response.code == Http303
-    for path in ["/new", "/playground", "/jobs/tick/edit", "/jobs/tick/delete"]:
+    for path in ["/new", "/playground", "/jobs/tick/edit", "/jobs/tick/delete", "/notifications", "/maintenance"]:
       check secured.request(HttpGet, path, operatorSession.cookie).response.code == Http403
+      check secured.request(HttpGet, path, readerSession.cookie).response.code == Http403
     check secured.request(HttpGet, "/jobs/tick", readerSession.cookie).response.code == Http200
     check not secured.request(HttpGet, "/jobs/tick", readerSession.cookie).response.body.contains("job-controls")
     let viewerInventory = secured.request(HttpGet, "/jobs", readerSession.cookie)
     check viewerInventory.response.code == Http200
     check not viewerInventory.response.body.contains("inventory-actions-heading")
     check not viewerInventory.response.body.contains("inventory-actions")
-    for path in ["/jobs", "/jobs/tick", "/playground/deploy", "/jobs/tick/delete"]:
+    for path in ["/jobs", "/jobs/tick", "/playground/deploy", "/jobs/tick/delete",
+        "/notifications", "/notifications/alerts/test", "/notifications/alerts/delete", "/maintenance", "/maintenance/deploy/delete"]:
       check secured.request(HttpPost, path, operatorSession.cookie,
         operatorSession.token).response.code == Http403
+      check secured.request(HttpPost, path, readerSession.cookie,
+        readerSession.token).response.code == Http403
     check secured.request(HttpPost, Mutations[2], readerSession.cookie,
       readerSession.token).response.code == Http403
     check secured.request(HttpPost, "/terminal", readerSession.cookie,

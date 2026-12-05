@@ -128,6 +128,8 @@ proc pruneRunRollups(db: DbConn; asOf: string) =
     WHERE bucket_hour < strftime('%Y-%m-%dT%H:00:00', ?, ?)
   """, asOf, RollupRetentionModifier)
 
+proc pruneNotificationDeliveries(db: DbConn; asOf: string)
+
 proc pruneHistory*(asOf = "now") {.gcsafe.} =
   ## Apply the configured age and row limits to each history table.
   ## `asOf` is a UTC timestamp or SQLite's `now`.
@@ -139,6 +141,7 @@ proc pruneHistory*(asOf = "now") {.gcsafe.} =
       pruneRuns(db, asOf)
       pruneLogs(db, asOf)
       pruneRunRollups(db, asOf)
+      pruneNotificationDeliveries(db, asOf)
 
 proc initializeSchema(db: DbConn) =
   db.exec("""
@@ -294,6 +297,48 @@ proc initializeRunRollups(db: DbConn) =
         duration_ms_max = MAX(duration_ms_max, excluded.duration_ms_max);
     END""")
 
+proc initializeNotificationSchema(db: DbConn) =
+  db.exec("""CREATE TABLE IF NOT EXISTS notification_channels (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL,
+    target TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL)""")
+  db.exec("""CREATE TABLE IF NOT EXISTS job_notifications (
+    job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+    channel_id TEXT NOT NULL REFERENCES notification_channels(id) ON DELETE CASCADE,
+    on_failure INTEGER NOT NULL DEFAULT 1, on_timeout INTEGER NOT NULL DEFAULT 1,
+    on_skip INTEGER NOT NULL DEFAULT 0, on_recovery INTEGER NOT NULL DEFAULT 1,
+    failure_threshold INTEGER NOT NULL DEFAULT 1 CHECK(failure_threshold BETWEEN 1 AND 1000),
+    PRIMARY KEY(job_id, channel_id))""")
+  db.exec("""CREATE TABLE IF NOT EXISTS job_hook_state (
+    target_key TEXT PRIMARY KEY,
+    job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+    channel_id TEXT NOT NULL REFERENCES notification_channels(id) ON DELETE CASCADE,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    in_failure_state INTEGER NOT NULL DEFAULT 0, last_notified_at TEXT,
+    UNIQUE(job_id, channel_id),
+    FOREIGN KEY(job_id, channel_id) REFERENCES job_notifications(job_id, channel_id) ON DELETE CASCADE)""")
+  db.exec("""CREATE TABLE IF NOT EXISTS notification_deliveries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    channel_id TEXT REFERENCES notification_channels(id) ON DELETE CASCADE,
+    job_id TEXT REFERENCES jobs(id) ON DELETE CASCADE,
+    target_key TEXT NOT NULL, event_kind TEXT NOT NULL, status TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL)""")
+  db.exec("""CREATE TABLE IF NOT EXISTS maintenance_windows (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, scope TEXT NOT NULL,
+    target TEXT NOT NULL DEFAULT '',
+    job_id TEXT REFERENCES jobs(id) ON DELETE CASCADE,
+    starts_at TEXT NOT NULL, ends_at TEXT NOT NULL,
+    suppress_runs INTEGER NOT NULL DEFAULT 1, suppress_hooks INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL)""")
+  db.exec("CREATE INDEX IF NOT EXISTS idx_deliveries_created ON notification_deliveries(created_at)")
+  db.exec("CREATE INDEX IF NOT EXISTS idx_maintenance_time ON maintenance_windows(starts_at, ends_at)")
+
+proc pruneNotificationDeliveries(db: DbConn; asOf: string) =
+  db.exec("""DELETE FROM notification_deliveries WHERE created_at <
+    strftime('%Y-%m-%dT%H:%M:%S', ?, '-' || ? || ' days')""", asOf, effectiveRetentionDays())
+  db.exec("""DELETE FROM notification_deliveries WHERE id NOT IN
+    (SELECT id FROM notification_deliveries ORDER BY id DESC LIMIT ?)""", effectiveRetentionRows())
+
 proc migrateSchema(db: DbConn) =
   db.exec("""
     CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -303,7 +348,7 @@ proc migrateSchema(db: DbConn) =
     )
   """)
   let version = db.value("SELECT COALESCE(MAX(version), 0) FROM schema_migrations").get.fromDb(int)
-  if version > 2:
+  if version > 3:
     raise newException(ValueError, "Database schema is newer than this application supports")
   if version < 1:
     initializeSchema(db)
@@ -329,6 +374,10 @@ proc migrateSchema(db: DbConn) =
     db.exec("INSERT INTO schema_migrations(version, name, applied_at) VALUES (2, ?, ?)",
       "Execution resilience and stream capture", timestamp())
   initializeRunRollups(db)
+  if version < 3:
+    initializeNotificationSchema(db)
+    db.exec("INSERT INTO schema_migrations(version, name, applied_at) VALUES (3, ?, ?)",
+      "Lifecycle failure hooks and maintenance windows", timestamp())
 
 proc seedDemoData(db: DbConn) =
   let current = timestamp()
@@ -420,6 +469,7 @@ proc initDatabase*(path = ""; historyDays = 0; historyRows = 0) {.gcsafe.} =
         pruneRuns(db, "now")
         pruneLogs(db, "now")
         pruneRunRollups(db, "now")
+        pruneNotificationDeliveries(db, "now")
     except:
       closeDatabase()
       raise
@@ -758,3 +808,158 @@ proc runTotals*(jobId: string): tuple[total, failed: int; avgDuration: float] {.
     """, jobId)
     if row.isSome:
       result = row.get.unpack((int, int, float))
+
+proc listNotificationChannels*(): seq[NotificationChannel] {.gcsafe.} =
+  {.cast(gcsafe).}:
+    for row in databaseConnection().iterate("SELECT id, name, kind, target, enabled, created_at, updated_at FROM notification_channels ORDER BY id"):
+      let (id, name, kind, target, enabled, createdAt, updatedAt) = row.unpack((string, string, string, string, bool, string, string))
+      result.add(NotificationChannel(id: id, name: name, kind: parseEnum[ChannelKind](kind),
+        target: target, enabled: enabled, createdAt: createdAt, updatedAt: updatedAt))
+
+proc getNotificationChannel*(id: string): Option[NotificationChannel] {.gcsafe.} =
+  for channel in listNotificationChannels():
+    if channel.id == id: return some(channel)
+
+proc saveNotificationChannel*(channel: NotificationChannel) {.gcsafe.} =
+  ## Persist a channel; validate the outbound target with notifications first.
+  let error = jobIdentityError(channel.id)
+  if error.len > 0: raise newException(ValueError, error)
+  if channel.name.strip.len notin 1..120 or channel.target.len notin 1..4096 or '\0' in channel.target:
+    raise newException(ValueError, "Channel requires a name and a target of at most 4096 characters")
+  {.cast(gcsafe).}:
+    databaseConnection().exec("""INSERT INTO notification_channels VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET name=excluded.name, kind=excluded.kind,
+      target=excluded.target, enabled=excluded.enabled, updated_at=excluded.updated_at""",
+      channel.id, channel.name, $channel.kind, channel.target, channel.enabled, timestamp(), timestamp())
+
+proc deleteNotificationChannel*(id: string) {.gcsafe.} =
+  {.cast(gcsafe).}: databaseConnection().exec("DELETE FROM notification_channels WHERE id = ?", id)
+
+proc jobNotifications*(jobId: string): seq[JobNotification] {.gcsafe.} =
+  {.cast(gcsafe).}:
+    for row in databaseConnection().iterate("""SELECT channel_id, on_failure, on_timeout,
+        on_skip, on_recovery, failure_threshold FROM job_notifications WHERE job_id = ? ORDER BY channel_id""", jobId):
+      let (channel, failure, timeout, skip, recovery, threshold) = row.unpack((string, bool, bool, bool, bool, int))
+      result.add(JobNotification(channelId: channel, onFailure: failure, onTimeout: timeout,
+        onSkip: skip, onRecovery: recovery, failureThreshold: threshold))
+
+proc validateJobNotifications*(hooks: seq[JobNotification]) {.gcsafe.} =
+  var seen: seq[string]
+  for hook in hooks:
+    if hook.channelId in seen or getNotificationChannel(hook.channelId).isNone:
+      raise newException(ValueError, "Hook channels must exist and be unique")
+    if hook.failureThreshold notin 1..1000:
+      raise newException(ValueError, "Failure threshold must be between 1 and 1000")
+    seen.add(hook.channelId)
+
+proc replaceJobNotifications*(jobId: string; hooks: seq[JobNotification]) {.gcsafe.} =
+  ## Keep unchanged attachment state; removing an attachment cascades its state.
+  validateJobNotifications(hooks)
+  {.cast(gcsafe).}:
+    let db = databaseConnection()
+    db.transaction(TransactionMode.immediate):
+      for old in jobNotifications(jobId):
+        var retained = false
+        for hook in hooks:
+          if hook.channelId == old.channelId: retained = true
+        if not retained:
+          db.exec("DELETE FROM job_notifications WHERE job_id = ? AND channel_id = ?", jobId, old.channelId)
+      for hook in hooks:
+        db.exec("""INSERT INTO job_notifications VALUES (?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(job_id, channel_id) DO UPDATE SET on_failure=excluded.on_failure,
+          on_timeout=excluded.on_timeout, on_skip=excluded.on_skip, on_recovery=excluded.on_recovery,
+          failure_threshold=excluded.failure_threshold""", jobId, hook.channelId,
+          hook.onFailure, hook.onTimeout, hook.onSkip, hook.onRecovery, hook.failureThreshold)
+
+proc getHookState*(jobId, channelId: string): HookState {.gcsafe.} =
+  {.cast(gcsafe).}:
+    let row = databaseConnection().one("""SELECT consecutive_failures, in_failure_state,
+      COALESCE(last_notified_at, '') FROM job_hook_state WHERE job_id = ? AND channel_id = ?""", jobId, channelId)
+    if row.isSome:
+      let (failures, active, notified) = row.get.unpack((int, bool, string))
+      result = HookState(consecutiveFailures: failures, inFailureState: active, lastNotifiedAt: notified)
+
+proc saveHookState*(jobId, channelId: string; state: HookState) {.gcsafe.} =
+  {.cast(gcsafe).}:
+    databaseConnection().exec("""INSERT INTO job_hook_state VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(job_id, channel_id) DO UPDATE SET consecutive_failures=excluded.consecutive_failures,
+      in_failure_state=excluded.in_failure_state, last_notified_at=excluded.last_notified_at""",
+      "job:" & jobId & ":channel:" & channelId, jobId, channelId,
+      state.consecutiveFailures, state.inFailureState, state.lastNotifiedAt)
+
+proc addNotificationDelivery*(delivery: NotificationDelivery; jobId = "") {.gcsafe.} =
+  {.cast(gcsafe).}:
+    let db = databaseConnection()
+    db.transaction(TransactionMode.immediate):
+      db.exec("""INSERT INTO notification_deliveries(channel_id, job_id, target_key, event_kind, status, detail, created_at)
+        VALUES (?, NULLIF(?, ''), ?, ?, ?, ?, ?)""", delivery.channelId, jobId,
+        delivery.targetKey, delivery.eventKind, delivery.status, delivery.detail,
+        (if delivery.createdAt.len > 0: delivery.createdAt else: timestamp()))
+      pruneNotificationDeliveries(db, "now")
+
+proc recentNotificationDeliveries*(limit = 50): seq[NotificationDelivery] {.gcsafe.} =
+  {.cast(gcsafe).}:
+    for row in databaseConnection().iterate("""SELECT id, COALESCE(channel_id, ''), target_key,
+      event_kind, status, detail, created_at FROM notification_deliveries ORDER BY id DESC LIMIT ?""", max(0, min(limit, 200))):
+      let (id, channel, target, event, status, detail, created) = row.unpack((int, string, string, string, string, string, string))
+      result.add(NotificationDelivery(id: id, channelId: channel, targetKey: target,
+        eventKind: event, status: status, detail: detail, createdAt: created))
+
+proc validateUtcInstant*(value: string) =
+  try:
+    if value.len == 19 and parse(value, "yyyy-MM-dd'T'HH:mm:ss", utc()).format("yyyy-MM-dd'T'HH:mm:ss") == value:
+      return
+  except ValueError: discard
+  raise newException(ValueError, "Use a valid UTC timestamp: YYYY-MM-DDTHH:mm:ss")
+
+proc validateMaintenanceWindow*(window: MaintenanceWindow) {.gcsafe.} =
+  let error = jobIdentityError(window.id)
+  if error.len > 0: raise newException(ValueError, error)
+  validateUtcInstant(window.startsAt)
+  validateUtcInstant(window.endsAt)
+  if window.name.strip.len notin 1..120 or window.endsAt <= window.startsAt:
+    raise newException(ValueError, "Maintenance requires a name and an end after its start")
+  if window.scope == msGlobal and window.target.len > 0:
+    raise newException(ValueError, "Global maintenance has no target")
+  if window.scope == msJob and not jobExists(window.target):
+    raise newException(ValueError, "Maintenance target must be an existing job")
+  if not window.suppressRuns and not window.suppressHooks:
+    raise newException(ValueError, "Select runs and/or hooks to suppress")
+
+proc saveMaintenanceWindow*(window: MaintenanceWindow) {.gcsafe.} =
+  validateMaintenanceWindow(window)
+  {.cast(gcsafe).}:
+    databaseConnection().exec("""INSERT INTO maintenance_windows VALUES (?, ?, ?, ?, NULLIF(?, ''), ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET name=excluded.name, scope=excluded.scope, target=excluded.target,
+      job_id=excluded.job_id, starts_at=excluded.starts_at, ends_at=excluded.ends_at,
+      suppress_runs=excluded.suppress_runs, suppress_hooks=excluded.suppress_hooks""",
+      window.id, window.name, $window.scope, window.target, window.target, window.startsAt,
+      window.endsAt, window.suppressRuns, window.suppressHooks, timestamp())
+
+proc listMaintenanceWindows*(): seq[MaintenanceWindow] {.gcsafe.} =
+  {.cast(gcsafe).}:
+    for row in databaseConnection().iterate("""SELECT id, name, scope, target, starts_at, ends_at,
+      suppress_runs, suppress_hooks, created_at FROM maintenance_windows ORDER BY starts_at DESC, id"""):
+      let (id, name, scope, target, starts, ends, runs, hooks, created) = row.unpack((string, string, string, string, string, string, bool, bool, string))
+      result.add(MaintenanceWindow(id: id, name: name, scope: parseEnum[MaintenanceScope](scope),
+        target: target, startsAt: starts, endsAt: ends, suppressRuns: runs, suppressHooks: hooks, createdAt: created))
+
+proc deleteMaintenanceWindow*(id: string) {.gcsafe.} =
+  {.cast(gcsafe).}: databaseConnection().exec("DELETE FROM maintenance_windows WHERE id = ?", id)
+
+proc insertJobWithNotifications*(job: Job; hooks: seq[JobNotification]) {.gcsafe.} =
+  ## Commit the job and validated attachments together; no async suspension.
+  validateJobNotifications(hooks)
+  {.cast(gcsafe).}:
+    let db = databaseConnection()
+    db.transaction(TransactionMode.immediate):
+      db.insertJob(job)
+      replaceJobNotifications(job.id, hooks)
+
+proc updateJobWithNotifications*(job: Job; hooks: seq[JobNotification]) {.gcsafe.} =
+  validateJobNotifications(hooks)
+  {.cast(gcsafe).}:
+    let db = databaseConnection()
+    db.transaction(TransactionMode.immediate):
+      updateJob(job)
+      replaceJobNotifications(job.id, hooks)

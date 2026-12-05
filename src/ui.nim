@@ -91,6 +91,8 @@ proc sidebar(active: string; role: Role): VNode =
       navItem("Logs", "terminal", "/logs", active)
       if role == admin:
         navItem("Playground", "code", "/playground", active)
+        navItem("Notifications", "notifications", "/notifications", active)
+        navItem("Maintenance", "event_busy", "/maintenance", active)
     tdiv(class = "sidebar-meta"):
       navItem("Configuration", "settings", "/config", active)
       a(class = "nav-item", href = "https://titanomachy.github.io/Metronome/metronome.html"):
@@ -141,8 +143,9 @@ proc topbar(title: string; showSearch = true; searchForm = "";
               icon("logout")
               span:
                 text "Sign out"
-      button(class = "icon-button", `type` = "button", `aria-label` = "Notifications"):
-        icon("notifications")
+      if role == admin:
+        a(class = "icon-button", href = "/notifications", `aria-label` = "Notifications"):
+          icon("notifications")
       serverIdentity()
 
 proc telemetryUnavailable(): VNode =
@@ -1279,6 +1282,57 @@ proc resilienceFields(job: Job; submitted: Table[string, string]): VNode =
     p(class = "schedule-help"):
       text "Jitter delays scheduled launches only. Retries reserve the execution slot; backoff is capped at one day. Overlapping queue entries run in order after the current retry chain finishes."
 
+proc hookCheckbox(name, caption: string; selected: bool): VNode =
+  buildHtml(label(class = "hook-checkbox")):
+    if selected:
+      input(`type` = "checkbox", name = name, value = "true", checked = "")
+    else:
+      input(`type` = "checkbox", name = name, value = "true")
+    text caption
+
+proc jobHookFields(jobId: string; submitted: Table[string, string]): VNode =
+  if databaseStatus().readLatency.isNone:
+    return buildHtml(p(class = "form-help")):
+      text "Lifecycle hook settings are unavailable while storage is closed."
+  let attached = jobNotifications(jobId)
+  let channels = listNotificationChannels()
+  result = buildHtml(section(class = "hook-fields")):
+    h3:
+      text "Lifecycle hooks"
+    p(class = "form-help"):
+      text "Notify once after consecutive failed executions, then once on recovery. Retries count as one execution."
+    input(`type` = "hidden", name = "hooks_present", value = "true")
+    if channels.len == 0:
+      a(href = "/notifications"):
+        text "Create a notification channel"
+    for channel in channels:
+      let prefix = "hook_" & channel.id & "_"
+      var hook = JobNotification(channelId: channel.id)
+      var enabled = false
+      for item in attached:
+        if item.channelId == channel.id:
+          hook = item
+          enabled = true
+      if submitted.hasKey("hooks_present"):
+        enabled = submitted.getOrDefault(prefix & "enabled") == "true"
+        hook.onFailure = submitted.getOrDefault(prefix & "failure") == "true"
+        hook.onTimeout = submitted.getOrDefault(prefix & "timeout") == "true"
+        hook.onSkip = submitted.getOrDefault(prefix & "skip") == "true"
+        hook.onRecovery = submitted.getOrDefault(prefix & "recovery") == "true"
+      fieldset(class = "hook-attachment"):
+        legend:
+          text channel.name & (if channel.enabled: "" else: " (disabled)")
+        hookCheckbox(prefix & "enabled", "Attach channel", enabled)
+        hookCheckbox(prefix & "failure", "Failure / launch error", hook.onFailure)
+        hookCheckbox(prefix & "timeout", "Timeout", hook.onTimeout)
+        hookCheckbox(prefix & "skip", "Skipped", hook.onSkip)
+        hookCheckbox(prefix & "recovery", "Recovered", hook.onRecovery)
+        label(class = "field-label"):
+          span:
+            text "CONSECUTIVE FAILURE THRESHOLD"
+          input(`type` = "number", name = prefix & "threshold", min = "1", max = "1000",
+            value = submitted.getOrDefault(prefix & "threshold", $hook.failureThreshold), required = "")
+
 proc jobEditorPage(job: Job; isEditing: bool; error = ""; csrf = "";
     submitted: Table[string, string] = default(Table[string, string]);
     user = ""): string =
@@ -1513,6 +1567,7 @@ proc jobEditorPage(job: Job; isEditing: bool; error = ""; csrf = "";
             small:
               text "Leave empty to use the Metronome Web process directory. The directory must already exist on the server."
         resilienceFields(job, submitted)
+        jobHookFields(job.id, submitted)
         section(class = "toggles-grid"):
           label(class = "toggle-card"):
             tdiv:
@@ -1798,6 +1853,16 @@ proc configPage*(activeCfg, formCfg: AppConfig; targetPath: string;
                   text "Default 10000 rows per table."
           section(class = "execution-panel"):
             h3:
+              text "Notifications [notifications]"
+            label(class = "field-label"):
+              span:
+                text "TRUSTED NONPUBLIC WEBHOOK HOSTS (COMMA SEPARATED)"
+              input(`type` = "text", name = "notification_allowed_hosts",
+                value = submitted.getOrDefault("notification_allowed_hosts", formCfg.notificationAllowedHosts.join(",")))
+              small:
+                text "Exact hosts only; no wildcards. Save and restart to apply address exceptions."
+          section(class = "execution-panel"):
+            h3:
               text "Runtime [runtime]"
             label(class = "field-label"):
               span: text "MAX CONCURRENT COMMANDS"
@@ -1859,3 +1924,125 @@ proc configPage*(activeCfg, formCfg: AppConfig; targetPath: string;
         span(`data-copy-label` = "", role = "status", `aria-live` = "polite"):
           text "Copy Config File"
   document("Configuration", "configuration", body, showSearch = false, role = role, csrf = csrf, user = user)
+
+proc hookTextField(name, caption, value: string): VNode =
+  buildHtml(label(class = "field-label")):
+    span:
+      text caption
+    input(`type` = "text", name = name, value = value, required = "")
+
+proc hookPostButton(action, caption, csrf: string): VNode =
+  buildHtml(form(`method` = "post", action = action, class = "hook-inline-form")):
+    csrfField(csrf)
+    button(`type` = "submit", class = "ghost-button"):
+      text caption
+
+proc channelForm(channel: NotificationChannel; csrf: string): VNode =
+  buildHtml(form(`method` = "post", action = "/notifications", class = "hook-card")):
+    csrfField(csrf)
+    if channel.createdAt.len > 0:
+      input(`type` = "hidden", name = "id", value = channel.id)
+      h3:
+        text channel.name
+    else:
+      h3:
+        text "New channel"
+      hookTextField("id", "CHANNEL ID", channel.id)
+    hookTextField("name", "NAME", channel.name)
+    label(class = "field-label"):
+      span:
+        text "KIND"
+      select(name = "kind"):
+        for kind in ChannelKind:
+          if kind == channel.kind:
+            option(value = $kind, selected = ""): text $kind
+          else:
+            option(value = $kind): text $kind
+    label(class = "field-label"):
+      span:
+        text "WEBHOOK URL OR LOCAL SHELL COMMAND"
+      textarea(name = "target", required = "", rows = "2"):
+        text channel.target
+    hookCheckbox("enabled", "Enabled", channel.enabled)
+    button(`type` = "submit", class = "primary-button"):
+      text "Save channel"
+
+proc notificationsPage*(csrf = ""; user = ""; error = "";
+    submitted = none(NotificationChannel)): string =
+  let body = buildHtml(tdiv(class = "hook-page")):
+    h1:
+      text "Lifecycle notifications"
+    p:
+      text "Manage webhook and local command channels. Attach channels in the Job Editor."
+    if error.len > 0:
+      p(class = "form-error", role = "alert"): text error
+    section(class = "hook-grid"):
+      channelForm(if submitted.isSome: submitted.get else: NotificationChannel(kind: ckWebhook), csrf)
+      for channel in listNotificationChannels():
+        tdiv:
+          channelForm(channel, csrf)
+          hookPostButton("/notifications/" & channel.id & "/test", "Test Channel", csrf)
+          hookPostButton("/notifications/" & channel.id & "/delete", "Delete channel", csrf)
+    section(class = "hook-card"):
+      h2:
+        text "Recent deliveries"
+      p:
+        text "Refresh to see completed tests and deliveries. History follows the configured retention limits."
+      tdiv(class = "hook-table-scroll"):
+        table(class = "hook-table", id = "notification-deliveries"):
+          thead:
+            tr:
+              for heading in ["UTC time", "Channel", "Target", "Event", "Status", "Detail"]:
+                th: text heading
+          tbody:
+            for delivery in recentNotificationDeliveries():
+              tr:
+                td: text delivery.createdAt & " UTC"
+                td: text delivery.channelId
+                td: text delivery.targetKey
+                td: text delivery.eventKind
+                td: text delivery.status
+                td: text delivery.detail
+  document("Notifications", "notifications", body, false, csrf = csrf, user = user)
+
+proc maintenanceForm(window: MaintenanceWindow; csrf: string): VNode =
+  buildHtml(form(`method` = "post", action = "/maintenance", class = "hook-card")):
+    csrfField(csrf)
+    if window.createdAt.len > 0:
+      input(`type` = "hidden", name = "id", value = window.id)
+      h3: text window.name
+    else:
+      h3: text "New maintenance window"
+      hookTextField("id", "WINDOW ID", window.id)
+    hookTextField("name", "NAME", window.name)
+    label(class = "field-label"):
+      span: text "SCOPE"
+      select(name = "scope"):
+        for scope in MaintenanceScope:
+          if scope == window.scope:
+            option(value = $scope, selected = ""): text $scope
+          else:
+            option(value = $scope): text $scope
+    label(class = "field-label"):
+      span: text "JOB ID (EMPTY FOR GLOBAL)"
+      input(`type` = "text", name = "target", value = window.target)
+    hookTextField("starts_at", "START UTC (YYYY-MM-DDTHH:mm:ss)", window.startsAt)
+    hookTextField("ends_at", "END UTC (EXCLUSIVE)", window.endsAt)
+    hookCheckbox("suppress_runs", "Suppress scheduled runs", window.suppressRuns)
+    hookCheckbox("suppress_hooks", "Suppress hooks", window.suppressHooks)
+    button(`type` = "submit", class = "primary-button"): text "Save window"
+
+proc maintenancePage*(csrf = ""; user = ""; error = "";
+    submitted = none(MaintenanceWindow)): string =
+  let body = buildHtml(tdiv(class = "hook-page")):
+    h1: text "Maintenance windows"
+    p: text "UTC windows start inclusively and end exclusively. Manual triggers remain available. Overlapping suppression policies combine."
+    if error.len > 0:
+      p(class = "form-error", role = "alert"): text error
+    section(class = "hook-grid"):
+      maintenanceForm(if submitted.isSome: submitted.get else: MaintenanceWindow(), csrf)
+      for window in listMaintenanceWindows():
+        tdiv:
+          maintenanceForm(window, csrf)
+          hookPostButton("/maintenance/" & window.id & "/delete", "Delete window", csrf)
+  document("Maintenance", "maintenance", body, false, csrf = csrf, user = user)
