@@ -9,8 +9,9 @@ A web scheduler dashboard for [Metronome](https://github.com/titanomachy/Metrono
 Jobs can run a program or shell command on their scheduled fire time or through
 the **Trigger Now** action. Configure the command and, optionally, its working
 directory in the job editor. The process runs with the same operating-system
-account and environment as Metronome Web; its stdout, stderr, duration, and exit
-status are persisted in the run history and runtime logs.
+account as Metronome Web, with a copied environment plus its scoped variables
+and secret references. Captured stdout, stderr and summaries are redacted before
+persistence; duration and exit status remain available in run history.
 
 Commands are trusted administrator input and are evaluated by the host system
 shell. The backend binds to loopback. A remote deployment uses named accounts
@@ -467,6 +468,63 @@ optional `workingDir`. The app parses declarations directly and schedules the
 commands through its normal runtime. A malformed declaration or a duplicate
 ID leaves the batch unapplied.
 
+## Tags, scoped environment, and secrets
+
+Admins can set comma-separated tags in the Job Editor. The inventory's **Exact
+tag** filter combines with search, status, scheduler type and pagination.
+Operators and admins can **Pause tag**, **Resume tag**, or **Trigger tag**. Bulk
+actions target every job with that exact tag, including jobs outside the current
+page or other filters. The result reports applied and rejected counts; stopped
+jobs and full execution queues retain their normal rejection behavior.
+
+The editor accepts one `NAME=value` environment binding per line, preserving
+spaces and `=` in values. These ordinary values are stored as plaintext and
+are omitted from schedule-preview GET requests. For
+credentials, configure an encryption key and use the admin-only **Secrets** page:
+
+```bash
+# Create once outside the repository; keep this key with your database backup.
+umask 077
+openssl rand -hex 32 > /private/path/metronome.key
+chmod 600 /private/path/metronome.key
+```
+
+```ini
+[secrets]
+key_file = "/private/path/metronome.key"
+```
+
+The admin Configuration editor also saves this path for restart.
+`METRONOME_SECRET_KEY_FILE` overrides the configured file path.
+`METRONOME_SECRET_KEY` overrides either file and must contain exactly 64 hex
+characters. Key files must be regular files owned by the server user with mode
+0600; symlinks are rejected. The key is read when needed; without a key, jobs
+that have no secret references still run normally.
+
+On `/secrets`, save a name and value; submitting the same name replaces its
+value. Saved values are never rendered, including after validation errors.
+Add a binding such as `API_TOKEN=billing-token` in the Job Editor's **Secret
+references** field. Each launch resolves these references into a copied child
+environment. Names cannot overlap ordinary environment bindings. The server's
+master-key variables are excluded from all supervised child environments.
+
+Migration **v4** adds `job_tags`, `job_env`, encrypted `secrets`, and
+`job_secret_refs`. Values use AES-256-GCM with a fresh 12-byte random nonce,
+a 16-byte authentication tag appended to the ciphertext BLOB, and versioned
+additional authenticated data bound to the secret name. Jobs, hook attachments
+and organization edits commit together. Deleting a referenced secret is blocked;
+deleting a job cascades its tags, variables and references.
+
+Missing keys, wrong keys and tampered ciphertext prevent command launch and
+produce a failed run with a generic diagnostic. Resolved secret values are
+replaced with `[REDACTED]` in captured streams, summaries and derived runtime
+logs before SQLite writes, including secret prefixes split by the capture cap.
+Redaction covers exact values; commands remain trusted and can transform or
+transmit their credentials. Existing history is not rewritten, and losing the
+key makes saved values unrecoverable. Keep the same key across restarts;
+changing it requires re-entering affected secrets. Never place credentials in
+ordinary environment fields or literal command text.
+
 ## Examples
 
 [`examples/http_routes.nim`](examples/http_routes.nim) exercises the production
@@ -656,6 +714,25 @@ with Asciinema 3.2.1; render with Agg 1.9.0, `JetBrainsMono Nerd Font Mono`,
 9 frames). First/last coalesced frames were checked for clipping and cursor artifacts. Copy the compiled
 example to `/tmp/metronome-web-lifecycle-hooks-demo` to repeat the cast command.
 
+[`examples/job_organization.nim`](examples/job_organization.nim) demonstrates
+exact tag filtering, encrypted storage, child-only variables, redacted output,
+and deletion restrictions with in-memory SQLite and a public demonstration key:
+
+```bash
+nim c --out:build/examples/job_organization examples/job_organization.nim
+./build/examples/job_organization
+```
+
+![Job tags, scoped environment and redacted secret output](assets/job-organization.gif)
+
+[Source recording](docs/recordings/job-organization.cast). Recorded at 80 × 12
+with Asciinema 3.2.1; render with Agg 1.9.0, `JetBrainsMono Nerd Font Mono`,
+18px, line height 1.4, `swash`, `github-dark`, and `--select '0.01..'` to start
+after the first content event. The GIF has nine frames at 886 × 328 pixels;
+first/last coalesced frames were checked for clipping, blank flashes and cursor
+artifacts. Copy the compiled example to `/tmp/metronome-web-job-organization-demo`
+to repeat the cast command, which hides the cursor in its headless terminal.
+
 ## Development and documentation
 
 `nimble test` runs the following suites; `nimble testBrowser` runs separately
@@ -665,6 +742,8 @@ These paths are ignored by Git; tests do not compile executables into `tests/`.
 
 | Suite | Coverage |
 | --- | --- |
+| [`test_secrets.nim`](tests/test_secrets.nim) | AEAD authentication, nonce freshness, key permissions, missing/wrong keys, and overlapping redaction |
+| [`test_organization.nim`](tests/test_organization.nim) | v4 migration rollback, tag filtering, atomic editor metadata, references and cascades |
 | [`test_notifications.nim`](tests/test_notifications.nim) | Threshold/recovery edges, blackouts, URL/address protection, bounded mock dispatch and local HTTP/command transports |
 | [`test_database.nim`](tests/test_database.nim) | SQLite upgrades, rollup backfill/retention, pagination, filtered logs, streams, integrity, and rollback |
 | [`test_runtime.nim`](tests/test_runtime.nim) | Scheduling, queue limits, overlap, retries/jitter, streams, cancellation, and lifecycle |
@@ -777,6 +856,14 @@ Hook API documentation can be generated with:
 ```bash
 nim doc --outdir:build/docs src/notifications.nim
 nim doc --outdir:build/docs src/commands.nim
+```
+
+
+Secret encryption and organization APIs can be documented with:
+
+```bash
+nim doc --outdir:build/docs src/secrets.nim
+nim doc --outdir:build/docs src/organization.nim
 ```
 
 ## Attribution and license

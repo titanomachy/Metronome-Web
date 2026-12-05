@@ -517,3 +517,15 @@
   .hook-table { @apply w-full text-sm text-left; }
   .hook-table th, .hook-table td { @apply p-3 border-b border-slate-700; }
 }
+
+/* Job organization reuses the editor and management form components. */
+.organization-fields { display: grid; gap: 16px; }
+.organization-fields a { color: #00dce5; }
+.job-tags { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
+.job-tags span { color: #8ad9d0; font-size: 11px; }
+.bulk-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin: 16px 0; }
+.bulk-actions p { flex-basis: 100%; color: #9fb3b3; font-size: 13px; }
+.inventory-type-form input[name="tag"] {
+  min-width: 90px; width: 125px; background: #0d1515; color: #d7e5e5;
+  border: 1px solid #293d3d; border-radius: 6px; padding: 8px;
+}

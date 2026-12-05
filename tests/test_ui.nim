@@ -21,6 +21,23 @@ suite "Metronome dashboard UI":
   teardown:
     removeTestDatabase()
 
+  test "organization editors preserve escaped fields and management stays write-only":
+    replaceJobOrganization("tick", JobOrganization(tags: @["ops"],
+      environment: @[EnvBinding(key: "LABEL", value: "<label> & value")]))
+    let page = parseHtml(editJobPage(getJob("tick")))
+    let environment = page.findAll("textarea").filterIt(it.attr("name") == "environment")
+    require environment.len == 1
+    check environment[0].innerText == "LABEL=<label> & value"
+    let form = parseHtml(secretsPage("csrf-value")).findAll("form").filterIt(it.attr("action") == "/secrets")[0]
+    let value = form.findAll("input").filterIt(it.attr("name") == "value")[0]
+    check value.attr("type") == "password"
+    check value.attr("value") == ""
+    let filtered = parseHtml(jobsPage(tag = "ops", csrf = "csrf-value"))
+    check filtered.findAll("tr").countIt(it.attr("class").startsWith("inventory-row ")) == 1
+    for action in filtered.findAll("form").filterIt(it.attr("action").startsWith("/jobs/bulk?")):
+      check parseUri(action.attr("action")).query.contains("tag=ops")
+      check action.findAll("input").anyIt(it.attr("name") == "csrf_token" and it.attr("value") == "csrf-value")
+
   test "admin hook pages escape values and give every mutation a CSRF field":
     saveNotificationChannel(NotificationChannel(id: "alerts", name: "<Alerts>", kind: ckCommand, target: "printf '<secret>'"))
     replaceJobNotifications("tick", @[JobNotification(channelId: "alerts", failureThreshold: 4)])

@@ -7,7 +7,7 @@
 import std/[monotimes, options, os, strutils, times]
 import nim_sqlite
 
-import models
+import models, organization
 
 const
   DefaultDbPath = "metronome.db"
@@ -339,6 +339,22 @@ proc pruneNotificationDeliveries(db: DbConn; asOf: string) =
   db.exec("""DELETE FROM notification_deliveries WHERE id NOT IN
     (SELECT id FROM notification_deliveries ORDER BY id DESC LIMIT ?)""", effectiveRetentionRows())
 
+proc initializeOrganizationSchema(db: DbConn) =
+  db.exec("""CREATE TABLE IF NOT EXISTS job_tags (
+    job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+    tag TEXT NOT NULL, PRIMARY KEY(job_id, tag))""")
+  db.exec("CREATE INDEX IF NOT EXISTS idx_job_tags_tag ON job_tags(tag, job_id)")
+  db.exec("""CREATE TABLE IF NOT EXISTS job_env (
+    job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+    env_key TEXT NOT NULL, env_value TEXT NOT NULL, PRIMARY KEY(job_id, env_key))""")
+  db.exec("""CREATE TABLE IF NOT EXISTS secrets (
+    name TEXT PRIMARY KEY, ciphertext BLOB NOT NULL, nonce BLOB NOT NULL, updated_at TEXT NOT NULL)""")
+  db.exec("""CREATE TABLE IF NOT EXISTS job_secret_refs (
+    job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+    env_key TEXT NOT NULL, secret_name TEXT NOT NULL REFERENCES secrets(name) ON DELETE RESTRICT,
+    PRIMARY KEY(job_id, env_key))""")
+  db.exec("CREATE INDEX IF NOT EXISTS idx_job_secret_refs_name ON job_secret_refs(secret_name)")
+
 proc migrateSchema(db: DbConn) =
   db.exec("""
     CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -348,7 +364,7 @@ proc migrateSchema(db: DbConn) =
     )
   """)
   let version = db.value("SELECT COALESCE(MAX(version), 0) FROM schema_migrations").get.fromDb(int)
-  if version > 3:
+  if version > 4:
     raise newException(ValueError, "Database schema is newer than this application supports")
   if version < 1:
     initializeSchema(db)
@@ -378,6 +394,10 @@ proc migrateSchema(db: DbConn) =
     initializeNotificationSchema(db)
     db.exec("INSERT INTO schema_migrations(version, name, applied_at) VALUES (3, ?, ?)",
       "Lifecycle failure hooks and maintenance windows", timestamp())
+  if version < 4:
+    initializeOrganizationSchema(db)
+    db.exec("INSERT INTO schema_migrations(version, name, applied_at) VALUES (4, ?, ?)",
+      "Job tags, environment and encrypted secrets", timestamp())
 
 proc seedDemoData(db: DbConn) =
   let current = timestamp()
@@ -489,7 +509,7 @@ proc rowToJob(row: ResultRow): Job =
     overlapPolicy: parseOverlapPolicy(overlapPolicy), maxRetries: maxRetries,
     retryDelayMs: retryDelayMs, retryBackoff: parseRetryBackoff(retryBackoff), jitterMs: jitterMs)
 
-proc listJobs*(query = ""): seq[Job] {.gcsafe.} =
+proc listJobs*(query = ""; tag = ""): seq[Job] {.gcsafe.} =
   {.cast(gcsafe).}:
     let db = databaseConnection()
     let pattern = "%" & query.multiReplace(("!", "!!"), ("%", "!%"), ("_", "!_")) & "%"
@@ -499,9 +519,10 @@ proc listJobs*(query = ""): seq[Job] {.gcsafe.} =
              working_directory, created_at, updated_at, execution_timeout_ms,
              overlap_policy, max_retries, retry_delay_ms, retry_backoff, jitter_ms
       FROM jobs
-      WHERE ? = '' OR id LIKE ? ESCAPE '!' OR description LIKE ? ESCAPE '!'
+      WHERE (? = '' OR id LIKE ? ESCAPE '!' OR description LIKE ? ESCAPE '!')
+        AND (? = '' OR EXISTS (SELECT 1 FROM job_tags WHERE job_id = jobs.id AND tag = ?))
       ORDER BY CASE state WHEN 'running' THEN 0 WHEN 'paused' THEN 1 ELSE 2 END, id
-    """, query, pattern, pattern):
+    """, query, pattern, pattern, tag, tag):
       result.add rowToJob(row)
 
 proc getJob*(id: string): Job {.gcsafe.} =
@@ -963,3 +984,79 @@ proc updateJobWithNotifications*(job: Job; hooks: seq[JobNotification]) {.gcsafe
     db.transaction(TransactionMode.immediate):
       updateJob(job)
       replaceJobNotifications(job.id, hooks)
+
+proc secretNames*(): seq[string] {.gcsafe.} =
+  ## Metadata-only inventory for admin management; never decrypts values.
+  {.cast(gcsafe).}:
+    for row in databaseConnection().iterate("SELECT name FROM secrets ORDER BY name"):
+      result.add(row[0].fromDb(string))
+
+proc getEncryptedSecret*(name: string): Option[EncryptedSecret] {.gcsafe.} =
+  {.cast(gcsafe).}:
+    let row = databaseConnection().one("SELECT ciphertext, nonce, updated_at FROM secrets WHERE name = ?", name)
+    if row.isSome:
+      let (ciphertext, nonce, updatedAt) = row.get.unpack((seq[byte], seq[byte], string))
+      result = some(EncryptedSecret(name: name, ciphertext: ciphertext, nonce: nonce, updatedAt: updatedAt))
+
+proc saveEncryptedSecret*(secret: EncryptedSecret) {.gcsafe.} =
+  validateSecretName(secret.name)
+  {.cast(gcsafe).}:
+    databaseConnection().exec("""INSERT INTO secrets VALUES (?, ?, ?, ?)
+      ON CONFLICT(name) DO UPDATE SET ciphertext=excluded.ciphertext, nonce=excluded.nonce, updated_at=excluded.updated_at""",
+      secret.name, secret.ciphertext, secret.nonce, timestamp())
+
+proc deleteSecret*(name: string) {.gcsafe.} =
+  {.cast(gcsafe).}:
+    let db = databaseConnection()
+    db.transaction(TransactionMode.immediate):
+      if db.value("SELECT 1 FROM job_secret_refs WHERE secret_name = ? LIMIT 1", name).isSome:
+        raise newException(ValueError, "Remove job references before deleting this secret")
+      db.exec("DELETE FROM secrets WHERE name = ?", name)
+
+proc jobOrganization*(jobId: string): JobOrganization {.gcsafe.} =
+  {.cast(gcsafe).}:
+    let db = databaseConnection()
+    for row in db.iterate("SELECT tag FROM job_tags WHERE job_id = ? ORDER BY tag", jobId):
+      result.tags.add(row[0].fromDb(string))
+    for row in db.iterate("SELECT env_key, env_value FROM job_env WHERE job_id = ? ORDER BY env_key", jobId):
+      let (key, value) = row.unpack((string, string))
+      result.environment.add(EnvBinding(key: key, value: value))
+    for row in db.iterate("SELECT env_key, secret_name FROM job_secret_refs WHERE job_id = ? ORDER BY env_key", jobId):
+      let (key, name) = row.unpack((string, string))
+      result.secretRefs.add(SecretRef(envKey: key, secretName: name))
+
+proc validateJobOrganization*(organization: JobOrganization) {.gcsafe.} =
+  validateOrganization(organization)
+  for reference in organization.secretRefs:
+    if getEncryptedSecret(reference.secretName).isNone:
+      raise newException(ValueError, "Secret reference must name an existing secret")
+
+proc replaceJobOrganization*(jobId: string; organization: JobOrganization) {.gcsafe.} =
+  ## Replace all metadata atomically; secret references cannot shadow plain env.
+  validateJobOrganization(organization)
+  {.cast(gcsafe).}:
+    let db = databaseConnection()
+    db.transaction(TransactionMode.immediate):
+      for table in ["job_tags", "job_env", "job_secret_refs"]:
+        db.exec("DELETE FROM " & table & " WHERE job_id = ?", jobId)
+      for tag in organization.tags:
+        db.exec("INSERT INTO job_tags VALUES (?, ?)", jobId, tag)
+      for binding in organization.environment:
+        db.exec("INSERT INTO job_env VALUES (?, ?, ?)", jobId, binding.key, binding.value)
+      for reference in organization.secretRefs:
+        db.exec("INSERT INTO job_secret_refs VALUES (?, ?, ?)", jobId, reference.envKey, reference.secretName)
+
+proc insertConfiguredJob*(job: Job; hooks: seq[JobNotification]; organization: JobOrganization) {.gcsafe.} =
+  ## Commit job, hooks and organization in one synchronous transaction.
+  {.cast(gcsafe).}:
+    let db = databaseConnection()
+    db.transaction(TransactionMode.immediate):
+      insertJobWithNotifications(job, hooks)
+      replaceJobOrganization(job.id, organization)
+
+proc updateConfiguredJob*(job: Job; hooks: seq[JobNotification]; organization: JobOrganization) {.gcsafe.} =
+  {.cast(gcsafe).}:
+    let db = databaseConnection()
+    db.transaction(TransactionMode.immediate):
+      updateJobWithNotifications(job, hooks)
+      replaceJobOrganization(job.id, organization)

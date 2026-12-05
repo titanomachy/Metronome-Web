@@ -2,13 +2,13 @@
 ## Commands have bounded output, a per-job deadline, and a process group that
 ## is terminated on timeout, stop, replacement, or graceful server shutdown.
 import std/[asyncdispatch, monotimes, options, random, sequtils,
-  strutils, tables, times]
+  strtabs, strutils, tables, times]
 
 import metronome
 import metronome/timers
 import metronome/timezones
 
-import commands, config, database, models, notifications
+import commands, config, database, models, notifications, secrets
 
 export commands.MaxCapturedOutput
 
@@ -122,6 +122,45 @@ proc completedRun(job: Job; captured: CommandResult): Run =
   if summaryTruncated or captured.stdoutTruncated or captured.stderrTruncated:
     result.message.add("\n[output truncated]")
 
+proc executeAttempt(job: Job; control: CommandControl): Future[tuple[run: Run, launchFailed: bool]] {.async.} =
+  var captured: CommandResult
+  var values: seq[string]
+  if control.cancelled:
+    captured.cancelled = true
+  elif job.executionCommand.strip.len == 0:
+    captured.launchError = "No execution command is configured for this job"
+  else:
+    try:
+      let organization = jobOrganization(job.id)
+      let environment = childEnvironment()
+      for binding in organization.environment: environment[binding.key] = binding.value
+      for reference in organization.secretRefs:
+        let encrypted = getEncryptedSecret(reference.secretName)
+        if encrypted.isNone: raise newException(ValueError, "Missing secret reference")
+        let value = decryptSecret(encrypted.get)
+        values.add(value)
+        environment[reference.envKey] = value
+      captured = await spawnAndMonitorCommand(CommandSpec(command: job.executionCommand,
+        workingDirectory: job.workingDirectory, timeoutMs: job.executionTimeoutMs,
+        environment: environment), control)
+    except CatchableError:
+      # Do not expose key material or decrypted values through error diagnostics.
+      captured.launchError = "Cannot resolve job environment or decrypt referenced secrets"
+  captured.stdout = if captured.stdoutTruncated: redactTruncatedSecrets(captured.stdout, values)
+    else: redactSecrets(captured.stdout, values)
+  captured.stderr = if captured.stderrTruncated: redactTruncatedSecrets(captured.stderr, values)
+    else: redactSecrets(captured.stderr, values)
+  if captured.stdout.len > MaxCapturedOutput:
+    captured.stdout.setLen(MaxCapturedOutput)
+    captured.stdoutTruncated = true
+  if captured.stderr.len > MaxCapturedOutput:
+    captured.stderr.setLen(MaxCapturedOutput)
+    captured.stderrTruncated = true
+  captured.launchError = redactSecrets(captured.launchError, values)
+  result.run = completedRun(job, captured)
+  result.run.message = redactSecrets(result.run.message, values)
+  result.launchFailed = captured.launchError.len > 0
+
 proc runExecution(job: Job; execution: CommandExecution; jitterMs: int): Future[void] {.async.} =
   defer:
     executions.keepItIf(it != execution)
@@ -138,13 +177,9 @@ proc runExecution(job: Job; execution: CommandExecution; jitterMs: int): Future[
       return
     let started = timestamp()
     let startedAt = getMonoTime()
-    let captured = if execution.control.cancelled: CommandResult(cancelled: true)
-      elif job.executionCommand.strip().len == 0:
-        CommandResult(launchError: "No execution command is configured for this job")
-      else: await spawnAndMonitorCommand(CommandSpec(command: job.executionCommand,
-        workingDirectory: job.workingDirectory, timeoutMs: job.executionTimeoutMs), execution.control)
+    let attemptResult = await executeAttempt(job, execution.control)
     if execution.deleted: return
-    var run = completedRun(job, captured)
+    var run = attemptResult.run
     run.startedAt = started
     run.durationMs = int((getMonoTime() - startedAt).inMilliseconds)
     run.attempt = attempt
@@ -157,7 +192,7 @@ proc runExecution(job: Job; execution: CommandExecution; jitterMs: int): Future[
       "Job '" & job.id & "' attempt " & $attempt & " " & run.status & ": " & logOutput(run.message))
     if run.status in ["success", "cancelled"] or execution.control.cancelled or attempt > job.maxRetries:
       if not execution.control.cancelled and run.status != "cancelled":
-        let event = if captured.launchError.len > 0: heLaunchError
+        let event = if attemptResult.launchFailed: heLaunchError
           elif run.status == "timeout": heTimeout
           elif run.status == "success": heSuccess else: heFailed
         emitJobEvent(job.id, event)

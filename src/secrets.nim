@@ -1,0 +1,113 @@
+## Authenticated secret encryption and exact-value output redaction.
+## Keys are 32 random bytes encoded as 64 hex characters. METRONOME_SECRET_KEY
+## takes precedence over a configured owner-only key file. No key is persisted.
+import std/[os, strutils, sysrand]
+import nimcrypto/[bcmode, rijndael, utils]
+import posix
+import config, models, organization
+
+const
+  SecretRedaction* = "[REDACTED]"
+  MaxSecretBytes* = 4096
+  NonceBytes = 12
+  TagBytes = 16
+
+var noFollow {.importc: "O_NOFOLLOW", header: "<fcntl.h>".}: cint
+
+proc readKeyFile(path: string): string =
+  if '\0' in path: raise newException(ValueError, "Invalid secret key file path")
+  # Open without following links and inspect the same descriptor we read.
+  let descriptor = posix.open(path.cstring, O_RDONLY or noFollow or O_NONBLOCK)
+  if descriptor < 0: raise newException(ValueError, "Cannot open secret key file")
+  defer: discard posix.close(descriptor)
+  var info: Stat
+  if fstat(descriptor, info) != 0 or not S_ISREG(info.st_mode) or
+      (info.st_mode and Mode(0o7777)) != Mode(0o600) or info.st_uid != geteuid():
+    raise newException(ValueError, "Secret key file must be a regular file owned by this user with mode 0600")
+  var buffer: array[67, char]
+  let count = posix.read(descriptor, addr buffer[0], buffer.len)
+  if count < 0 or count >= buffer.len:
+    raise newException(ValueError, "Secret key file must contain 64 hex characters")
+  for index in 0..<count: result.add(buffer[index])
+  result = result.strip()
+
+proc secretKey(): array[32, byte] =
+  let encoded = if existsEnv("METRONOME_SECRET_KEY"): getEnv("METRONOME_SECRET_KEY")
+    elif activeAppConfig().secretKeyFile.len > 0: readKeyFile(activeAppConfig().secretKeyFile)
+    else: ""
+  if encoded.len != 64 or not encoded.allCharsInSet(HexDigits):
+    raise newException(ValueError, "Configure a 64-hex-character METRONOME_SECRET_KEY or a mode-0600 secret key file")
+  for index in 0..<result.len:
+    result[index] = byte(parseHexInt(encoded[index * 2 .. index * 2 + 1]))
+
+proc bytesOf(value: string): seq[byte] =
+  for character in value: result.add(byte(character))
+
+proc secretAad(name: string): seq[byte] =
+  bytesOf("metronome-secret:v1:" & name)
+
+proc encryptSecret*(name, plaintext: string): EncryptedSecret =
+  ## Authenticate both the value and its name; every write uses a random nonce.
+  validateSecretName(name)
+  if plaintext.len notin 1..MaxSecretBytes or '\0' in plaintext:
+    raise newException(ValueError, "Secret value must contain 1..4096 bytes without NUL")
+  var key = secretKey()
+  defer: burnMem(key)
+  result.name = name
+  result.nonce = newSeq[byte](NonceBytes)
+  if not urandom(result.nonce): raise newException(IOError, "Cannot generate secret nonce")
+  var context: GCM[aes256]
+  defer: context.clear()
+  context.init(key, result.nonce, secretAad(name))
+  result.ciphertext = newSeq[byte](plaintext.len)
+  context.encrypt(bytesOf(plaintext), result.ciphertext)
+  result.ciphertext.add(context.getTag())
+
+proc decryptSecret*(secret: EncryptedSecret): string =
+  ## Reject corrupt/unsupported envelopes before use; authentication is mandatory.
+  if secret.nonce.len != NonceBytes or secret.ciphertext.len notin (TagBytes + 1)..(TagBytes + MaxSecretBytes):
+    raise newException(ValueError, "Invalid encrypted secret envelope")
+  var key = secretKey()
+  defer: burnMem(key)
+  var context: GCM[aes256]
+  defer: context.clear()
+  context.init(key, secret.nonce, secretAad(secret.name))
+  let size = secret.ciphertext.len - TagBytes
+  var plaintext = newSeq[byte](size)
+  defer: burnMem(plaintext)
+  if not context.decrypt(secret.ciphertext.toOpenArray(0, size - 1), plaintext,
+      secret.ciphertext.toOpenArray(size, secret.ciphertext.high)):
+    raise newException(ValueError, "Secret authentication failed; check the encryption key")
+  for value in plaintext: result.add(char(value))
+
+proc secretMatches(text: string; values: openArray[string]): seq[bool] =
+  result = newSeq[bool](text.len)
+  for value in values:
+    if value.len == 0: continue
+    var offset = text.find(value)
+    while offset >= 0:
+      for index in offset ..< offset + value.len: result[index] = true
+      offset = text.find(value, offset + 1)
+
+proc replaceHidden(text: string; hidden: seq[bool]): string =
+  var inside = false
+  for index, character in text:
+    if hidden[index]:
+      if not inside: result.add(SecretRedaction)
+    else: result.add(character)
+    inside = hidden[index]
+
+proc redactSecrets*(text: string; values: openArray[string]): string =
+  ## Mark overlapping matches before replacement so no replacement is rescanned.
+  replaceHidden(text, secretMatches(text, values))
+
+proc redactTruncatedSecrets*(text: string; values: openArray[string]): string =
+  ## A capture cap can split a secret. Also mask any possible secret prefix at
+  ## the end of a truncated stream, retaining complete overlapping matches.
+  var hidden = secretMatches(text, values)
+  for value in values:
+    for size in countdown(min(value.len - 1, text.len), 1):
+      if text.endsWith(value[0..<size]):
+        for index in text.len - size ..< text.len: hidden[index] = true
+        break
+  replaceHidden(text, hidden)

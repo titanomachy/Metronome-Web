@@ -2,7 +2,7 @@ import std/[asyncdispatch, json, options, os, random, sequtils, strutils, times,
 import metronome
 import nim_sqlite
 
-import ../src/[config, database, models, notifications, runtime, system_metrics]
+import ../src/[config, database, models, notifications, runtime, secrets, system_metrics]
 
 const TestDb = "/tmp/metronome-web-runtime-test.db"
 
@@ -51,6 +51,72 @@ suite "Metronome dashboard runtime":
   teardown:
     waitFor stopRuntime()
     removeTestDatabase()
+
+  test "scoped env and secret refs are isolated and all stored output is redacted":
+    let previousKey = getEnv("METRONOME_SECRET_KEY")
+    let hadKey = existsEnv("METRONOME_SECRET_KEY")
+    let previousRegion = getEnv("METRONOME_TEST_REGION")
+    let hadRegion = existsEnv("METRONOME_TEST_REGION")
+    putEnv("METRONOME_SECRET_KEY", repeat("ab", 32))
+    putEnv("METRONOME_TEST_REGION", "parent")
+    defer:
+      if hadKey: putEnv("METRONOME_SECRET_KEY", previousKey)
+      else: delEnv("METRONOME_SECRET_KEY")
+      if hadRegion: putEnv("METRONOME_TEST_REGION", previousRegion)
+      else: delEnv("METRONOME_TEST_REGION")
+    saveEncryptedSecret(encryptSecret("runtime-token", "private-token-123"))
+    let job = commandJob("secret-job", "printf '%s/%s/%s' \"$METRONOME_TEST_REGION\" \"$TOKEN\" \"${METRONOME_SECRET_KEY-unset}\"; printf '%s' \"$TOKEN\" >&2")
+    replaceJobOrganization(job.id, JobOrganization(environment: @[EnvBinding(key: "METRONOME_TEST_REGION", value: "child")],
+      secretRefs: @[SecretRef(envKey: "TOKEN", secretName: "runtime-token")]))
+    waitFor executeJob(job.id)
+    let run = recentRuns(1, job.id)[0]
+    check run.status == "success"
+    check run.stdout == "child/[REDACTED]/unset"
+    check run.stderr == "[REDACTED]"
+    check not run.message.contains("private-token-123")
+    check not recentLogs(100, job.id).anyIt(it.message.contains("private-token-123"))
+    check getEnv("METRONOME_TEST_REGION") == "parent"
+    check not existsEnv("TOKEN")
+    let other = commandJob("other-env", "printf '%s/%s' \"$METRONOME_TEST_REGION\" \"${TOKEN-unset}\"")
+    waitFor executeJob(other.id)
+    check recentRuns(1, other.id)[0].stdout == "parent/unset"
+
+  test "a capture cap cannot persist a partial secret prefix":
+    let previousKey = getEnv("METRONOME_SECRET_KEY")
+    let hadKey = existsEnv("METRONOME_SECRET_KEY")
+    putEnv("METRONOME_SECRET_KEY", repeat("ab", 32))
+    defer:
+      if hadKey: putEnv("METRONOME_SECRET_KEY", previousKey)
+      else: delEnv("METRONOME_SECRET_KEY")
+    saveEncryptedSecret(encryptSecret("capped", "private-token-at-boundary"))
+    let job = commandJob("capped-secret", "head -c 16377 /dev/zero | tr '\\0' x; printf '%s' \"$TOKEN\"")
+    replaceJobOrganization(job.id, JobOrganization(secretRefs: @[SecretRef(envKey: "TOKEN", secretName: "capped")]))
+    waitFor executeJob(job.id)
+    let run = recentRuns(1, job.id)[0]
+    check run.status == "success"
+    check not run.stdout.contains("private")
+    check not run.message.contains("private")
+    check run.stdout.len <= MaxCapturedOutput
+
+  test "missing or wrong secret keys fail before command launch":
+    let previousKey = getEnv("METRONOME_SECRET_KEY")
+    let hadKey = existsEnv("METRONOME_SECRET_KEY")
+    putEnv("METRONOME_SECRET_KEY", repeat("ab", 32))
+    defer:
+      if hadKey: putEnv("METRONOME_SECRET_KEY", previousKey)
+      else: delEnv("METRONOME_SECRET_KEY")
+    saveEncryptedSecret(encryptSecret("locked", "private-value"))
+    let job = commandJob("locked-job", "printf 'must not run'")
+    replaceJobOrganization(job.id, JobOrganization(secretRefs: @[SecretRef(envKey: "TOKEN", secretName: "locked")]))
+    for key in ["", repeat("cd", 32)]:
+      putEnv("METRONOME_SECRET_KEY", key)
+      waitFor executeJob(job.id)
+      let run = recentRuns(1, job.id)[0]
+      check run.status == "failed"
+      check run.exitCode.isNone
+      check run.stdout == ""
+      check not run.message.contains("private-value")
+    check schedulerStatus().occupiedSlots == 0
 
   test "runtime hooks count settled retry chains and emit recovery once":
     var events: seq[string]

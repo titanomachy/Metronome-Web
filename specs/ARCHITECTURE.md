@@ -82,7 +82,6 @@ flowchart TB
     Run --> DB
     WFR --> DB
     Notif --> DB
-    Sec --> DB
     Met --> DB
     DB --> SQLite
 ```
@@ -106,6 +105,7 @@ Each module owns one cohesive domain responsibility (SRP). Dependencies point in
 | `src/runtime.nim` | Metronome beater registry, configurable execution slot pool, bounded FIFO queue, jitter/retry timers, and POSIX child process supervision. | Split internal helpers cleanly: `spawnAndMonitorCommand`, `enqueueOrLaunch`, `scheduleRetryAttempt`, `cancelJobWork`. Never blocks the dispatcher. |
 | `src/commands.nim` | Shared bounded POSIX command supervisor for runtime jobs, local hooks and isolated DNS resolution. | `CommandSpec` holds command/directory/deadline/environment and `CommandControl` owns cancellation; process groups are always reaped before completion. |
 | `src/notifications.nim` | Maintenance blackout evaluation, consecutive-failure/recovery edge tracking, SSRF-safe webhook & command hook delivery, delivery history logging. | Narrow dispatch boundary (`dispatchHook(channel, payload)`) so tests inject a deterministic local mock without network flakiness. |
+| `src/organization.nim` | Pure tag/environment/reference validation and line-oriented editor codecs, separate from persisted job schedule fields. | No database or HTTP dependencies; enforce shared unique environment names and bounded metadata. |
 | `src/secrets.nim` | Authenticated encryption/decryption (`nimcrypto`) for admin secrets, key-loading/permission checks, and streaming/buffer redaction of secret values. | Never log plaintext secrets or include them in exceptions. Separate `encryptSecret` / `decryptSecret` / `redactSecrets`. |
 | `src/workflow_models.nim` | Pure workflow DAG types (`Workflow`, `WorkflowNode`, `WorkflowEdge`, `WorkflowRun`, `WorkflowNodeRun`), Kahn topological cycle/integrity validator, and versioned JSON (`schemaVersion = 1`) codec. | Pure, deterministic, zero I/O—directly unit-testable in isolation. |
 | `src/workflow_runtime.nim` | Workflow scheduling via Metronome beaters, DAG state-machine runner (branching, fan-out/fan-in joins, `METRONOME_PREV_*` env passing), cancellation, and replay-from-node. | Reuses `src/runtime.nim`'s nonblocking POSIX command executor, slot pool, and env/secret injection—zero duplicated process-group code (DRY). |
@@ -146,6 +146,7 @@ Starting in Category 01, `src/database.nim` tracks applied integer versions in `
   - `job_env(job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE, env_key TEXT NOT NULL, env_value TEXT NOT NULL, PRIMARY KEY (job_id, env_key))`
   - `secrets(name TEXT PRIMARY KEY, ciphertext BLOB NOT NULL, nonce BLOB NOT NULL, updated_at TEXT NOT NULL)`
   - `job_secret_refs(job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE, env_key TEXT NOT NULL, secret_name TEXT NOT NULL REFERENCES secrets(name) ON DELETE RESTRICT, PRIMARY KEY (job_id, env_key))`
+  - Category 05 keeps crypto independent of storage: `runtime.nim` loads references and passes encrypted records to `secrets.nim`. AES-256-GCM appends the 16-byte tag to the ciphertext BLOB, uses random 12-byte nonces and AAD `metronome-secret:v1:<name>`. `[secrets] key_file` / `METRONOME_SECRET_KEY_FILE` select an owner-only mode-0600 file; `METRONOME_SECRET_KEY` overrides either. Key material is omitted from child environments. Job, hooks and organization save atomically; omitted `organization_present` preserves older clients' metadata. Bulk actions snapshot every exact-tag job, independently of other displayed filters, and report admission/lifecycle rejections.
 - **v5 (DAG workflows & workflow run history)**:
   - `workflows(id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', schedule_kind TEXT NOT NULL DEFAULT 'manual', expression TEXT NOT NULL DEFAULT '', interval_seconds INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT 'running', schema_version INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`
   - `workflow_nodes(workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE, id TEXT NOT NULL, label TEXT NOT NULL, node_kind TEXT NOT NULL, job_id TEXT, command TEXT NOT NULL DEFAULT '', working_directory TEXT NOT NULL DEFAULT '', timeout_ms INTEGER NOT NULL DEFAULT 60000, delay_ms INTEGER NOT NULL DEFAULT 0, pos_x REAL NOT NULL DEFAULT 0, pos_y REAL NOT NULL DEFAULT 0, PRIMARY KEY (workflow_id, id))`

@@ -55,11 +55,25 @@ proc drainOutput(process: Process; captured: var CommandResult): bool =
   let stderrEof = readOutput(cint(process.errorHandle), captured.stderr, captured.stderrTruncated)
   stdoutEof and stderrEof
 
+proc childEnvironment*(): StringTableRef =
+  ## Copy the host environment, excluding the server's encryption key settings.
+  result = newStringTable(modeCaseSensitive)
+  for key, value in envPairs():
+    if key notin ["METRONOME_SECRET_KEY", "METRONOME_SECRET_KEY_FILE"]:
+      result[key] = value
+
+proc commandEnvironment(spec: CommandSpec): StringTableRef =
+  result = if spec.environment == nil: childEnvironment() else: newStringTable(modeCaseSensitive)
+  if spec.environment != nil:
+    for key, value in spec.environment:
+      if key notin ["METRONOME_SECRET_KEY", "METRONOME_SECRET_KEY_FILE"]:
+        result[key] = value
+
 proc spawnAndMonitorCommand*(spec: CommandSpec; control: CommandControl): Future[CommandResult] {.async.} =
   var process: Process
   var outputReady = false
   try:
-    process = startProcess(spec.command, workingDir = spec.workingDirectory, env = spec.environment,
+    process = startProcess(spec.command, workingDir = spec.workingDirectory, env = commandEnvironment(spec),
       options = {poUsePath, poEvalCommand, poDaemon})
     close(process.inputStream())
     configureOutput(cint(process.outputHandle))

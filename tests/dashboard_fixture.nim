@@ -1,8 +1,8 @@
 ## Offline fixtures for browser polling/UTC checks; never starts the scheduler.
-import std/[options, os]
+import std/[options, os, strutils]
 import prologue
 import prologue/mocking
-import ../src/[database, metronome_web, models]
+import ../src/[database, metronome_web, models, secrets]
 import http_helpers
 
 proc main() =
@@ -22,6 +22,12 @@ proc main() =
   replaceJobNotifications("tick", @[JobNotification(channelId: "browser-alerts", failureThreshold: 3)])
   saveMaintenanceWindow(MaintenanceWindow(id: "browser-deploy", name: "Deployment", scope: msJob,
     target: "tick", startsAt: "2030-01-01T10:00:00", endsAt: "2030-01-01T11:00:00"))
+
+  putEnv("METRONOME_SECRET_KEY", repeat("ab", 32))
+  saveEncryptedSecret(encryptSecret("browser-token", "browser-private-value"))
+  replaceJobOrganization("tick", JobOrganization(tags: @["ops"],
+    environment: @[EnvBinding(key: "REGION", value: "eu=west")],
+    secretRefs: @[SecretRef(envKey: "TOKEN", secretName: "browser-token")]))
 
   let path = if paramCount() > 0: paramStr(1) else: "/"
   let app = newDashboardApp(installShutdownHook = false)

@@ -13,7 +13,8 @@ const
   Origin = "http://127.0.0.1:8080"
   Mutations = ["/jobs", "/jobs/tick", "/jobs/tick/action?action=pause",
     "/playground/deploy", "/jobs/tick/delete", "/terminal", "/notifications", "/notifications/test/test",
-    "/notifications/test/delete", "/maintenance", "/maintenance/test/delete"]
+    "/notifications/test/delete", "/maintenance", "/maintenance/test/delete",
+    "/secrets", "/secrets/token/delete", "/jobs/bulk?tag=ops&action=pause"]
   ReaderPass = "reader-correct-horse-1"
   RunnerPass = "runner-correct-horse-2"
   ManagerPass = "manager-correct-horse-3"
@@ -562,6 +563,16 @@ suite "Dashboard CSRF policy on production routes":
       check secured.request(HttpGet, path, readerSession.cookie).response.code == Http403
     check secured.request(HttpGet, "/jobs/tick", readerSession.cookie).response.code == Http200
     check not secured.request(HttpGet, "/jobs/tick", readerSession.cookie).response.body.contains("job-controls")
+    for restricted in [readerSession, operatorSession]:
+      check secured.request(HttpGet, "/secrets", restricted.cookie).response.code == Http403
+      for path in ["/secrets", "/secrets/token/delete"]:
+        check secured.request(HttpPost, path, restricted.cookie, restricted.token,
+          fields = [("name", "token"), ("value", "private")]).response.code == Http403
+    check secured.request(HttpPost, "/jobs/bulk?tag=ops&action=pause", readerSession.cookie,
+      readerSession.token).response.code == Http403
+    # An operator reaches the handler, which reports no matching jobs.
+    check secured.request(HttpPost, "/jobs/bulk?tag=ops&action=pause", operatorSession.cookie,
+      operatorSession.token).response.code == Http409
     let viewerInventory = secured.request(HttpGet, "/jobs", readerSession.cookie)
     check viewerInventory.response.code == Http200
     check not viewerInventory.response.body.contains("inventory-actions-heading")
@@ -673,7 +684,7 @@ suite "Dashboard CSRF policy on production routes":
       check response.response.headers.getTables()["cache-control"] == @["no-store"]
       check response.response.headers.getTables()["referrer-policy"] == @["same-origin"]
       if path in ["/new", "/jobs/tick/edit"]:
-        check response.response.body.contains("hx-params=\"not csrf_token\"")
+        check response.response.body.contains("hx-params=\"not csrf_token,organization_present,tags,environment,secret_refs\"")
     let page = app.request(HttpGet, "/new")
     let cookie = page.response.headers.getTables()["set-cookie"][0]
     check cookie.contains("HttpOnly")

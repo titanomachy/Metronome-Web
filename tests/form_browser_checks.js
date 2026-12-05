@@ -58,6 +58,8 @@ document.addEventListener('DOMContentLoaded', async () => {
       check(field('run_at_timezone').value === 'Unknown/Zone', 'Error timezone was discarded');
       check(field('run_at').value === '2030-07-14T23:15', 'Error clock was not synchronized');
     } else {
+      field('environment').value = 'PRIVATE_SETTING=child-only';
+      field('secret_refs').value = 'TOKEN=private-name';
       let parameters;
       // Capture the values HTMX has actually serialized, then cancel transport.
       form.addEventListener('htmx:configRequest', (event) => {
@@ -78,6 +80,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         checkPanels(kind);
         check(values.scheduler_type === kind, 'HTMX serialized the old scheduler type');
         check(!('csrf_token' in values), 'Preview leaked the CSRF field');
+        check(!('environment' in values) && !('secret_refs' in values), 'Preview serialized private job environment');
         return values;
       };
       checkPanels('cron');

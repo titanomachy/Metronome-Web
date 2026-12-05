@@ -28,6 +28,7 @@ type
     maxConcurrentCommands*: int = DefaultMaxConcurrentCommands
     maxQueueSize*: int = DefaultMaxQueueSize
     notificationAllowedHosts*: seq[string]
+    secretKeyFile*: string
     authFile*: string
     showHelp*: bool
     hashPassword*: bool
@@ -67,6 +68,7 @@ proc configsMatch*(a, b: AppConfig): bool =
     a.historyDays == b.historyDays and
     a.historyRows == b.historyRows and
     a.authFile == b.authFile and
+    a.secretKeyFile == b.secretKeyFile and
     a.maxConcurrentCommands == b.maxConcurrentCommands and
     a.maxQueueSize == b.maxQueueSize and
     a.notificationAllowedHosts == b.notificationAllowedHosts
@@ -96,7 +98,8 @@ Environment variables:
   METRONOME_CONFIG         Path to .cfg configuration file (empty disables auto-load)
   HOST, PORT, PROLOGUE_DEBUG, METRONOME_DB, METRONOME_HISTORY_DAYS,
   METRONOME_HISTORY_ROWS, METRONOME_AUTH_FILE,
-  METRONOME_MAX_CONCURRENT_COMMANDS, METRONOME_MAX_QUEUE_SIZE"""
+  METRONOME_MAX_CONCURRENT_COMMANDS, METRONOME_MAX_QUEUE_SIZE,
+  METRONOME_SECRET_KEY_FILE, METRONOME_SECRET_KEY (64 hex characters)"""
 
 proc parseIntOr(value: string; fallback = 0): int =
   try:
@@ -239,7 +242,7 @@ proc applyConfigFile(cfg: var AppConfig; path: string) =
       raise newException(ValueError,
         "Top-level keys are not supported in " & path &
         "; place keys under [server], [database], [runtime], or [auth]")
-    if section notin ["server", "database", "runtime", "auth", "notifications"]:
+    if section notin ["server", "database", "runtime", "auth", "notifications", "secrets"]:
       raise newException(ValueError,
         "Unknown section [" & rawSection & "] in " & path)
     for rawKey, rawValue in entries.pairs:
@@ -278,6 +281,9 @@ proc applyConfigFile(cfg: var AppConfig; path: string) =
           cfg.maxQueueSize = parseRuntimeLimit(value, key)
         else:
           raise newException(ValueError, "Unknown runtime key: " & rawKey)
+      of "secrets":
+        if key != "key_file": raise newException(ValueError, "Unknown secrets key: " & rawKey)
+        cfg.secretKeyFile = value
       of "notifications":
         if key != "allowed_hosts": raise newException(ValueError, "Unknown notifications key: " & rawKey)
         cfg.notificationAllowedHosts = parseNotificationHosts(value)
@@ -329,6 +335,8 @@ proc applyEnv(cfg: var AppConfig) =
       getEnv("METRONOME_MAX_CONCURRENT_COMMANDS"), "max_concurrent_commands")
   if existsEnv("METRONOME_MAX_QUEUE_SIZE"):
     cfg.maxQueueSize = parseRuntimeLimit(getEnv("METRONOME_MAX_QUEUE_SIZE"), "max_queue_size")
+  if existsEnv("METRONOME_SECRET_KEY_FILE"):
+    cfg.secretKeyFile = getEnv("METRONOME_SECRET_KEY_FILE").strip()
   if existsEnv("METRONOME_AUTH_FILE"):
     cfg.authFile = getEnv("METRONOME_AUTH_FILE").strip()
 
@@ -369,6 +377,8 @@ proc validateConfigValues*(cfg: AppConfig) =
   discard parseRuntimeLimit($cfg.maxConcurrentCommands, "max_concurrent_commands")
   discard parseRuntimeLimit($cfg.maxQueueSize, "max_queue_size")
   discard parseNotificationHosts(cfg.notificationAllowedHosts.join(","))
+  if cfg.secretKeyFile.len > 1024 or cfg.secretKeyFile.hasControlChars():
+    raise newException(ValueError, "Secret key file path contains invalid characters")
   let auth = cfg.authFile.strip()
   if auth.hasControlChars():
     raise newException(ValueError, "Auth file path contains invalid characters")
@@ -397,6 +407,9 @@ proc renderConfigFile*(cfg: AppConfig): string =
     "",
     "[notifications]",
     "allowed_hosts = " & escape(cfg.notificationAllowedHosts.join(",")),
+    "",
+    "[secrets]",
+    "key_file = " & escape(cfg.secretKeyFile),
     "",
     "[auth]",
     "file = " & escape(cfg.authFile.strip()),

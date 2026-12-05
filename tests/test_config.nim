@@ -340,7 +340,8 @@ history_rows = 50
         ("host", "localhost"), ("port", "8091"), ("debug", "true"),
         ("db_path", "/tmp/saved.db"), ("history_days", "14"),
         ("history_rows", "5000"), ("auth_file", ""),
-        ("max_concurrent_commands", "3"), ("max_queue_size", "0")
+        ("max_concurrent_commands", "3"), ("max_queue_size", "0"),
+        ("secret_key_file", "/private/key-file")
       ])
     check saved.response.code == Http303
     check saved.response.headers["location"] == @["/config?saved=1"]
@@ -362,6 +363,7 @@ history_rows = 50
     check reloaded.historyRows == 5000
     check reloaded.maxConcurrentCommands == 3
     check reloaded.maxQueueSize == 0
+    check reloaded.secretKeyFile == "/private/key-file"
 
   test "viewer role can read /config without leaking auth path and cannot POST":
     let cfgPath = tempCfgPath("rbac")
@@ -414,3 +416,23 @@ suite "Notification allowlist configuration":
     check parseNotificationHosts("Hooks.Internal, ::1, hooks.internal") == @["hooks.internal", "::1"]
     for value in ["*.internal", "https://example.com", "10.0.0.0/8", "host\nname", "-bad.host"]:
       expect ValueError: discard parseNotificationHosts(value)
+
+
+suite "Secret key file configuration":
+  test "key file round-trips and environment path overrides the file":
+    let path = "build/tests/secret-key-config.cfg"
+    let previous = getEnv("METRONOME_SECRET_KEY_FILE")
+    let hadPrevious = existsEnv("METRONOME_SECRET_KEY_FILE")
+    defer:
+      if fileExists(path): removeFile(path)
+      if hadPrevious: putEnv("METRONOME_SECRET_KEY_FILE", previous)
+      else: delEnv("METRONOME_SECRET_KEY_FILE")
+    var cfg = defaultAppConfig()
+    cfg.secretKeyFile = "/private/key-file"
+    writeAppConfig(cfg, path)
+    let fromFile = loadConfigFileOnly(path)
+    check fromFile.secretKeyFile == cfg.secretKeyFile
+    check configsMatch(fromFile, cfg)
+    putEnv("METRONOME_SECRET_KEY_FILE", "/private/env-key")
+    check loadAppConfig(@["--config=" & path]).secretKeyFile == "/private/env-key"
+    check not renderConfigFile(cfg).contains("METRONOME_SECRET_KEY =")

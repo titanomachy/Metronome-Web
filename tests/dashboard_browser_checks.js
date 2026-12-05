@@ -11,6 +11,32 @@ document.addEventListener('DOMContentLoaded', async () => {
     throw new Error('Timed out waiting for polling/chart initialization');
   };
   try {
+    if (location.pathname === '/secrets') {
+      check(!document.documentElement.outerHTML.includes('browser-private-value'), 'Plaintext secret reached the browser');
+      const form = document.querySelector('form[action="/secrets"]');
+      check(form.elements.value.type === 'password' && form.elements.value.value === '', 'Secret input must start empty');
+      form.elements.name.value = 'new-token';
+      form.elements.value.value = 'typed-once';
+      check(form.checkValidity(), 'Secret form native validation failed');
+      check(new FormData(form).get('value') === 'typed-once', 'New secret value not submitted');
+      for (const mutation of document.querySelectorAll('form[method="post"]')) {
+        check(new FormData(mutation).get('csrf_token'), 'Secret form lost CSRF token');
+      }
+      result.textContent = 'PASS';
+      return;
+    }
+    if (location.pathname === '/jobs') {
+      check(document.querySelector('input[name="tag"]').value === 'ops', 'Exact tag filter lost');
+      const rows = [...document.querySelectorAll('.inventory-row')];
+      check(rows.length === 1 && rows[0].textContent.includes('tick'), 'Tag filter selected wrong jobs');
+      check(document.querySelectorAll('.bulk-actions form').length === 3, 'Bulk actions missing');
+      for (const form of document.querySelectorAll('.bulk-actions form, .inventory-action-form')) {
+        check(new URL(form.action).searchParams.get('tag') === 'ops', 'Action lost tag filter');
+        check(new FormData(form).get('csrf_token'), 'Bulk action lost CSRF token');
+      }
+      result.textContent = 'PASS';
+      return;
+    }
     if (['/notifications', '/maintenance', '/jobs/tick/edit'].includes(location.pathname)) {
       check(document.querySelector('a[aria-label="Notifications"]').getAttribute('href') === '/notifications',
         'Bell does not link to notification history');
@@ -43,6 +69,10 @@ document.addEventListener('DOMContentLoaded', async () => {
       } else {
         const form = forms.find((item) => item.elements.hooks_present);
         const data = new FormData(form);
+        check(data.get('organization_present') === 'true', 'Organization marker missing');
+        check(data.get('environment') === 'REGION=eu=west', 'Environment value changed');
+        check(data.get('secret_refs') === 'TOKEN=browser-token', 'Secret reference lost');
+        check(!document.documentElement.outerHTML.includes('browser-private-value'), 'Editor exposed secret');
         check(data.get('hooks_present') === 'true' && data.get('hook_browser-alerts_enabled') === 'true',
           'Attached channel not serialized');
         check(data.get('hook_browser-alerts_threshold') === '3', 'Attachment threshold lost');

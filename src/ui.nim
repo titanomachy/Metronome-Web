@@ -2,7 +2,7 @@ import std/[json, nativesockets, options, os, strformat, strutils, tables, times
 
 import karax/[karaxdsl, vdom]
 
-import access, config, database, models, playground, runtime, security
+import access, config, database, models, organization, playground, runtime, security
 
 export PlaygroundCode
 
@@ -92,6 +92,7 @@ proc sidebar(active: string; role: Role): VNode =
       if role == admin:
         navItem("Playground", "code", "/playground", active)
         navItem("Notifications", "notifications", "/notifications", active)
+        navItem("Secrets", "key", "/secrets", active)
         navItem("Maintenance", "event_busy", "/maintenance", active)
     tdiv(class = "sidebar-meta"):
       navItem("Configuration", "settings", "/config", active)
@@ -640,28 +641,29 @@ proc displayInventoryNextRun(job: Job): string =
   else:
     "Pending"
 
-proc inventoryQuery(query, statusFilter, kindFilter: string; page: int): string =
-  encodeQuery([("q", query), ("status", statusFilter),
+proc inventoryQuery(query, statusFilter, kindFilter: string; page: int; tag = ""): string =
+  result = encodeQuery([("q", query), ("status", statusFilter),
     ("kind", kindFilter), ("page", $page)])
+  if tag.len > 0: result.add("&" & encodeQuery([("tag", tag)]))
 
-proc jobsHref*(query, statusFilter, kindFilter: string; page: int): string =
-  ## Local inventory URL, preserving only its four supported query parameters.
-  "/jobs?" & inventoryQuery(query, statusFilter, kindFilter, page)
+proc jobsHref*(query, statusFilter, kindFilter: string; page: int; tag = ""): string =
+  ## Local inventory URL preserving only search, status, kind, page and exact tag.
+  "/jobs?" & inventoryQuery(query, statusFilter, kindFilter, page, tag)
 
 proc statusFilterLink(label, value, query, selectedStatus,
-    selectedKind: string): VNode =
+    selectedKind: string; tag: string): VNode =
   let activeClass = if value == selectedStatus: " inventory-filter-active" else: ""
   buildHtml(a(class = "inventory-filter" & activeClass,
-      href = jobsHref(query, value, selectedKind, 1))):
+      href = jobsHref(query, value, selectedKind, 1, tag))):
     text label
 
-proc statusFilters(query, selectedStatus, selectedKind: string): VNode =
+proc statusFilters(query, selectedStatus, selectedKind, tag: string): VNode =
   result = buildHtml(nav(class = "inventory-status-filters")):
-    statusFilterLink("All", "all", query, selectedStatus, selectedKind)
-    statusFilterLink("Running", "running", query, selectedStatus, selectedKind)
-    statusFilterLink("Paused", "paused", query, selectedStatus, selectedKind)
-    statusFilterLink("Stopped", "stopped", query, selectedStatus, selectedKind)
-    statusFilterLink("Failed", "failed", query, selectedStatus, selectedKind)
+    statusFilterLink("All", "all", query, selectedStatus, selectedKind, tag)
+    statusFilterLink("Running", "running", query, selectedStatus, selectedKind, tag)
+    statusFilterLink("Paused", "paused", query, selectedStatus, selectedKind, tag)
+    statusFilterLink("Stopped", "stopped", query, selectedStatus, selectedKind, tag)
+    statusFilterLink("Failed", "failed", query, selectedStatus, selectedKind, tag)
   result.setAttr("aria-label", "Filter jobs by status")
 
 proc kindFilterOption(value, label, selectedKind: string): VNode =
@@ -704,7 +706,7 @@ proc inventoryActions(job: Job; csrf, returnQuery: string; role: Role): VNode =
       inventoryAction(job.id, "trigger", "bolt", "Run now", "action-running", csrf, returnQuery)
 
 proc jobsInventory*(query = ""; statusFilter = "all"; kindFilter = "all";
-    requestedPage = 1; csrf = ""; role = admin): VNode =
+    requestedPage = 1; csrf = ""; role = admin; tag = ""; notice = ""): VNode =
   ## Filter by running, paused, stopped, or failed (latest failure/timeout on a
   ## running job). A missing or unrecognized result is pending, never success.
   let selectedStatus = if statusFilter in ["running", "paused", "stopped", "failed"]:
@@ -713,7 +715,7 @@ proc jobsInventory*(query = ""; statusFilter = "all"; kindFilter = "all";
       kindFilter else: "all"
   let latest = latestByJob(latestRuns())
   var filtered: seq[Job]
-  for job in listJobs(query):
+  for job in listJobs(query, tag):
     if selectedStatus != "all" and inventoryCategory(job, latest) != selectedStatus:
       continue
     if selectedKind != "all" and $job.kind != selectedKind:
@@ -724,7 +726,7 @@ proc jobsInventory*(query = ""; statusFilter = "all"; kindFilter = "all";
   let page = min(max(requestedPage, 1), pageCount)
   let startIndex = (page - 1) * JobsPerPage
   let endIndex = min(startIndex + JobsPerPage, filtered.len)
-  let returnQuery = inventoryQuery(query, selectedStatus, selectedKind, page)
+  let returnQuery = inventoryQuery(query, selectedStatus, selectedKind, page, tag)
 
   result = buildHtml(tdiv(class = "page-canvas jobs-page", id = "jobs-inventory-data")):
     section(class = "jobs-overview-header"):
@@ -734,10 +736,13 @@ proc jobsInventory*(query = ""; statusFilter = "all"; kindFilter = "all";
         p:
           text "Manage, monitor, and execute scheduled tasks."
       tdiv(class = "jobs-toolbar"):
-        statusFilters(query, selectedStatus, selectedKind)
+        statusFilters(query, selectedStatus, selectedKind, tag)
         form(id = "jobs-filter-form", class = "inventory-type-form", `method` = "get",
             action = "/jobs"):
           input(`type` = "hidden", name = "status", value = selectedStatus)
+          input(`type` = "text", name = "tag", value = tag, placeholder = "Exact tag", `aria-label` = "Filter by tag")
+          button(class = "ghost-button", `type` = "submit"):
+            text "Filter"
           tdiv(class = "inventory-type-filter"):
             kindFilterSelect(selectedKind)
             icon("arrow_drop_down")
@@ -745,6 +750,18 @@ proc jobsInventory*(query = ""; statusFilter = "all"; kindFilter = "all";
           a(class = "inventory-quick-add", href = "/new"):
             icon("add")
             text "New Job"
+    if notice.len > 0:
+      p(class = "form-success", role = "status"):
+        text notice
+    if role >= operator and tag.len > 0:
+      section(class = "bulk-actions"):
+        p:
+          text "Apply to all jobs tagged '" & tag & "' (including other pages and filters)."
+        for action in ["pause", "resume", "trigger"]:
+          form(`method` = "post", action = "/jobs/bulk?" & returnQuery & "&action=" & action):
+            csrfField(csrf)
+            button(class = "ghost-button", `type` = "submit"):
+              text action.capitalizeAscii() & " tag"
     section(class = "inventory-panel"):
       tdiv(class = "inventory-table-scroll"):
         let showActions = role >= operator
@@ -778,6 +795,10 @@ proc jobsInventory*(query = ""; statusFilter = "all"; kindFilter = "all";
                       span(class = "inventory-state-dot inventory-state-" & category)
                       a(href = "/jobs/" & job.id):
                         text job.id
+                    tdiv(class = "job-tags"):
+                      for jobTag in jobOrganization(job.id).tags:
+                        span:
+                          text jobTag
                   td(class = "inventory-kind"):
                     text job.kind.jobKindName()
                   td:
@@ -801,23 +822,23 @@ proc jobsInventory*(query = ""; statusFilter = "all"; kindFilter = "all";
         tdiv:
           if page > 1:
             a(class = "inventory-page-link",
-              href = jobsHref(query, selectedStatus, selectedKind, page - 1)):
+              href = jobsHref(query, selectedStatus, selectedKind, page - 1, tag)):
               text "Previous"
           else:
             span(class = "inventory-page-link inventory-page-disabled"):
               text "Previous"
           if page < pageCount:
             a(class = "inventory-page-link",
-              href = jobsHref(query, selectedStatus, selectedKind, page + 1)):
+              href = jobsHref(query, selectedStatus, selectedKind, page + 1, tag)):
               text "Next"
           else:
             span(class = "inventory-page-link inventory-page-disabled"):
               text "Next"
 
 proc jobsPage*(query = ""; statusFilter = "all"; kindFilter = "all";
-    page = 1; csrf = ""; role = admin; user = ""): string =
+    page = 1; csrf = ""; role = admin; user = ""; tag = ""; notice = ""): string =
   document("Jobs Inventory", "jobs",
-    jobsInventory(query, statusFilter, kindFilter, page, csrf, role),
+    jobsInventory(query, statusFilter, kindFilter, page, csrf, role, tag, notice),
     searchForm = "jobs-filter-form", searchValue = query,
     topbarTitle = "Scheduler Dashboard", role = role, csrf = csrf, user = user)
 
@@ -1333,6 +1354,33 @@ proc jobHookFields(jobId: string; submitted: Table[string, string]): VNode =
           input(`type` = "number", name = prefix & "threshold", min = "1", max = "1000",
             value = submitted.getOrDefault(prefix & "threshold", $hook.failureThreshold), required = "")
 
+proc organizationFields(jobId: string; submitted: Table[string, string]): VNode =
+  var organization: JobOrganization
+  if databaseStatus().readLatency.isSome:
+    organization = jobOrganization(jobId)
+  result = buildHtml(section(class = "hook-fields organization-fields")):
+    h2:
+      text "Organization and environment"
+    input(`type` = "hidden", name = "organization_present", value = "true")
+    label(class = "field-label"):
+      span:
+        text "TAGS (COMMA SEPARATED)"
+      input(`type` = "text", name = "tags", value = submitted.getOrDefault("tags", organization.tags.join(", ")))
+    label(class = "field-label"):
+      span:
+        text "ENVIRONMENT (NAME=value PER LINE)"
+      textarea(name = "environment", rows = "4", spellcheck = "false"):
+        text submitted.getOrDefault("environment", environmentText(organization))
+    label(class = "field-label"):
+      span:
+        text "SECRET REFERENCES (ENV_NAME=secret-name PER LINE)"
+      textarea(name = "secret_refs", rows = "3", spellcheck = "false"):
+        text submitted.getOrDefault("secret_refs", secretRefsText(organization))
+    p:
+      text "Ordinary environment values are stored as text. Use Secrets for credentials. Secret values are never shown here."
+    a(href = "/secrets"):
+      text "Manage secrets"
+
 proc jobEditorPage(job: Job; isEditing: bool; error = ""; csrf = "";
     submitted: Table[string, string] = default(Table[string, string]);
     user = ""): string =
@@ -1394,7 +1442,7 @@ proc jobEditorPage(job: Job; isEditing: bool; error = ""; csrf = "";
           text error
       form(id = "job-form", action = formAction, `method` = "post",
           `hx-get` = "/partials/job-preview",
-          `hx-params` = "not csrf_token",
+          `hx-params` = "not csrf_token,organization_present,tags,environment,secret_refs",
           `hx-trigger` = "input changed delay:200ms, change",
           `hx-target` = "#dsl-preview", `hx-swap` = "outerHTML"):
         csrfField(csrf)
@@ -1566,6 +1614,7 @@ proc jobEditorPage(job: Job; isEditing: bool; error = ""; csrf = "";
               placeholder = "e.g. /srv/reporting")
             small:
               text "Leave empty to use the Metronome Web process directory. The directory must already exist on the server."
+        organizationFields(job.id, submitted)
         resilienceFields(job, submitted)
         jobHookFields(job.id, submitted)
         section(class = "toggles-grid"):
@@ -1721,6 +1770,8 @@ proc configPage*(activeCfg, formCfg: AppConfig; targetPath: string;
     else: formCfg.debug
 
   var previewCfg = formCfg
+  if role != admin and previewCfg.secretKeyFile.len > 0:
+    previewCfg.secretKeyFile = "<configured>"
   if role != admin and previewCfg.authFile.len > 0:
     previewCfg.authFile = "<configured>"
 
@@ -1876,6 +1927,16 @@ proc configPage*(activeCfg, formCfg: AppConfig; targetPath: string;
                 min = "0", max = "1024", required = "")
             small:
               text "Defaults: 8 slots and 64 queue entries. Set queue size to 0 to reject waiting work. Restart to apply saved changes."
+          section(class = "execution-panel"):
+            h3:
+              text "Secrets [secrets]"
+            label(class = "field-label"):
+              span:
+                text "ENCRYPTION KEY FILE"
+              input(`type` = "text", name = "secret_key_file", autocomplete = "off",
+                value = submitted.getOrDefault("secret_key_file", formCfg.secretKeyFile))
+              small:
+                text "Path to an owner-only mode-0600 file containing 64 hex characters. Save and restart to apply."
           section(class = "execution-panel"):
             tdiv(class = "schedule-panel-heading"):
               tdiv:
@@ -2046,3 +2107,35 @@ proc maintenancePage*(csrf = ""; user = ""; error = "";
           maintenanceForm(window, csrf)
           hookPostButton("/maintenance/" & window.id & "/delete", "Delete window", csrf)
   document("Maintenance", "maintenance", body, false, csrf = csrf, user = user)
+
+proc secretsPage*(csrf = ""; user = ""; error = ""): string =
+  ## Write-only management: renderer accepts names and diagnostics, never values.
+  let body = buildHtml(tdiv(class = "hook-page")):
+    h1:
+      text "Secrets"
+    p:
+      text "Create or replace a secret by name. Saved values cannot be displayed."
+    if error.len > 0:
+      p(class = "form-error", role = "alert"):
+        text error
+    form(`method` = "post", action = "/secrets", class = "hook-card"):
+      csrfField(csrf)
+      label(class = "field-label"):
+        span:
+          text "NAME"
+        input(`type` = "text", name = "name", required = "", maxlength = "64", autocomplete = "off")
+      label(class = "field-label"):
+        span:
+          text "NEW VALUE"
+        input(`type` = "password", name = "value", required = "", maxlength = "4096", autocomplete = "new-password")
+      button(class = "primary-button", `type` = "submit"):
+        text "Save secret"
+    section(class = "hook-grid"):
+      for name in secretNames():
+        article(class = "hook-card"):
+          h2:
+            text name
+          p:
+            text "Value hidden"
+          hookPostButton("/secrets/" & name & "/delete", "Delete secret", csrf)
+  document("Secrets", "secrets", body, false, csrf = csrf, user = user)

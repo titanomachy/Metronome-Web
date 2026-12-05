@@ -8,7 +8,7 @@ import nim_sqlite
 import prologue
 import prologue/mocking
 
-import ../src/[config, database, metronome_web, models, notifications, playground, runtime, security, ui]
+import ../src/[config, database, metronome_web, models, notifications, playground, runtime, security, secrets, ui]
 import http_helpers
 
 const JobFields = [("name", "http-job"), ("scheduler_type", "interval"),
@@ -49,6 +49,71 @@ suite "Production HTTP routes and handlers":
     closeDatabase()
     if hadDb: putEnv("METRONOME_DB", previousDb)
     else: delEnv("METRONOME_DB")
+
+  test "secrets management is write-only including errors and restricted deletion":
+    let previousKey = getEnv("METRONOME_SECRET_KEY")
+    let hadKey = existsEnv("METRONOME_SECRET_KEY")
+    putEnv("METRONOME_SECRET_KEY", repeat("ab", 32))
+    defer:
+      if hadKey: putEnv("METRONOME_SECRET_KEY", previousKey)
+      else: delEnv("METRONOME_SECRET_KEY")
+    check app.request(HttpPost, "/secrets", session.cookie,
+      fields = [("name", "token"), ("value", "http-private-value")]).response.code == Http403
+    let saved = app.request(HttpPost, "/secrets", session.cookie, session.token,
+      fields = [("name", "token"), ("value", "http-private-value")])
+    check saved.response.code == Http303
+    check decryptSecret(getEncryptedSecret("token").get) == "http-private-value"
+    let page = app.request(HttpGet, "/secrets", session.cookie)
+    check page.response.code == Http200
+    check page.response.body.contains("token")
+    check not page.response.body.contains("http-private-value")
+    let invalid = app.request(HttpPost, "/secrets", session.cookie, session.token,
+      fields = [("name", "bad name"), ("value", "never-echo-this")])
+    check invalid.response.code == Http400
+    check not invalid.response.body.contains("never-echo-this")
+    let organization = @[("organization_present", "true"), ("tags", "prod, billing"),
+      ("environment", "REGION=eu"), ("secret_refs", "TOKEN=token")]
+    check app.request(HttpPost, "/jobs", session.cookie, session.token,
+      fields = @JobFields & organization).response.code == Http303
+    check jobOrganization("http-job").tags == @["billing", "prod"]
+    check app.request(HttpPost, "/secrets/token/delete", session.cookie, session.token).response.code == Http409
+    let editor = app.request(HttpGet, "/jobs/http-job/edit", session.cookie)
+    check editor.response.body.contains("TOKEN=token")
+    check editor.response.body.contains("REGION=eu")
+    check not editor.response.body.contains("http-private-value")
+    # Older clients omit the marker and preserve existing organization.
+    check app.request(HttpPost, "/jobs/http-job", session.cookie, session.token,
+      fields = JobFields).response.code == Http303
+    check jobOrganization("http-job").secretRefs.len == 1
+    let rejected = app.request(HttpPost, "/jobs/http-job", session.cookie, session.token,
+      fields = @JobFields & @[("organization_present", "true"), ("tags", "new"), ("secret_refs", "TOKEN=missing")])
+    check rejected.response.code == Http400
+    check jobOrganization("http-job").tags == @["billing", "prod"]
+    check rejected.response.body.contains("TOKEN=missing")
+
+  test "tag inventory and bulk actions preserve filters and report rejections":
+    for id in ["tick", "atick"]:
+      replaceJobOrganization(id, JobOrganization(tags: @["ops"]))
+    let inventory = app.request(HttpGet, "/jobs?tag=ops&q=tick&kind=interval&status=paused&page=1", session.cookie)
+    check inventory.response.code == Http200
+    check inventory.response.body.contains("/jobs/bulk?")
+    check inventory.response.body.contains("tag=ops")
+    check not inventory.response.body.contains("/jobs/cleanup")
+    check app.request(HttpPost, "/jobs/bulk?tag=ops&action=resume", session.cookie).response.code == Http403
+    check app.request(HttpPost, "/jobs/bulk?tag=ops&action=delete", session.cookie, session.token).response.code == Http400
+    let resumed = app.request(HttpPost, "/jobs/bulk?tag=ops&action=resume&q=tick&kind=interval&status=paused&page=2", session.cookie, session.token)
+    check resumed.response.code == Http303
+    check resumed.response.headers["location"][0].contains("tag=ops")
+    check resumed.response.headers["location"][0].contains("q=tick")
+    check resumed.response.headers["location"][0].contains("page=2")
+    check runtimeState(getJob("tick")) == jsRunning
+    check runtimeState(getJob("atick")) == jsRunning
+    check runtimeState(getJob("ingest_logs")) == jsPaused
+    check stopJob("tick")
+    let triggered = app.request(HttpPost, "/jobs/bulk?tag=ops&action=trigger", session.cookie, session.token)
+    check triggered.response.code == Http303
+    check triggered.response.headers["location"][0].contains("rejected=1")
+    check app.request(HttpPost, "/jobs/bulk?tag=missing&action=pause", session.cookie, session.token).response.code == Http409
 
   test "notification CRUD, test dispatch, editor attachments and maintenance forms":
     proc mock(channel: NotificationChannel; payload: JsonNode): Future[HookResult] {.async, gcsafe.} =

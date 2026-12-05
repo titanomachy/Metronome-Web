@@ -1,0 +1,12 @@
+{"version":3,"term":{"cols":80,"rows":12},"timestamp":1796483020,"command":"printf \"\\033[?25l\"; exec /tmp/metronome-web-job-organization-demo","title":"Metronome Web: tags, scoped environment and secrets","env":{"SHELL":"/bin/sh"}}
+[0.001, "o", "\u001b[?25l"]
+[0.008, "o", "Metronome Web: tags, scoped environment and masked secrets\r\n"]
+[0.401, "o", "  Exact tag 'billing': billing-demo\r\n"]
+[0.400, "o", "  Secret stored as AES-256-GCM ciphertext with a fresh nonce.\r\n"]
+[0.412, "o", "  Child stdout: eu-west/[REDACTED]\r\n"]
+[0.400, "o", "  Child stderr: [REDACTED]\r\n"]
+[0.401, "o", "  Server environment unchanged; child receives scoped values.\r\n"]
+[0.400, "o", "  Secret deletion blocked while a job references it.\r\n"]
+[0.401, "o", "  Reference removed: secret deletion succeeds.\r\n"]
+[0.400, "o", "  Admin: /secrets and Job Editor. Operators: bulk actions by tag.\r\n"]
+[0.401, "x", "0"]

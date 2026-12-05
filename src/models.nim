@@ -69,6 +69,21 @@ type
     message*: string
     createdAt*: string
 
+  EnvBinding* = object
+    key*, value*: string
+
+  SecretRef* = object
+    envKey*, secretName*: string
+
+  JobOrganization* = object
+    tags*: seq[string]
+    environment*: seq[EnvBinding]
+    secretRefs*: seq[SecretRef]
+
+  EncryptedSecret* = object
+    name*, updatedAt*: string
+    ciphertext*, nonce*: seq[byte] ## AES-256-GCM ciphertext + 16-byte tag; 12-byte nonce.
+
   RunPage* = object
     items*: seq[Run]
     total*, page*, pageSize*: int

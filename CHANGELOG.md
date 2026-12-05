@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+### Roadmap Category 05 — Tags, bulk actions, scoped environment, and secrets
+
+- Add additive SQLite migration v4 for indexed tags, per-job environment values,
+  encrypted secrets and restricted secret references, with atomic editor saves
+  and job cascade cleanup.
+- Encrypt write-only admin secrets using nimcrypto AES-256-GCM, random nonces
+  and name-bound authentication. Load keys from owner-only files or environment;
+  reject absent/wrong keys and authenticated-data tampering before launch.
+- Resolve scoped variables and secrets into copied child environments, exclude
+  master-key settings, and redact captured streams, summaries and runtime logs
+  before persistence, including secrets split at capture limits.
+- Add `/secrets` management, Job Editor tag/environment/reference fields, exact
+  inventory tag filtering and CSRF-protected operator/admin bulk tag actions
+  that preserve filters and report rejected lifecycle actions.
+- Add crypto, migration, atomicity, isolation, redaction, UI, RBAC, CSRF, config,
+  HTTP and Chromium regressions, API documentation, and a finite example with
+  an animated README demonstration and its Asciinema source.
+
 ### Roadmap Category 04 — Lifecycle hooks and maintenance windows
 
 - Add additive SQLite migration v3 for notification channels, per-job attachments

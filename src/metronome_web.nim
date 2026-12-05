@@ -6,7 +6,7 @@ import prologue/middlewares/staticfile
 import karax/vdom
 import posix
 
-import access, config, database, models, notifications, playground, runtime, security, system_metrics, ui
+import access, config, database, models, notifications, organization, playground, runtime, security, secrets, system_metrics, ui
 
 export config.configuredPort, config.AppConfig, config.loadAppConfig, config.envAppConfig
 
@@ -143,16 +143,20 @@ proc systemLoadApi(ctx: Context) {.async, gcsafe.} =
     "samples": samples
   })
 
-proc inventoryFilters(ctx: Context): tuple[query, status, kind: string; page: int] =
+proc inventoryFilters(ctx: Context): tuple[query, status, kind, tag: string; page: int] =
   (ctx.queryParam("q").strip(),
     ctx.queryParam("status", "all").strip().toLowerAscii(),
     ctx.queryParam("kind", "all").strip().toLowerAscii(),
+    ctx.queryParam("tag").strip(),
     max(1, ctx.queryParam("page", "1").parseIntOr(1)))
 
 proc jobsOverview(ctx: Context) {.async, gcsafe.} =
   let filters = ctx.inventoryFilters()
   resp htmlResponse(jobsPage(filters.query, filters.status, filters.kind,
-    filters.page, ctx.csrfToken(), ctx.requestRole(), ctx.requestUser()))
+    filters.page, ctx.csrfToken(), ctx.requestRole(), ctx.requestUser(), tag = filters.tag,
+    notice = if ctx.queryParam("applied").len > 0:
+      "Bulk action: " & $max(0, ctx.queryParam("applied").parseIntOr()) & " applied, " &
+      $max(0, ctx.queryParam("rejected").parseIntOr()) & " rejected." else: ""))
 
 proc jobDetail(ctx: Context) {.async, gcsafe.} =
   let id = ctx.getPathParams("id", "")
@@ -184,7 +188,7 @@ proc submittedEditorFields(ctx: Context): Table[string, string] =
   for name in ["minute", "hour", "dom", "month", "dow", "interval_value",
       "interval_unit", "run_at", "run_date", "run_time", "run_at_timezone",
       "time_notation", "overlap_policy", "max_retries", "retry_delay_ms",
-      "retry_backoff", "jitter_ms"]:
+      "retry_backoff", "jitter_ms", "organization_present", "tags", "environment", "secret_refs"]:
     let value = ctx.getFormParamsOption(name)
     if value.isSome:
       result[name] = value.get()
@@ -209,6 +213,12 @@ proc submittedJobHooks(ctx: Context; jobId: string): seq[JobNotification] =
       failureThreshold: ctx.getFormParams(prefix & "threshold").parseIntOr())
     result.add(hook)
   validateJobNotifications(result)
+
+proc submittedOrganization(ctx: Context; jobId: string): JobOrganization =
+  if ctx.getFormParams("organization_present") != "true": return jobOrganization(jobId)
+  result = parseOrganization(ctx.getFormParams("tags"), ctx.getFormParams("environment"),
+    ctx.getFormParams("secret_refs"))
+  validateJobOrganization(result)
 
 proc jobFromForm(ctx: Context; id: string; state: JobState; description: string;
     error: var string): Job =
@@ -277,6 +287,7 @@ proc createJob(ctx: Context) {.async, gcsafe.} =
     try:
       validateJob(job)
       discard ctx.submittedJobHooks(job.id)
+      discard ctx.submittedOrganization(job.id)
     except CatchableError as exc:
       error = "Metronome rejected this schedule: " & exc.msg
 
@@ -284,7 +295,7 @@ proc createJob(ctx: Context) {.async, gcsafe.} =
     resp htmlResponse(newJobPage(job, error, ctx.csrfToken(),
       ctx.submittedEditorFields(), ctx.requestUser()), Http400)
   else:
-    insertJobWithNotifications(job, ctx.submittedJobHooks(job.id))
+    insertConfiguredJob(job, ctx.submittedJobHooks(job.id), ctx.submittedOrganization(job.id))
     registerJob(job, startImmediately = true)
     addLog(id, "info", "Job '" & id & "' deployed from the dashboard.")
     resp redirect("/jobs/" & id, Http303)
@@ -313,6 +324,7 @@ proc saveJobChanges(ctx: Context) {.async, gcsafe.} =
     try:
       validateJob(job)
       discard ctx.submittedJobHooks(job.id)
+      discard ctx.submittedOrganization(job.id)
     except CatchableError as exc:
       error = "Metronome rejected this schedule: " & exc.msg
 
@@ -324,7 +336,7 @@ proc saveJobChanges(ctx: Context) {.async, gcsafe.} =
     # running revision. One-shots must pass the future-date check above first.
     if job.state == jsStopped:
       job.state = jsRunning
-    updateJobWithNotifications(job, ctx.submittedJobHooks(job.id))
+    updateConfiguredJob(job, ctx.submittedJobHooks(job.id), ctx.submittedOrganization(job.id))
     replaceJob(job)
     addLog(id, "info", "Job '" & id & "' configuration updated.")
     resp redirect("/jobs/" & id, Http303)
@@ -349,12 +361,31 @@ proc jobAction(ctx: Context) {.async, gcsafe.} =
   elif ctx.queryParam("return", "") == "jobs":
     let filters = ctx.inventoryFilters()
     resp redirect(jobsHref(filters.query, filters.status, filters.kind,
-      filters.page), Http303)
+      filters.page, filters.tag), Http303)
   else:
     let job = getJob(id)
     let status = jobStatus(job)
     status.setAttr("hx-swap-oob", "outerHTML")
     resp htmlResponse($jobControls(job, ctx.csrfToken(), ctx.requestRole()) & $status)
+
+proc bulkJobAction(ctx: Context) {.async, gcsafe.} =
+  let filters = ctx.inventoryFilters()
+  let action = ctx.queryParam("action")
+  if action notin ["pause", "resume", "trigger"] or filters.tag.len == 0:
+    resp htmlResponse("<p class=\"form-error\">Choose a tag and pause, resume or trigger.</p>", Http400)
+    return
+  var applied, rejected = 0
+  # Snapshot the exact tag before mutating lifecycle state or admitting work.
+  for job in listJobs(tag = filters.tag):
+    if applyJobAction(action, job.id): inc applied
+    else: inc rejected
+  let href = jobsHref(filters.query, filters.status, filters.kind, filters.page, filters.tag)
+  if applied == 0:
+    resp htmlResponse(jobsPage(filters.query, filters.status, filters.kind, filters.page,
+      ctx.csrfToken(), ctx.requestRole(), ctx.requestUser(), tag = filters.tag,
+      notice = "Bulk action: 0 applied, " & $rejected & " rejected. No eligible jobs."), Http409)
+  else:
+    resp redirect(href & "&applied=" & $applied & "&rejected=" & $rejected, Http303)
 
 proc activityPartial(ctx: Context) {.async, gcsafe.} =
   resp htmlResponse($activityRows(ctx.queryParam("q", "").strip()))
@@ -434,6 +465,7 @@ proc saveConfig(ctx: Context) {.async, gcsafe.} =
     rawDays = ctx.getFormParams("history_days", $activeCfg.historyDays).strip()
     rawRows = ctx.getFormParams("history_rows", $activeCfg.historyRows).strip()
     rawAuthFile = ctx.getFormParams("auth_file", "").strip()
+    rawSecretKeyFile = ctx.getFormParams("secret_key_file", activeCfg.secretKeyFile).strip()
     rawAllowedHosts = ctx.getFormParams("notification_allowed_hosts", activeCfg.notificationAllowedHosts.join(","))
     rawSlots = ctx.getFormParams("max_concurrent_commands", $activeCfg.maxConcurrentCommands)
     rawQueue = ctx.getFormParams("max_queue_size", $activeCfg.maxQueueSize)
@@ -445,6 +477,7 @@ proc saveConfig(ctx: Context) {.async, gcsafe.} =
     "history_days": rawDays,
     "history_rows": rawRows,
     "auth_file": rawAuthFile,
+    "secret_key_file": rawSecretKeyFile,
     "notification_allowed_hosts": rawAllowedHosts,
     "max_concurrent_commands": rawSlots,
     "max_queue_size": rawQueue
@@ -458,6 +491,7 @@ proc saveConfig(ctx: Context) {.async, gcsafe.} =
   candidate.debug = rawDebug == "true"
   candidate.dbPath = rawDbPath
   candidate.authFile = rawAuthFile
+  candidate.secretKeyFile = rawSecretKeyFile
 
   try:
     let portNum = rawPort.parseInt
@@ -717,6 +751,30 @@ proc removeMaintenance(ctx: Context) {.async, gcsafe.} =
   deleteMaintenanceWindow(id)
   resp redirect("/maintenance", Http303)
 
+proc secretsView(ctx: Context) {.async, gcsafe.} =
+  resp htmlResponse(secretsPage(ctx.csrfToken(), ctx.requestUser()))
+
+proc saveSecret(ctx: Context) {.async, gcsafe.} =
+  try:
+    let name = ctx.getFormParams("name").strip()
+    validateSecretName(name)
+    saveEncryptedSecret(encryptSecret(name, ctx.getFormParams("value")))
+    resp redirect("/secrets", Http303)
+  except CatchableError as exc:
+    # The value is intentionally never passed to a renderer, including errors.
+    resp htmlResponse(secretsPage(ctx.csrfToken(), ctx.requestUser(), error = exc.msg), Http400)
+
+proc removeSecret(ctx: Context) {.async, gcsafe.} =
+  let name = ctx.getPathParams("name")
+  if getEncryptedSecret(name).isNone:
+    resp htmlResponse(secretsPage(ctx.csrfToken(), ctx.requestUser(), error = "Unknown secret"), Http404)
+    return
+  try:
+    deleteSecret(name)
+    resp redirect("/secrets", Http303)
+  except ValueError as exc:
+    resp htmlResponse(secretsPage(ctx.csrfToken(), ctx.requestUser(), error = exc.msg), Http409)
+
 proc newDashboardApp*(cfg: AppConfig; installShutdownHook = true): Prologue =
   ## Assemble the production middleware and routes without starting services.
   ## Initialize storage and the runtime separately before serving requests.
@@ -765,6 +823,7 @@ proc newDashboardApp*(cfg: AppConfig; installShutdownHook = true): Prologue =
   app.addRoute("/api/system-load", systemLoadApi, HttpGet)
   app.addRoute("/api/jobs/{id}/run-trends", runTrendsApi, HttpGet)
   app.addRoute("/jobs", createJob, HttpPost, middlewares = [requireRole(admin)])
+  app.addRoute("/jobs/bulk", bulkJobAction, HttpPost, middlewares = [requireRole(operator)])
   app.addRoute("/jobs/{id}/edit", editJob, HttpGet, middlewares = [requireRole(admin)])
   app.addRoute("/jobs/{id}", jobDetail, HttpGet)
   app.addRoute("/jobs/{id}", saveJobChanges, HttpPost, middlewares = [requireRole(admin)])
@@ -777,6 +836,9 @@ proc newDashboardApp*(cfg: AppConfig; installShutdownHook = true): Prologue =
   app.addRoute("/partials/job-preview", previewPartial, HttpGet)
   app.addRoute("/playground", playgroundView, HttpGet, middlewares = [requireRole(admin)])
   app.addRoute("/playground/deploy", deployPlayground, HttpPost, middlewares = [requireRole(admin)])
+  app.addRoute("/secrets", secretsView, HttpGet, middlewares = [requireRole(admin)])
+  app.addRoute("/secrets", saveSecret, HttpPost, middlewares = [requireRole(admin)])
+  app.addRoute("/secrets/{name}/delete", removeSecret, HttpPost, middlewares = [requireRole(admin)])
   app.addRoute("/notifications", notificationsView, HttpGet, middlewares = [requireRole(admin)])
   app.addRoute("/notifications", saveChannel, HttpPost, middlewares = [requireRole(admin)])
   app.addRoute("/notifications/{id}/test", testChannel, HttpPost, middlewares = [requireRole(admin)])
