@@ -8,7 +8,7 @@ import nim_sqlite
 import prologue
 import prologue/mocking
 
-import ../src/[config, database, metronome_web, models, notifications, playground, runtime, security, secrets, ui]
+import ../src/[config, database, metronome_web, models, notifications, playground, runtime, security, secrets, ui, workflow_models]
 import http_helpers
 
 const JobFields = [("name", "http-job"), ("scheduler_type", "interval"),
@@ -537,6 +537,19 @@ scheduler schedules:
     let wildcard = app.request(HttpGet, "/partials/activity?" & encodeQuery([("q", "%")]))
     check wildcard.response.body.contains("/jobs/tick")
     check not wildcard.response.body.contains("/jobs/atick")
+
+  test "workflow references reject job deletion without detaching its runtime":
+    saveWorkflowGraph(Workflow(id: "linked", name: "Linked", nodes: @[
+      WorkflowNode(id: "task", label: "Task", kind: wnJob, jobId: "tick")]))
+    let response = app.request(HttpPost, "/jobs/tick/delete", session.cookie, session.token,
+      fields = [("confirm", "tick")])
+    check response.response.code == Http409
+    check response.response.body.contains("workflow")
+    check jobExists("tick")
+    check runtimeState(getJob("tick")) == jsPaused
+    deleteWorkflow("linked")
+    check app.request(HttpPost, "/jobs/tick/delete", session.cookie, session.token,
+      fields = [("confirm", "tick")]).response.code == Http303
 
   test "confirmed deletion cancels running work and clears associated history":
     let id = "tick"

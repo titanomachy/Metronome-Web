@@ -39,7 +39,7 @@ suite "Metronome dashboard persistence":
     initDatabase()
     check getHookState("tick", "alerts").consecutiveFailures == 2
     check jobNotifications("tick")[0].failureThreshold == 3
-    check db.value("SELECT COUNT(*) FROM schema_migrations").get.fromDb(int) == 4
+    check db.value("SELECT COUNT(*) FROM schema_migrations").get.fromDb(int) == 5
     check databaseIntegrityCheck().len == 0
 
   test "notification delivery pruning and job/channel cascades are complete":
@@ -197,7 +197,7 @@ suite "Metronome dashboard persistence":
     let applied = db.value("SELECT applied_at FROM schema_migrations WHERE version = 2").get.fromDb(string)
     initDatabase()
     check db.value("SELECT applied_at FROM schema_migrations WHERE version = 2").get.fromDb(string) == applied
-    check db.value("SELECT COUNT(*) FROM schema_migrations").get.fromDb(int) == 4
+    check db.value("SELECT COUNT(*) FROM schema_migrations").get.fromDb(int) == 5
 
   test "failed v2 migration rolls back columns and can retry safely":
     let db = openDatabase(TestDb)
@@ -687,7 +687,7 @@ suite "Metronome dashboard persistence":
     check name == "nim_sqlite baseline"
     check appliedAt.len == 19 and appliedAt[10] == 'T'
     initDatabase()
-    check db.value("SELECT COUNT(*) FROM schema_migrations").get.fromDb(int) == 4
+    check db.value("SELECT COUNT(*) FROM schema_migrations").get.fromDb(int) == 5
     check db.one("SELECT version, name, applied_at FROM schema_migrations WHERE version = 1").get.unpack(
       (int, string, string)) == (version, name, appliedAt)
 
@@ -762,18 +762,18 @@ suite "Metronome dashboard persistence":
     check db.value("SELECT COUNT(*) FROM sqlite_master WHERE name = 'schema_migrations'").get.fromDb(int) == 0
     db.exec("DROP TRIGGER reject_baseline_prune")
     initDatabase()
-    check db.value("SELECT COUNT(*) FROM schema_migrations").get.fromDb(int) == 4
+    check db.value("SELECT COUNT(*) FROM schema_migrations").get.fromDb(int) == 5
     check jobStats().total == 9
     check runTotals("tick").total == 1
 
   test "a newer schema is rejected without modifying stored records":
     let db = openDatabase(TestDb)
     defer: db.close()
-    db.exec("INSERT INTO schema_migrations VALUES (5, 'future migration', ?)", timestamp())
+    db.exec("INSERT INTO schema_migrations VALUES (6, 'future migration', ?)", timestamp())
     expect ValueError:
       initDatabase()
     check databaseStatus().readLatency.isNone
-    check db.value("SELECT COUNT(*) FROM schema_migrations").get.fromDb(int) == 5
+    check db.value("SELECT COUNT(*) FROM schema_migrations").get.fromDb(int) == 6
     check db.value("SELECT COUNT(*) FROM jobs").get.fromDb(int) == 9
 
   test "a pre-created empty SQLite file receives the baseline and demos once":

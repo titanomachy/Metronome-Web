@@ -1,0 +1,11 @@
+{"version":3,"term":{"cols":80,"rows":12},"timestamp":1796484048,"command":"/tmp/metronome-web-workflow-graph-record","title":"Metronome Web workflow graph persistence"}
+[0.003, "o", "\u001b[?25l"]
+[0.007, "o", "Metronome Web: workflow graphs, validation and SQLite v5\r\n"]
+[0.400, "o", "  Diamond DAG: extract -> [transform, wait] -> join\r\n"]
+[0.400, "o", "  Valid order: extract -> transform -> wait -> join\r\n"]
+[0.401, "o", "  JSON schemaVersion=1: node payloads, edges and positions preserved.\r\n"]
+[0.400, "o", "  Atomic graph save: 4 nodes, 4 edges, linked job 'tick'.\r\n"]
+[0.401, "o", "  Cycle rejected; the saved graph is unchanged.\r\n"]
+[0.401, "o", "  Run initialized: 4 pending node snapshots; no commands launched.\r\n"]
+[0.401, "o", "  Workflow deletion cascades graph and run history; SQLite is healthy.\r\n"]
+[0.401, "x", "0"]

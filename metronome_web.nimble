@@ -22,7 +22,8 @@ task dev, "Run the dashboard in development mode":
 task typecheck, "Compile-check the application":
   exec "nimble c --compileOnly src/metronome_web.nim"
 
-task test, "Run secrets, organization, notification, persistence, runtime, UI, DSL, security, config, and HTTP tests":
+task test, "Run workflow, secrets, organization, notification, persistence, runtime, UI, DSL, security, config, and HTTP tests":
+  exec "nimble c -r --out:build/tests/test_workflow tests/test_workflow.nim"
   exec "nimble c -r --out:build/tests/test_secrets tests/test_secrets.nim"
   exec "nimble c -r --out:build/tests/test_organization tests/test_organization.nim"
   exec "nimble c -r --out:build/tests/test_notifications tests/test_notifications.nim"

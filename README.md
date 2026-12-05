@@ -62,7 +62,7 @@ Then open <http://127.0.0.1:8080>.
 ```bash
 npm run watch:css  # rebuild Tailwind while editing
 nimble typecheck   # compile-check the application
-nimble test        # run persistence, runtime, UI, DSL, security, config, and HTTP tests
+nimble test        # run domain, persistence, runtime, UI, security, config, and HTTP tests
 nimble testBrowser # verify real HTMX and browser interactions in Chromium
 ```
 
@@ -312,6 +312,8 @@ Migration coordination: Category 03 extends the existing v2 schema with
 `run_rollups`; its table's creation is the atomic, one-time backfill marker.
 Migration **v3** adds lifecycle channels, job attachments and failure state,
 delivery history, and maintenance windows with foreign-key cascade cleanup.
+Migration **v4** adds job tags, environment and encrypted secret references;
+**v5** adds workflow graphs and their run/node histories.
 
 The dispatcher reuses one SQLite connection, with foreign keys, a five-second
 busy timeout, a 100-statement cache, and
@@ -525,6 +527,61 @@ key makes saved values unrecoverable. Keep the same key across restarts;
 changing it requires re-entering affected secrets. Never place credentials in
 ordinary environment fields or literal command text.
 
+## Workflow documents and persistence
+
+[`workflow_models.nim`](src/workflow_models.nim) defines typed workflow documents,
+job/command/delay nodes, and `on_success`, `on_failure`, and `always` edges.
+Pure Kahn validation rejects cycles in any component, dangling or self-loop
+edges, duplicate IDs, invalid payloads, and nonfinite/out-of-bounds coordinates.
+Graphs allow 1–1,000 nodes, up to 10,000 edges, and world coordinates within
+±1,000,000. IDs use 1–64 letters, digits, hyphens or underscores.
+
+The JSON codec uses **`schemaVersion: 1`**, camelCase fields and string enums.
+It checks types and versions before returning a validated document. Manual,
+interval, cron, timer and one-shot schedule headers are stored; expression
+evaluation belongs to the workflow execution engine. Workflow execution and
+the web canvas editor are scheduled for the next roadmap categories.
+
+```nim
+import std/options
+import src/[database, workflow_models]
+
+initDatabase(":memory:")
+let graph = Workflow(id: "backup", name: "Backup", nodes: @[
+  WorkflowNode(id: "copy", label: "Copy", kind: wnCommand,
+    command: "printf 'backup complete\\n'")])
+saveWorkflowGraph(graph)
+let stored = getWorkflow("backup").get
+doAssert workflowFromJson(workflowToJson(stored)) == stored
+closeDatabase()
+```
+
+| API | Contract |
+| --- | --- |
+| `validateWorkflow`, `topologicalOrder` | Pure validation; stable Kahn order, or `ValueError` |
+| `validateWorkflowReferences` | Check linked jobs against an explicit sequence of known IDs |
+| `workflowToJson`, `workflowFromJson` | Validated JSON v1 encoding/decoding; document order and geometry preserved |
+| `saveWorkflowGraph`, `getWorkflow` | Atomic graph replacement and consistent full-graph reads; missing lookup returns `None` |
+| `listWorkflows`, `deleteWorkflow` | Headers in ID order, and idempotent deletion with graph/history cascades |
+| `createWorkflowRun`, `getWorkflowRun`, `updateWorkflowRun` | Initialize a run and pending node snapshots, read it, and save status/completion |
+| `workflowNodeRuns`, `updateWorkflowNodeRun` | Read snapshot node outcomes/streams in order and update an initialized node |
+| `recentWorkflowRuns` | Latest run headers by insertion ID, with a limit clamped to 1–100 |
+
+Graph saves verify linked jobs inside the write transaction and preserve the
+original creation time. Referenced jobs cannot be deleted until their graph
+references are removed; the existing job deletion route returns HTTP 409.
+Editing a graph preserves historical node IDs and
+output. A run's optional replay source must belong to the same workflow;
+pruning that source clears the reference without removing its replay.
+
+Completed workflow runs share the configured history age/row limits, separately
+from job runs. Pruning removes entire runs and their node histories, preserving
+pending/running runs and the inclusive UTC completion cutoff. It runs on startup,
+run creation/completion updates, and `pruneHistory()`. Node streams preserve
+whitespace up to 16 KiB each; callers must redact secrets before saving them.
+Persistence validates canonical UTC timestamps and immutable run identities;
+the future execution engine owns state transitions and process supervision.
+
 ## Examples
 
 [`examples/http_routes.nim`](examples/http_routes.nim) exercises the production
@@ -733,6 +790,29 @@ first/last coalesced frames were checked for clipping, blank flashes and cursor
 artifacts. Copy the compiled example to `/tmp/metronome-web-job-organization-demo`
 to repeat the cast command, which hides the cursor in its headless terminal.
 
+[`examples/workflow_graph.nim`](examples/workflow_graph.nim) validates and saves
+a diamond graph, round-trips JSON v1, rejects a cyclic replacement, initializes
+pending run snapshots, and checks cascade cleanup using in-memory SQLite:
+
+```bash
+nim c --out:build/examples/workflow_graph examples/workflow_graph.nim
+./build/examples/workflow_graph
+```
+
+![Workflow DAG validation, JSON v1 and atomic graph persistence](assets/workflow-graph.gif)
+
+[Source recording](docs/recordings/workflow-graph.cast). Recorded with Asciinema
+3.2.1 at 80 × 12, with the cursor hidden in the headless terminal. The eight-frame
+GIF is 886 × 328 pixels; first/last coalesced frames were checked for clipping,
+blank flashes and cursor artifacts. Regenerate it with Agg 1.9.0:
+
+```bash
+agg --text-font-family 'JetBrainsMono Nerd Font Mono' --font-size 18 \
+  --line-height 1.4 --renderer swash --theme github-dark \
+  --idle-time-limit 1 --last-frame-duration 2 --select '0.01..' \
+  docs/recordings/workflow-graph.cast assets/workflow-graph.gif
+```
+
 ## Development and documentation
 
 `nimble test` runs the following suites; `nimble testBrowser` runs separately
@@ -742,6 +822,7 @@ These paths are ignored by Git; tests do not compile executables into `tests/`.
 
 | Suite | Coverage |
 | --- | --- |
+| [`test_workflow.nim`](tests/test_workflow.nim) | Pure DAG/JSON validation, v5 migration rollback, atomic graphs, run snapshots, references, cascades and retention |
 | [`test_secrets.nim`](tests/test_secrets.nim) | AEAD authentication, nonce freshness, key permissions, missing/wrong keys, and overlapping redaction |
 | [`test_organization.nim`](tests/test_organization.nim) | v4 migration rollback, tag filtering, atomic editor metadata, references and cascades |
 | [`test_notifications.nim`](tests/test_notifications.nim) | Threshold/recovery edges, blackouts, URL/address protection, bounded mock dispatch and local HTTP/command transports |
@@ -864,6 +945,14 @@ Secret encryption and organization APIs can be documented with:
 ```bash
 nim doc --outdir:build/docs src/secrets.nim
 nim doc --outdir:build/docs src/organization.nim
+```
+
+Run the workflow suite or generate its public API documentation with:
+
+```bash
+nimble c -r --out:build/tests/test_workflow tests/test_workflow.nim
+nim doc --outdir:build/docs src/workflow_models.nim
+nim doc --outdir:build/docs src/database.nim
 ```
 
 ## Attribution and license

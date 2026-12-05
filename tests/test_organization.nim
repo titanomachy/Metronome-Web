@@ -19,7 +19,7 @@ suite "Job organization persistence":
     let db = openDatabase(TestDb)
     defer: db.close()
     for table in ["job_secret_refs", "secrets", "job_env", "job_tags"]: db.exec("DROP TABLE " & table)
-    db.exec("DELETE FROM schema_migrations WHERE version=4")
+    db.exec("DELETE FROM schema_migrations WHERE version>=4")
     db.exec("""CREATE TRIGGER reject_v4 BEFORE INSERT ON schema_migrations WHEN NEW.version=4
       BEGIN SELECT RAISE(ABORT, 'reject'); END""")
     expect SqliteError: initDatabase(TestDb)

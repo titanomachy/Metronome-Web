@@ -6,6 +6,7 @@ const
     ## Supported scheduler baseline, not a detected runtime library version.
   DefaultCommandTimeoutMs* = 60_000
   MaxCommandTimeoutMs* = 86_400_000
+  MaxCapturedOutput* = 16 * 1024 ## Per-stream capture/persistence bound for supervised commands.
   MaxIntervalSeconds* = 31_536_000 ## 365 days; matches the editor's upper bound.
 
 type

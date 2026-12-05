@@ -567,11 +567,15 @@ proc removeJob(ctx: Context) {.async, gcsafe.} =
   let id = ctx.getPathParams("id")
   if id != ctx.getFormParams("confirm") or id.len == 0:
     resp htmlResponse("<p>Confirm this deletion on the job page.</p>", Http400)
-  elif deleteJob(id):
-    resp redirect("/jobs", Http303)
   else:
-    resp htmlResponse(notFoundPage("No job named '" & id & "' is registered.",
-      ctx.requestRole(), ctx.csrfToken(), ctx.requestUser()), Http404)
+    try:
+      if deleteJob(id):
+        resp redirect("/jobs", Http303)
+      else:
+        resp htmlResponse(notFoundPage("No job named '" & id & "' is registered.",
+          ctx.requestRole(), ctx.csrfToken(), ctx.requestUser()), Http404)
+    except ValueError:
+      resp htmlResponse("<p>Remove this job from its workflows before deleting it.</p>", Http409)
 
 proc terminalCommand(ctx: Context): tuple[output: string; status: HttpCode] =
   let command = ctx.getFormParams("command")

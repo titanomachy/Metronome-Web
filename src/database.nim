@@ -7,7 +7,7 @@
 import std/[monotimes, options, os, strutils, times]
 import nim_sqlite
 
-import models, organization
+import models, organization, workflow_models
 
 const
   DefaultDbPath = "metronome.db"
@@ -129,6 +129,7 @@ proc pruneRunRollups(db: DbConn; asOf: string) =
   """, asOf, RollupRetentionModifier)
 
 proc pruneNotificationDeliveries(db: DbConn; asOf: string)
+proc pruneWorkflowRuns(db: DbConn; asOf: string)
 
 proc pruneHistory*(asOf = "now") {.gcsafe.} =
   ## Apply the configured age and row limits to each history table.
@@ -142,6 +143,7 @@ proc pruneHistory*(asOf = "now") {.gcsafe.} =
       pruneLogs(db, asOf)
       pruneRunRollups(db, asOf)
       pruneNotificationDeliveries(db, asOf)
+      pruneWorkflowRuns(db, asOf)
 
 proc initializeSchema(db: DbConn) =
   db.exec("""
@@ -355,6 +357,61 @@ proc initializeOrganizationSchema(db: DbConn) =
     PRIMARY KEY(job_id, env_key))""")
   db.exec("CREATE INDEX IF NOT EXISTS idx_job_secret_refs_name ON job_secret_refs(secret_name)")
 
+proc initializeWorkflowSchema(db: DbConn) =
+  db.exec("""CREATE TABLE IF NOT EXISTS workflows (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '',
+    schedule_kind TEXT NOT NULL DEFAULT 'manual', expression TEXT NOT NULL DEFAULT '',
+    interval_seconds INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT 'running',
+    schema_version INTEGER NOT NULL DEFAULT 1 CHECK(schema_version = 1),
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL)""")
+  db.exec("""CREATE TABLE IF NOT EXISTS workflow_nodes (
+    workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
+    id TEXT NOT NULL, label TEXT NOT NULL, node_kind TEXT NOT NULL,
+    job_id TEXT REFERENCES jobs(id) ON DELETE RESTRICT,
+    command TEXT NOT NULL DEFAULT '', working_directory TEXT NOT NULL DEFAULT '',
+    timeout_ms INTEGER NOT NULL DEFAULT 60000, delay_ms INTEGER NOT NULL DEFAULT 0,
+    pos_x REAL NOT NULL DEFAULT 0, pos_y REAL NOT NULL DEFAULT 0,
+    sort_order INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(workflow_id, id))""")
+  db.exec("""CREATE TABLE IF NOT EXISTS workflow_edges (
+    workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
+    id TEXT NOT NULL, source_node_id TEXT NOT NULL, target_node_id TEXT NOT NULL,
+    condition TEXT NOT NULL DEFAULT 'on_success', sort_order INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(workflow_id, id),
+    FOREIGN KEY(workflow_id, source_node_id) REFERENCES workflow_nodes(workflow_id, id) ON DELETE CASCADE,
+    FOREIGN KEY(workflow_id, target_node_id) REFERENCES workflow_nodes(workflow_id, id) ON DELETE CASCADE)""")
+  db.exec("""CREATE TABLE IF NOT EXISTS workflow_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
+    trigger_source TEXT NOT NULL, status TEXT NOT NULL, started_at TEXT NOT NULL,
+    completed_at TEXT,
+    replayed_from_run_id INTEGER REFERENCES workflow_runs(id) ON DELETE SET NULL)""")
+  # Node IDs are a run snapshot: editing the live graph must not erase history.
+  db.exec("""CREATE TABLE IF NOT EXISTS workflow_node_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    workflow_run_id INTEGER NOT NULL REFERENCES workflow_runs(id) ON DELETE CASCADE,
+    node_id TEXT NOT NULL, status TEXT NOT NULL, exit_code INTEGER,
+    duration_ms INTEGER NOT NULL DEFAULT 0 CHECK(duration_ms >= 0),
+    stdout TEXT NOT NULL DEFAULT '', stderr TEXT NOT NULL DEFAULT '',
+    started_at TEXT, completed_at TEXT, UNIQUE(workflow_run_id, node_id))""")
+  db.exec("CREATE INDEX IF NOT EXISTS idx_workflow_nodes_order ON workflow_nodes(workflow_id, sort_order, id)")
+  db.exec("CREATE INDEX IF NOT EXISTS idx_workflow_nodes_job ON workflow_nodes(job_id)")
+  db.exec("CREATE INDEX IF NOT EXISTS idx_workflow_edges_order ON workflow_edges(workflow_id, sort_order, id)")
+  db.exec("CREATE INDEX IF NOT EXISTS idx_workflow_edges_source ON workflow_edges(workflow_id, source_node_id)")
+  db.exec("CREATE INDEX IF NOT EXISTS idx_workflow_edges_target ON workflow_edges(workflow_id, target_node_id)")
+  db.exec("CREATE INDEX IF NOT EXISTS idx_workflow_runs_recent ON workflow_runs(workflow_id, id DESC)")
+  db.exec("CREATE INDEX IF NOT EXISTS idx_workflow_runs_completed ON workflow_runs(completed_at)")
+  db.exec("CREATE INDEX IF NOT EXISTS idx_workflow_runs_replay ON workflow_runs(replayed_from_run_id)")
+  db.exec("CREATE INDEX IF NOT EXISTS idx_workflow_node_runs_order ON workflow_node_runs(workflow_run_id, id)")
+
+proc pruneWorkflowRuns(db: DbConn; asOf: string) =
+  # Prune whole completed histories; pending/running work must survive either cap.
+  db.exec("""DELETE FROM workflow_runs WHERE completed_at IS NOT NULL AND
+    completed_at < strftime('%Y-%m-%dT%H:%M:%S', ?, '-' || ? || ' days')""",
+    asOf, effectiveRetentionDays())
+  db.exec("""DELETE FROM workflow_runs WHERE completed_at IS NOT NULL AND id <= (
+    SELECT id FROM workflow_runs WHERE completed_at IS NOT NULL
+    ORDER BY id DESC LIMIT 1 OFFSET ?)""", effectiveRetentionRows())
+
 proc migrateSchema(db: DbConn) =
   db.exec("""
     CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -364,7 +421,7 @@ proc migrateSchema(db: DbConn) =
     )
   """)
   let version = db.value("SELECT COALESCE(MAX(version), 0) FROM schema_migrations").get.fromDb(int)
-  if version > 4:
+  if version > 5:
     raise newException(ValueError, "Database schema is newer than this application supports")
   if version < 1:
     initializeSchema(db)
@@ -398,6 +455,10 @@ proc migrateSchema(db: DbConn) =
     initializeOrganizationSchema(db)
     db.exec("INSERT INTO schema_migrations(version, name, applied_at) VALUES (4, ?, ?)",
       "Job tags, environment and encrypted secrets", timestamp())
+  if version < 5:
+    initializeWorkflowSchema(db)
+    db.exec("INSERT INTO schema_migrations(version, name, applied_at) VALUES (5, ?, ?)",
+      "Workflow DAGs and run history", timestamp())
 
 proc seedDemoData(db: DbConn) =
   let current = timestamp()
@@ -490,6 +551,7 @@ proc initDatabase*(path = ""; historyDays = 0; historyRows = 0) {.gcsafe.} =
         pruneLogs(db, "now")
         pruneRunRollups(db, "now")
         pruneNotificationDeliveries(db, "now")
+        pruneWorkflowRuns(db, "now")
     except:
       closeDatabase()
       raise
@@ -581,9 +643,12 @@ proc deployJobs*(jobs: openArray[Job]): string {.gcsafe.} =
 
 proc deleteJobData*(id: string): bool {.gcsafe.} =
   ## Delete the job, its runs, aggregates, and associated logs atomically.
+  ## A live workflow reference raises ValueError without changing any data.
   {.cast(gcsafe).}:
     let db = databaseConnection()
     db.transaction(TransactionMode.immediate):
+      if db.value("SELECT 1 FROM workflow_nodes WHERE job_id=? LIMIT 1", id).isSome:
+        raise newException(ValueError, "Remove this job from its workflows before deleting it.")
       db.exec("DELETE FROM jobs WHERE id = ?", id)
       result = db.changes() > 0
       if result:
@@ -1060,3 +1125,207 @@ proc updateConfiguredJob*(job: Job; hooks: seq[JobNotification]; organization: J
     db.transaction(TransactionMode.immediate):
       updateJobWithNotifications(job, hooks)
       replaceJobOrganization(job.id, organization)
+
+const WorkflowColumns = """id, name, description, schedule_kind, expression,
+  interval_seconds, state, schema_version, created_at, updated_at"""
+
+proc rowToWorkflow(row: ResultRow): Workflow =
+  let (id, name, description, scheduleKind, expression, intervalSeconds, state,
+      schemaVersion, createdAt, updatedAt) = row.unpack(
+      (string, string, string, string, string, int, string, int, string, string))
+  Workflow(id: id, name: name, description: description,
+    scheduleKind: parseEnum[WorkflowScheduleKind](scheduleKind), expression: expression,
+    intervalSeconds: intervalSeconds, state: parseEnum[JobState](state),
+    schemaVersion: schemaVersion, createdAt: createdAt, updatedAt: updatedAt)
+
+proc saveWorkflowNodes(db: DbConn; workflow: Workflow) =
+  for index, node in workflow.nodes:
+    let jobId = if node.kind == wnJob: some(node.jobId) else: none(string)
+    db.exec("""INSERT INTO workflow_nodes(workflow_id, id, label, node_kind,
+      job_id, command, working_directory, timeout_ms, delay_ms, pos_x, pos_y, sort_order)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""", workflow.id, node.id,
+      node.label, $node.kind, jobId, node.command, node.workingDirectory,
+      node.timeoutMs, node.delayMs, node.x, node.y, index)
+
+proc saveWorkflowEdges(db: DbConn; workflow: Workflow) =
+  for index, edge in workflow.edges:
+    db.exec("""INSERT INTO workflow_edges(workflow_id, id, source_node_id,
+      target_node_id, condition, sort_order) VALUES (?, ?, ?, ?, ?, ?)""",
+      workflow.id, edge.id, edge.sourceNodeId, edge.targetNodeId, $edge.condition, index)
+
+proc saveWorkflowGraph*(workflow: Workflow) {.gcsafe.} =
+  ## Insert or atomically replace a validated graph, resolving linked job IDs in
+  ## the same immediate transaction. Creation time is preserved on edits; supplied
+  ## timestamps are ignored. Historical node runs survive document replacement.
+  ## Invalid documents/references raise ValueError; failed writes raise SqliteError.
+  {.cast(gcsafe).}:
+    let db = databaseConnection()
+    db.transaction(TransactionMode.immediate):
+      var jobIds: seq[string]
+      for row in db.iterate("SELECT id FROM jobs"):
+        jobIds.add row[0].fromDb(string)
+      validateWorkflowReferences(workflow, jobIds)
+      let current = timestamp()
+      db.exec("""INSERT INTO workflows(id, name, description, schedule_kind,
+        expression, interval_seconds, state, schema_version, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET name=excluded.name, description=excluded.description,
+          schedule_kind=excluded.schedule_kind, expression=excluded.expression,
+          interval_seconds=excluded.interval_seconds, state=excluded.state,
+          schema_version=excluded.schema_version, updated_at=excluded.updated_at""",
+        workflow.id, workflow.name, workflow.description, $workflow.scheduleKind,
+        workflow.expression, workflow.intervalSeconds, $workflow.state,
+        workflow.schemaVersion, current, current)
+      db.exec("DELETE FROM workflow_edges WHERE workflow_id=?", workflow.id)
+      db.exec("DELETE FROM workflow_nodes WHERE workflow_id=?", workflow.id)
+      saveWorkflowNodes(db, workflow)
+      saveWorkflowEdges(db, workflow)
+
+proc loadWorkflowNodes(db: DbConn; workflowId: string): seq[WorkflowNode] =
+  for row in db.iterate("""SELECT id, label, node_kind, job_id, command,
+      working_directory, timeout_ms, delay_ms, pos_x, pos_y FROM workflow_nodes
+      WHERE workflow_id=? ORDER BY sort_order, id""", workflowId):
+    let (id, label, kind, jobId, command, workingDirectory, timeoutMs, delayMs, x, y) =
+      row.unpack((string, string, string, Option[string], string, string, int, int, float, float))
+    result.add WorkflowNode(id: id, label: label, kind: parseEnum[WorkflowNodeKind](kind),
+      jobId: jobId.get(""), command: command, workingDirectory: workingDirectory,
+      timeoutMs: timeoutMs, delayMs: delayMs, x: x, y: y)
+
+proc loadWorkflowEdges(db: DbConn; workflowId: string): seq[WorkflowEdge] =
+  for row in db.iterate("""SELECT id, source_node_id, target_node_id, condition
+      FROM workflow_edges WHERE workflow_id=? ORDER BY sort_order, id""", workflowId):
+    let (id, source, target, condition) = row.unpack((string, string, string, string))
+    result.add WorkflowEdge(id: id, sourceNodeId: source, targetNodeId: target,
+      condition: parseEnum[EdgeCondition](condition))
+
+proc getWorkflow*(id: string): Option[Workflow] {.gcsafe.} =
+  ## Load a full validated graph in a consistent read transaction; missing is None.
+  {.cast(gcsafe).}:
+    let db = databaseConnection()
+    db.transaction(TransactionMode.deferred):
+      let row = db.one("SELECT " & WorkflowColumns & " FROM workflows WHERE id=?", id)
+      if row.isSome:
+        var workflow = rowToWorkflow(row.get)
+        workflow.nodes = loadWorkflowNodes(db, id)
+        workflow.edges = loadWorkflowEdges(db, id)
+        validateWorkflow(workflow)
+        result = some(workflow)
+
+proc listWorkflows*(): seq[Workflow] {.gcsafe.} =
+  ## List headers in ID order, without node/edge payloads. Use getWorkflow for a graph.
+  {.cast(gcsafe).}:
+    for row in databaseConnection().iterate("SELECT " & WorkflowColumns & " FROM workflows ORDER BY id"):
+      result.add rowToWorkflow(row)
+
+proc deleteWorkflow*(id: string) {.gcsafe.} =
+  ## Idempotently delete the graph and cascade all workflow/node run history.
+  {.cast(gcsafe).}:
+    let db = databaseConnection()
+    db.transaction(TransactionMode.immediate):
+      db.exec("DELETE FROM workflows WHERE id=?", id)
+
+const WorkflowRunColumns = """id, workflow_id, trigger_source, status, started_at,
+  completed_at, replayed_from_run_id"""
+
+proc rowToWorkflowRun(row: ResultRow): WorkflowRun =
+  let (id, workflowId, triggerSource, status, startedAt, completedAt, replayedFromRunId) =
+    row.unpack((int, string, string, string, string, Option[string], Option[int]))
+  WorkflowRun(id: id, workflowId: workflowId, triggerSource: parseEnum[WorkflowTrigger](triggerSource),
+    status: parseEnum[WorkflowStatus](status), startedAt: startedAt,
+    completedAt: completedAt, replayedFromRunId: replayedFromRunId)
+
+proc getWorkflowRun*(id: int): Option[WorkflowRun] {.gcsafe.} =
+  ## Missing or pruned run IDs return None.
+  {.cast(gcsafe).}:
+    let row = databaseConnection().one("SELECT " & WorkflowRunColumns & " FROM workflow_runs WHERE id=?", id)
+    if row.isSome: result = some(rowToWorkflowRun(row.get))
+
+proc recentWorkflowRuns*(workflowId: string; limit = 25): seq[WorkflowRun] {.gcsafe.} =
+  ## Newest insertion IDs first; limit is clamped to 1..100, without node streams.
+  {.cast(gcsafe).}:
+    for row in databaseConnection().iterate("SELECT " & WorkflowRunColumns &
+        " FROM workflow_runs WHERE workflow_id=? ORDER BY id DESC LIMIT ?", workflowId, clamp(limit, 1, 100)):
+      result.add rowToWorkflowRun(row)
+
+proc validateWorkflowRunTimes(status: WorkflowStatus; startedAt, completedAt: Option[string]) =
+  for value in [startedAt, completedAt]:
+    if value.isSome: validateUtcInstant(value.get)
+  if (status in {wrPending, wrRunning}) == completedAt.isSome:
+    raise newException(ValueError, "Only settled workflow/node runs require a completion timestamp")
+  if status == wrRunning and startedAt.isNone:
+    raise newException(ValueError, "Running workflow nodes require a start timestamp")
+  if startedAt.isSome and completedAt.isSome and completedAt.get < startedAt.get:
+    raise newException(ValueError, "Workflow completion cannot precede its start")
+
+proc createWorkflowRun*(run: WorkflowRun): int {.gcsafe.} =
+  ## Atomically create an active run plus one pending row per current node.
+  ## An empty startedAt uses UTC now. Replay provenance must name a retained run
+  ## of this workflow. Returns the new ID; no commands or schedules are started.
+  {.cast(gcsafe).}:
+    if run.id != 0 or run.status notin {wrPending, wrRunning} or run.completedAt.isSome:
+      raise newException(ValueError, "New workflow runs must be pending/running without an ID or completion")
+    let startedAt = if run.startedAt.len == 0: timestamp() else: run.startedAt
+    validateUtcInstant(startedAt)
+    let db = databaseConnection()
+    db.transaction(TransactionMode.immediate):
+      if db.value("SELECT id FROM workflows WHERE id=?", run.workflowId).isNone:
+        raise newException(ValueError, "Unknown workflow: " & run.workflowId)
+      if run.replayedFromRunId.isSome:
+        if run.triggerSource != wtReplay or db.value("""SELECT id FROM workflow_runs
+            WHERE id=? AND workflow_id=?""", run.replayedFromRunId.get, run.workflowId).isNone:
+          raise newException(ValueError, "Replay source must be a retained run of the same workflow")
+      elif run.triggerSource == wtReplay:
+        raise newException(ValueError, "Replay requires a source workflow run")
+      db.exec("""INSERT INTO workflow_runs(workflow_id, trigger_source, status,
+        started_at, replayed_from_run_id) VALUES (?, ?, ?, ?, ?)""", run.workflowId,
+        $run.triggerSource, $run.status, startedAt, run.replayedFromRunId)
+      result = int(db.lastInsertRowId())
+      for row in db.iterate("SELECT id FROM workflow_nodes WHERE workflow_id=? ORDER BY sort_order, id", run.workflowId):
+        db.exec("INSERT INTO workflow_node_runs(workflow_run_id, node_id, status) VALUES (?, ?, 'pending')",
+          result, row[0].fromDb(string))
+      pruneWorkflowRuns(db, "now")
+
+proc updateWorkflowRun*(run: WorkflowRun) {.gcsafe.} =
+  ## Update only status/completion and prune complete histories atomically.
+  ## Supply the immutable identity/provenance/start fields from getWorkflowRun.
+  ## Persistence validates timestamps; the execution engine owns state transitions.
+  {.cast(gcsafe).}:
+    validateWorkflowRunTimes(run.status, some(run.startedAt), run.completedAt)
+    let db = databaseConnection()
+    db.transaction(TransactionMode.immediate):
+      let original = getWorkflowRun(run.id)
+      if original.isNone or original.get.workflowId != run.workflowId or
+          original.get.startedAt != run.startedAt or original.get.triggerSource != run.triggerSource or
+          original.get.replayedFromRunId != run.replayedFromRunId:
+        raise newException(ValueError, "Workflow run identity/provenance cannot be changed")
+      db.exec("UPDATE workflow_runs SET status=?, completed_at=? WHERE id=?",
+        $run.status, run.completedAt, run.id)
+      pruneWorkflowRuns(db, "now")
+
+proc workflowNodeRuns*(runId: int): seq[WorkflowNodeRun] {.gcsafe.} =
+  ## Load all node outcomes/streams in snapshot order; missing/pruned run is empty.
+  {.cast(gcsafe).}:
+    for row in databaseConnection().iterate("""SELECT id, workflow_run_id, node_id,
+        status, exit_code, duration_ms, stdout, stderr, started_at, completed_at
+        FROM workflow_node_runs WHERE workflow_run_id=? ORDER BY id""", runId):
+      let (id, workflowRunId, nodeId, status, exitCode, durationMs, stdout, stderr, startedAt, completedAt) =
+        row.unpack((int, int, string, string, Option[int], int, string, string, Option[string], Option[string]))
+      result.add WorkflowNodeRun(id: id, workflowRunId: workflowRunId, nodeId: nodeId,
+        status: parseEnum[WorkflowStatus](status), exitCode: exitCode, durationMs: durationMs,
+        stdout: stdout, stderr: stderr, startedAt: startedAt, completedAt: completedAt)
+
+proc updateWorkflowNodeRun*(run: WorkflowNodeRun) {.gcsafe.} =
+  ## Update an initialized snapshot node; IDs and run membership are immutable.
+  ## Callers must redact secrets before saving the bounded 16 KiB streams.
+  {.cast(gcsafe).}:
+    validateWorkflowRunTimes(run.status, run.startedAt, run.completedAt)
+    if run.durationMs < 0 or run.stdout.len > MaxCapturedOutput or run.stderr.len > MaxCapturedOutput:
+      raise newException(ValueError, "Workflow node duration/streams exceed supported bounds")
+    let db = databaseConnection()
+    db.exec("""UPDATE workflow_node_runs SET status=?, exit_code=?, duration_ms=?,
+      stdout=?, stderr=?, started_at=?, completed_at=?
+      WHERE id=? AND workflow_run_id=? AND node_id=?""", $run.status, run.exitCode,
+      run.durationMs, run.stdout, run.stderr, run.startedAt, run.completedAt,
+      run.id, run.workflowRunId, run.nodeId)
+    if db.changes() == 0:
+      raise newException(ValueError, "Unknown workflow run node")

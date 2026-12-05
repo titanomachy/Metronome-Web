@@ -2,9 +2,11 @@
 ## Output drains and deadlines stay on the single async dispatcher.
 import std/[asyncdispatch, monotimes, options, os, osproc, streams, strtabs, times]
 import posix
+import models
+
+export models.MaxCapturedOutput
 
 const
-  MaxCapturedOutput* = 16 * 1024
   ProcessPollMs = 10
   TerminationGraceMs = 200
 

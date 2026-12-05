@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+### Roadmap Category 06 — Workflow domain, DAG validation, and persistence
+
+- Add typed workflow, node, conditional edge and run models with a strict JSON
+  v1 codec preserving document order, metadata and world geometry.
+- Validate DAGs using deterministic Kahn sorting, including disconnected cycles,
+  duplicate IDs, dangling/self-loop edges, node payloads, linked jobs, finite
+  coordinate bounds and graph size limits without I/O.
+- Add additive SQLite migration v5 for workflows, ordered nodes/edges and
+  workflow/node run history, indexed lookups, endpoint cascades, restricted job
+  references and replay provenance that survives source pruning. Referenced
+  job deletion returns HTTP 409 without detaching its runtime.
+- Save entire graphs and initialize run snapshots atomically; preserve creation
+  timestamps and historical node identities across edits. Persist typed outcomes,
+  optional exit codes, UTC timestamps and separate bounded streams.
+- Prune completed workflow histories as whole runs using existing age/row limits,
+  protect active work, and roll back failed migrations, saves and pruning.
+- Add unit/persistence regressions to `nimble test`, update migration fixtures,
+  document the APIs and add a finite offline example with a README animation
+  and reproducible Asciinema source. Execution and canvas UI remain later work.
+
 ### Roadmap Category 05 — Tags, bulk actions, scoped environment, and secrets
 
 - Add additive SQLite migration v4 for indexed tags, per-job environment values,
