@@ -10,10 +10,19 @@ import { promisify } from 'node:util';
 const execute = promisify(execFile);
 const telemetryPaths = ['/partials/server-status', '/partials/scheduler-runtime'];
 const failedPolls = new Set();
+const pathKey = (path) => {
+  const url = new URL(path, 'http://localhost');
+  const query = url.searchParams.toString();
+  return url.pathname + (query ? `?${query}` : '');
+};
 const paths = ['/', '/logs', '/jobs/tick', '/partials/logs', '/partials/logs?job=tick',
+  '/jobs/tick?page=2', '/partials/runs/33', '/partials/runs/8', '/api/jobs/tick/run-trends',
+  '/logs?job=tick&level=error&q=100%25_%20%2B&limit=50',
+  '/partials/logs?job=tick&level=error&q=100%25_%20%2B&limit=50&scope=global',
+  '/logs/export?job=tick&level=error&q=100%25_%20%2B&limit=50&format=jsonl',
   ...telemetryPaths];
 const pages = Object.fromEntries(await Promise.all(paths.map(async (path) =>
-  [path, (await execute('./build/tests/dashboard_fixture', [path])).stdout])));
+  [pathKey(path), (await execute('./build/tests/dashboard_fixture', [path])).stdout])));
 const scripts = Object.fromEntries(await Promise.all(Object.entries({
   '/app.js': 'public/app.js',
   '/htmx.min.js': 'node_modules/htmx.org/dist/htmx.min.js',
@@ -21,6 +30,7 @@ const scripts = Object.fromEntries(await Promise.all(Object.entries({
   '/browser-checks.js': 'tests/dashboard_browser_checks.js',
 }).map(async ([url, file]) => [url, await readFile(file)])));
 const server = createServer((request, response) => {
+  const route = pathKey(request.url);
   if (scripts[request.url]) {
     response.setHeader('Content-Type', 'text/javascript');
     response.end(scripts[request.url]);
@@ -35,14 +45,18 @@ const server = createServer((request, response) => {
   } else if (telemetryPaths.includes(request.url) && !failedPolls.has(request.url)) {
     failedPolls.add(request.url);
     response.writeHead(503).end();
+  } else if (request.url.startsWith('/api/jobs/') || request.url.startsWith('/logs/export')) {
+    response.setHeader('Content-Type', 'application/json');
+    response.end(pages[route]);
   } else if (request.url.startsWith('/partials/')) {
     response.setHeader('Content-Type', 'text/html');
-    response.end(pages[request.url]);
-  } else if (pages[request.url]) {
+    response.end(pages[route]);
+  } else if (pages[route]) {
     // Keep tests offline, with enough log height for a meaningful scroll check.
     response.setHeader('Content-Type', 'text/html');
-    response.end(pages[request.url].replace(/<link\b[^>]*>/g, '').replace('</head>',
-      '<style>.log-line{height:30px;margin:0}#system-load-chart{width:500px;height:200px}</style>' +
+    response.end(pages[route].replace(/<link\b[^>]*>/g, '').replace('</head>',
+      '<style>.log-line{height:30px;margin:0}#system-load-chart{width:500px;height:200px}' +
+      '#run-trends-chart{width:800px;height:420px}</style>' +
       '<script defer src="/browser-checks.js"></script></head>'));
   } else {
     response.writeHead(404).end();
@@ -51,7 +65,8 @@ const server = createServer((request, response) => {
 await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
 const profile = await mkdtemp(join(tmpdir(), 'metronome-dashboard-browser-'));
 try {
-  for (const path of ['/', '/logs', '/jobs/tick']) {
+  for (const path of ['/', '/logs', '/jobs/tick', '/jobs/tick?page=2',
+    '/logs?job=tick&level=error&q=100%25_%20%2B&limit=50']) {
     failedPolls.clear();
     const { stdout } = await execute(process.env.CHROMIUM || 'chromium', [
       '--headless', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage',

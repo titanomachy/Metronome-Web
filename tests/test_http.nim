@@ -1,9 +1,10 @@
 ## Handler integration tests use production middleware/routes and isolated storage.
 ## Compile/run: nimble c -r --out:build/tests/test_http tests/test_http.nim
-import std/[asyncdispatch, httpclient, json, nativesockets, net, os, osproc,
+import std/[asyncdispatch, httpclient, json, nativesockets, net, options, os, osproc,
   sequtils, strtabs, strutils, times, unittest, uri, xmltree]
 import pkg/htmlparser
 import posix
+import nim_sqlite
 import prologue
 import prologue/mocking
 
@@ -48,6 +49,54 @@ suite "Production HTTP routes and handlers":
     closeDatabase()
     if hadDb: putEnv("METRONOME_DB", previousDb)
     else: delEnv("METRONOME_DB")
+
+  test "history pagination, retained output and tool-agnostic trend JSON":
+    for index in 1..26:
+      addRun(Run(jobId: "ingest_logs", status: "failed", startedAt: timestamp(),
+        durationMs: 30, exitCode: some(9), attempt: 2, stdout: "out\n\n", stderr: "<err>\n"))
+    let detail = app.request(HttpGet, "/jobs/ingest_logs?page=2", session.cookie)
+    check detail.response.code == Http200
+    check detail.response.body.contains("Page 2 of 2")
+    let runId = recentRuns(1, "ingest_logs")[0].id
+    let output = app.request(HttpGet, "/partials/runs/" & $runId, session.cookie)
+    check output.response.code == Http200
+    check output.response.body.contains("out\n\n")
+    check output.response.body.contains("&lt;err&gt;")
+    for id in ["0", "invalid", "999999999999999999999999"]:
+      check app.request(HttpGet, "/partials/runs/" & id, session.cookie).response.code == Http404
+    let trends = app.request(HttpGet, "/api/jobs/ingest_logs/run-trends", session.cookie)
+    check trends.response.code == Http200
+    let payload = parseJson(trends.response.body)
+    check payload["retentionDays"].getInt == 90
+    check payload["rollups"].len == 1
+    check payload["rollups"][0]["failed"].getInt == 26
+    check payload["rollups"][0]["durationMsSum"].getInt == 780
+    check payload["recentRuns"].len == 26
+    check payload["recentRuns"][0]["time"].getStr.endsWith("Z")
+    check not trends.response.body.contains("stdout")
+    check app.request(HttpGet, "/api/jobs/missing/run-trends", session.cookie).response.code == Http404
+
+  test "log filter pages, polling and safe plain text or JSONL export":
+    addLog("tick", "error", "100%_ +\nquoted \"text\"")
+    addLog("atick", "error", "100%_ + other job")
+    addLog("tick", "info", "100%_ + other level")
+    let filters = "?job=tick&level=error&q=100%25_%20%2B&since=2000-01-01T00%3A00%3A00&limit=1"
+    for path in ["/logs", "/partials/logs", "/logs/export"]:
+      let response = app.request(HttpGet, path & filters, session.cookie)
+      check response.response.code == Http200
+      check response.response.body.contains("100%_ +")
+      check not response.response.body.contains("other job")
+      check not response.response.body.contains("other level")
+      check response.response.headers["cache-control"] == @["no-store"]
+    let exported = app.request(HttpGet, "/logs/export" & filters & "&format=jsonl", session.cookie)
+    check exported.response.headers["content-disposition"] == @["attachment; filename=\"metronome-logs.jsonl\""]
+    let lines = exported.response.body.strip().splitLines()
+    require lines.len == 1
+    check parseJson(lines[0])["message"].getStr == "100%_ +\nquoted \"text\""
+    for invalid in ["?level=bad", "?since=invalid", "?limit=-1", "?limit=999999999999999999999"]:
+      for path in ["/logs", "/partials/logs", "/logs/export"]:
+        check app.request(HttpGet, path & invalid, session.cookie).response.code == Http400
+    check app.request(HttpGet, "/logs/export?format=%0D%0AX-Evil%3Ayes", session.cookie).response.code == Http400
 
   test "pages and runtime log show the supported Metronome baseline":
     for path in ["/", "/jobs", "/new", "/jobs/tick", "/playground"]:
@@ -484,6 +533,28 @@ scheduler schedules:
     require ready
     let client = newHttpClient(timeout = 2000)
     try:
+      # Exercise the actual streaming transport over multiple 32 KiB writes,
+      # including exact length and an independent follow-up request.
+      let exportDb = openDatabase(dbFile)
+      exportDb.exec("PRAGMA busy_timeout = 5000")
+      for index in 1..90:
+        exportDb.exec("""INSERT INTO logs(job_id, level, message, created_at)
+          VALUES ('tick', 'error', ?, ?)""", "stream-probe " & repeat('x', 1024), timestamp())
+      exportDb.close()
+      let exportUrl = "http://127.0.0.1:" & $port & "/logs/export?level=error&q=stream-probe&limit=100&format=jsonl"
+      let exported = client.get(exportUrl)
+      check exported.code == Http200
+      check exported.headers["content-length"].parseInt == exported.body.len
+      check exported.body.strip().splitLines().len == 90
+      check exported.headers["cache-control"] == "no-store"
+      check exported.headers["x-content-type-options"] == "nosniff"
+      check exported.headers["content-disposition"] == "attachment; filename=\"metronome-logs.jsonl\""
+      let head = client.head(exportUrl)
+      check head.code == Http200
+      check head.body.len == 0
+      check head.headers["content-length"] == exported.headers["content-length"]
+      let empty = client.get(exportUrl & "&since=2999-01-01T00%3A00%3A00")
+      check empty.code == Http200 and empty.body.len == 0
       for font in ["inter", "jetbrains-mono", "material-symbols-outlined"]:
         let response = client.get("http://127.0.0.1:" & $port & "/fonts/" & font & ".woff2")
         check response.code == Http200

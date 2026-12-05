@@ -13,6 +13,8 @@ const
   DefaultDbPath = "metronome.db"
   HistoryRetentionDays* = 7 ## Maximum age of completed runs and log entries.
   MaxHistoryRows* = 10_000 ## Maximum retained rows in each history table.
+  RollupRetentionDays* = 90
+  RollupRetentionModifier = "-" & $RollupRetentionDays & " days"
 
 var
   managedDb {.threadvar.}: DbConn
@@ -121,6 +123,11 @@ proc pruneLogs(db: DbConn; asOf: string) =
     )
   """, effectiveRetentionRows())
 
+proc pruneRunRollups(db: DbConn; asOf: string) =
+  db.exec("""DELETE FROM run_rollups
+    WHERE bucket_hour < strftime('%Y-%m-%dT%H:00:00', ?, ?)
+  """, asOf, RollupRetentionModifier)
+
 proc pruneHistory*(asOf = "now") {.gcsafe.} =
   ## Apply the configured age and row limits to each history table.
   ## `asOf` is a UTC timestamp or SQLite's `now`.
@@ -131,6 +138,7 @@ proc pruneHistory*(asOf = "now") {.gcsafe.} =
     db.transaction(TransactionMode.immediate):
       pruneRuns(db, asOf)
       pruneLogs(db, asOf)
+      pruneRunRollups(db, asOf)
 
 proc initializeSchema(db: DbConn) =
   db.exec("""
@@ -249,6 +257,43 @@ proc initializeRunAggregates(db: DbConn) =
     CREATE INDEX IF NOT EXISTS idx_aggregates_failure ON run_aggregates(latest_failure)
   """)
 
+proc initializeRunRollups(db: DbConn) =
+  # This additive v2 extension uses table existence as its atomic marker, as
+  # run_aggregates does. Numeric v3 remains reserved for lifecycle hooks.
+  let firstMigration = db.value("""SELECT COUNT(*) FROM sqlite_master
+    WHERE type = 'table' AND name = 'run_rollups'""").get.fromDb(int) == 0
+  db.exec("""CREATE TABLE IF NOT EXISTS run_rollups (
+    job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+    bucket_hour TEXT NOT NULL,
+    total INTEGER NOT NULL, succeeded INTEGER NOT NULL, failed INTEGER NOT NULL,
+    timed_out INTEGER NOT NULL, cancelled INTEGER NOT NULL,
+    duration_ms_sum INTEGER NOT NULL, duration_ms_max INTEGER NOT NULL,
+    PRIMARY KEY (job_id, bucket_hour)
+  )""")
+  db.exec("CREATE INDEX IF NOT EXISTS idx_rollups_hour ON run_rollups(bucket_hour)")
+  if firstMigration:
+    db.exec("""INSERT INTO run_rollups
+      SELECT job_id, strftime('%Y-%m-%dT%H:00:00', completed_at), COUNT(*),
+        SUM(status = 'success'), SUM(status = 'failed'), SUM(status = 'timeout'),
+        SUM(status = 'cancelled'), SUM(duration_ms), MAX(duration_ms)
+      FROM runs WHERE job_id IN (SELECT id FROM jobs)
+        AND completed_at >= strftime('%Y-%m-%dT%H:00:00', 'now', ?)
+      GROUP BY job_id, strftime('%Y-%m-%dT%H:00:00', completed_at)
+    """, RollupRetentionModifier)
+  db.exec("""CREATE TRIGGER IF NOT EXISTS rollup_completed_run AFTER INSERT ON runs
+    BEGIN
+      INSERT INTO run_rollups VALUES (NEW.job_id,
+        strftime('%Y-%m-%dT%H:00:00', NEW.completed_at), 1,
+        NEW.status = 'success', NEW.status = 'failed', NEW.status = 'timeout',
+        NEW.status = 'cancelled', NEW.duration_ms, NEW.duration_ms)
+      ON CONFLICT(job_id, bucket_hour) DO UPDATE SET
+        total = total + 1, succeeded = succeeded + excluded.succeeded,
+        failed = failed + excluded.failed, timed_out = timed_out + excluded.timed_out,
+        cancelled = cancelled + excluded.cancelled,
+        duration_ms_sum = duration_ms_sum + excluded.duration_ms_sum,
+        duration_ms_max = MAX(duration_ms_max, excluded.duration_ms_max);
+    END""")
+
 proc migrateSchema(db: DbConn) =
   db.exec("""
     CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -283,6 +328,7 @@ proc migrateSchema(db: DbConn) =
           db.exec("ALTER TABLE " & tableName & " ADD COLUMN " & definition)
     db.exec("INSERT INTO schema_migrations(version, name, applied_at) VALUES (2, ?, ?)",
       "Execution resilience and stream capture", timestamp())
+  initializeRunRollups(db)
 
 proc seedDemoData(db: DbConn) =
   let current = timestamp()
@@ -373,6 +419,7 @@ proc initDatabase*(path = ""; historyDays = 0; historyRows = 0) {.gcsafe.} =
           seedDemoData(db)
         pruneRuns(db, "now")
         pruneLogs(db, "now")
+        pruneRunRollups(db, "now")
     except:
       closeDatabase()
       raise
@@ -515,6 +562,7 @@ proc addRun*(run: Run) {.gcsafe.} =
       """, run.jobId, run.startedAt, timestamp(), run.status, run.durationMs,
         run.message, run.exitCode, run.attempt, run.stdout, run.stderr)
       pruneRuns(db, "now")
+      pruneRunRollups(db, "now")
 
 proc addRun*(jobId, status, message: string; startedAt: string; durationMs: int) {.gcsafe.} =
   ## Compatibility writer for callers without structured execution output.
@@ -548,6 +596,48 @@ proc recentRuns*(limit = 10; jobId = ""): seq[Run] {.gcsafe.} =
     for row in rows:
       result.add rowToRun(row)
 
+proc getRun*(id: int): Option[Run] {.gcsafe.} =
+  ## Look up retained output. None means missing or already pruned.
+  {.cast(gcsafe).}:
+    let row = databaseConnection().one("""
+      SELECT id, job_id, started_at, completed_at, status, duration_ms, message,
+        exit_code, attempt, stdout, stderr FROM runs WHERE id = ?
+    """, id)
+    if row.isSome: result = some(rowToRun(row.get))
+
+proc recentRunsPage*(jobId: string; page = 1; pageSize = 25): RunPage {.gcsafe.} =
+  ## Newest insertion IDs first; clamp pages to retained history and sizes to
+  ## 1..100 before computing the offset. Pagination does not include raw output.
+  {.cast(gcsafe).}:
+    let db = databaseConnection()
+    result.total = db.value("SELECT COUNT(*) FROM runs WHERE job_id = ?", jobId).get.fromDb(int)
+    result.pageSize = clamp(pageSize, 1, 100)
+    result.page = clamp(page, 1, max(1, (result.total + result.pageSize - 1) div result.pageSize))
+    for row in db.iterate("""
+      SELECT id, job_id, started_at, completed_at, status, duration_ms, message,
+        exit_code, attempt, '', '' FROM runs WHERE job_id = ?
+      ORDER BY id DESC LIMIT ? OFFSET ?
+    """, jobId, result.pageSize, (result.page - 1) * result.pageSize):
+      result.items.add(rowToRun(row))
+
+proc jobRunRollups*(jobId: string; asOf = "now"): seq[RunRollup] {.gcsafe.} =
+  ## UTC completion-hour aggregates, oldest first, for the inclusive last 90
+  ## days through asOf. Each persisted attempt contributes once, independent
+  ## of raw run retention. Output is never parsed for metrics.
+  {.cast(gcsafe).}:
+    for row in databaseConnection().iterate("""SELECT bucket_hour, total,
+        succeeded, failed, timed_out, cancelled, duration_ms_sum, duration_ms_max
+      FROM run_rollups WHERE job_id = ?
+        AND bucket_hour >= strftime('%Y-%m-%dT%H:00:00', ?, ?)
+        AND bucket_hour <= strftime('%Y-%m-%dT%H:00:00', ?)
+      ORDER BY bucket_hour
+    """, jobId, asOf, RollupRetentionModifier, asOf):
+      let (hour, total, succeeded, failed, timedOut, cancelled, durationSum, durationMax) =
+        row.unpack((string, int, int, int, int, int, int, int))
+      result.add(RunRollup(bucketHour: hour, total: total, succeeded: succeeded,
+        failed: failed, timedOut: timedOut, cancelled: cancelled,
+        durationMsSum: durationSum, durationMsMax: durationMax))
+
 proc latestRuns*(): seq[Run] {.gcsafe.} =
   ## Return the most recent persisted execution for every job. Keeping this as
   ## one query avoids both an N+1 lookup and high-frequency jobs hiding older
@@ -567,25 +657,51 @@ proc latestRuns*(): seq[Run] {.gcsafe.} =
     """):
       result.add rowToRun(row)
 
-proc recentLogs*(limit = 12; jobId = ""): seq[LogEntry] {.gcsafe.} =
-  ## Read newest insertion IDs; an empty job ID includes global log entries.
+proc validateLogFilter*(filter: LogFilter) =
+  ## Reject invalid levels/dates rather than silently dropping a requested filter.
+  if filter.level notin ["", "debug", "info", "warn", "error"]:
+    raise newException(ValueError, "Log level must be debug, info, warn, or error")
+  if filter.since.len > 0:
+    try:
+      let instant = parse(filter.since, "yyyy-MM-dd'T'HH:mm:ss", utc())
+      if timestamp(instant) != filter.since:
+        raise newException(ValueError, "Invalid UTC timestamp")
+    except ValueError:
+      raise newException(ValueError, "Since must be a UTC timestamp: YYYY-MM-DDTHH:mm:ss")
+  if filter.limit notin 0..MaxHistoryRows:
+    raise newException(ValueError, "Log limit must be between 0 and " & $MaxHistoryRows)
+
+proc filteredLogs*(filter: LogFilter): seq[LogEntry] {.gcsafe.} =
+  ## Combine exact level/job, literal case-insensitive message text and inclusive
+  ## UTC since filters before limiting newest insertion IDs. Empty fields match
+  ## all entries (including global logs). Values are always bound parameters.
+  validateLogFilter(filter)
   {.cast(gcsafe).}:
     let db = databaseConnection()
-    let rows = if jobId.len == 0:
-      db.all("""
-        SELECT id, COALESCE(job_id, ''), level, message, created_at
-        FROM logs ORDER BY id DESC LIMIT ?
-      """, limit)
-    else:
-      db.all("""
-        SELECT id, COALESCE(job_id, ''), level, message, created_at
-        FROM logs WHERE job_id = ? ORDER BY id DESC LIMIT ?
-      """, jobId, limit)
+    var query = "SELECT id, COALESCE(job_id, ''), level, message, created_at FROM logs WHERE 1=1"
+    var params: seq[DbValue]
+    for (column, value) in [("job_id", filter.jobId), ("level", filter.level)]:
+      if value.len > 0:
+        query.add(" AND " & column & " = ?")
+        params.add(toDb(value))
+    if filter.q.len > 0:
+      query.add(" AND instr(lower(message), lower(?)) > 0")
+      params.add(toDb(filter.q))
+    if filter.since.len > 0:
+      query.add(" AND created_at >= ?")
+      params.add(toDb(filter.since))
+    query.add(" ORDER BY id DESC LIMIT ?")
+    params.add(toDb(filter.limit))
+    let rows = db.all(query, params)
     for row in rows:
       let (id, jobId, level, message, createdAt) =
         row.unpack((int, string, string, string, string))
       result.add LogEntry(id: id, jobId: jobId, level: level,
         message: message, createdAt: createdAt)
+
+proc recentLogs*(limit = 12; jobId = ""): seq[LogEntry] {.gcsafe.} =
+  ## Compatibility query with newest insertion IDs; empty job includes globals.
+  filteredLogs(LogFilter(jobId: jobId, limit: clamp(limit, 0, MaxHistoryRows)))
 
 proc addSystemLoadSample*(sample: SystemLoadSample) {.gcsafe.} =
   {.cast(gcsafe).}:

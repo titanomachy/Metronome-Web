@@ -390,10 +390,21 @@ proc logLine(entry: LogEntry): VNode =
       text level & ":"
     text " " & entry.message
 
-proc logEntries*(jobId = ""; polling = true): VNode =
+proc logFilterQuery*(filter: LogFilter): string =
+  ## Shared encoded query for polling and downloads; never interpolate raw text.
+  var params: seq[(string, string)]
+  for (key, value) in [("job", filter.jobId), ("level", filter.level),
+      ("q", filter.q), ("since", filter.since)]:
+    if value.len > 0: params.add((key, value))
+  if filter.limit != 12: params.add(("limit", $filter.limit))
+  if params.len > 0: "?" & encodeQuery(params) else: ""
+
+proc logEntries*(jobId = ""; polling = true; filter = LogFilter()): VNode =
   ## Pollable entries fragment. Its parent terminal viewport and command input
   ## must remain mounted so refreshes preserve scrolling, focus, and typed text.
-  let entries = recentLogs(12, jobId)
+  var selected = filter
+  if jobId.len > 0: selected.jobId = jobId
+  let entries = filteredLogs(selected)
   result = buildHtml(tdiv(class = "log-entries",
       id = if jobId.len > 0: "job-log-entries" else: "runtime-log-entries")):
     for i in countdown(entries.high, 0):
@@ -402,7 +413,8 @@ proc logEntries*(jobId = ""; polling = true): VNode =
       text "Listening for events..."
   if polling:
     discard result.setAttrs({
-      "hx-get": if jobId.len > 0: "/partials/logs?job=" & encodeUrl(jobId) else: "/partials/logs",
+      "hx-get": "/partials/logs" & logFilterQuery(selected) &
+        (if jobId.len == 0 and selected.jobId.len > 0: "&scope=global" else: ""),
       "hx-trigger": "every 4s",
       "hx-swap": "outerHTML"
     })
@@ -414,7 +426,12 @@ proc terminalResult*(output = ""): VNode =
   buildHtml(pre(id = "terminal-result", class = "terminal-result", `aria-live` = "polite")):
     text output
 
-proc logsPanel*(jobId = ""; polling = true; csrf = ""; terminalOutput = ""): VNode =
+proc logsPanel*(jobId = ""; polling = true; csrf = ""; terminalOutput = "";
+    filter = LogFilter()): VNode =
+  var selected = filter
+  if jobId.len > 0: selected.jobId = jobId
+  let exportQuery = logFilterQuery(selected)
+  let exportSeparator = if exportQuery.len > 0: "&" else: "?"
   result = buildHtml(section(class = "terminal-panel", id = if jobId.len > 0: "job-terminal" else: "runtime-logs")):
     tdiv(class = "terminal-header"):
       tdiv(class = "window-dots"):
@@ -422,12 +439,15 @@ proc logsPanel*(jobId = ""; polling = true; csrf = ""; terminalOutput = ""): VNo
         span(class = "window-yellow")
         span(class = "window-green")
       span(class = "eyebrow"):
-        text (if jobId.len > 0: "STDOUT / STDERR TERMINAL" else: "RUNTIME LOGS")
+        text (if jobId.len > 0: "JOB RUNTIME LOGS" else: "RUNTIME LOGS")
       tdiv(class = "terminal-tools"):
-        icon("settings_ethernet")
-        icon("download")
+        a(href = "/logs/export" & exportQuery & exportSeparator & "format=text", title = "Download filtered text logs"):
+          icon("download")
+          text "Text"
+        a(href = "/logs/export" & exportQuery & exportSeparator & "format=jsonl", title = "Download filtered JSONL logs"):
+          text "JSONL"
     tdiv(class = "terminal-content"):
-      logEntries(jobId, polling)
+      logEntries(jobId, polling, filter)
     if jobId.len == 0:
       terminalResult(terminalOutput)
       form(class = "terminal-command", `method` = "post", action = "/terminal",
@@ -521,9 +541,44 @@ proc dashboardPage*(csrf = ""; role = admin; user = ""): string =
   document("Scheduler Dashboard", "dashboard", dashboardContent(csrf),
     includeCharts = true, role = role, csrf = csrf, user = user)
 
-proc logsPage*(csrf = ""; role = admin; terminalOutput = ""; user = ""): string =
+proc logFilterForm(filter: LogFilter): VNode =
+  buildHtml(form(id = "log-filter-form", class = "panel log-filters",
+      `method` = "get", action = "/logs")):
+    label:
+      text "Level"
+      select(name = "level"):
+        for level in ["", "debug", "info", "warn", "error"]:
+          if level == filter.level:
+            option(value = level, selected = ""):
+              text (if level.len == 0: "All levels" else: level)
+          else:
+            option(value = level):
+              text (if level.len == 0: "All levels" else: level)
+    label:
+      text "Job"
+      input(name = "job", value = filter.jobId, placeholder = "All jobs", list = "log-jobs")
+    datalist(id = "log-jobs"):
+      for job in listJobs():
+        option(value = job.id)
+    label:
+      text "Message contains"
+      input(`type` = "search", name = "q", value = filter.q, placeholder = "Literal text")
+    label:
+      text "Since (UTC)"
+      input(name = "since", value = filter.since, placeholder = "YYYY-MM-DDTHH:mm:ss")
+    label:
+      text "Limit"
+      input(`type` = "number", name = "limit", value = $filter.limit, min = "0", max = $MaxHistoryRows)
+    button(`type` = "submit", class = "small-primary"):
+      text "Apply filters"
+    a(href = "/logs", class = "ghost-button"):
+      text "Reset"
+
+proc logsPage*(csrf = ""; role = admin; terminalOutput = ""; user = "";
+    filter = LogFilter()): string =
   let body = buildHtml(tdiv(class = "page-canvas logs-page")):
-    logsPanel(csrf = csrf, terminalOutput = terminalOutput)
+    logFilterForm(filter)
+    logsPanel(csrf = csrf, terminalOutput = terminalOutput, filter = filter)
   document("Runtime Logs", "logs", body, false, role = role, csrf = csrf, user = user)
 
 proc jobKindName(kind: JobKind): string =
@@ -898,7 +953,95 @@ proc metricCard(iconName, label, value, tone: string): VNode =
       strong:
         text value
 
-proc jobPage*(job: Job; csrf = ""; role = admin; user = ""): string =
+proc runOutput*(run: Run): VNode =
+  ## Expanded history row; Karax escapes untrusted output, while pre preserves
+  ## its whitespace. Legacy runs retain only their original message summary.
+  buildHtml(td(colspan = "7", class = "run-output")):
+    p:
+      text "Captured output (up to 16 KiB per stream)"
+    if run.stdout.len == 0 and run.stderr.len == 0:
+      p:
+        text "No separate streams captured. Summary: " & run.message
+    tdiv(class = "run-streams"):
+      section:
+        h4:
+          text "stdout"
+        pre(`data-run-stdout` = ""):
+          # A child element prevents HTML's pre parser dropping a leading LF.
+          span:
+            text run.stdout
+      section:
+        h4:
+          text "stderr"
+        pre(`data-run-stderr` = ""):
+          span:
+            text run.stderr
+
+proc runHistory(jobId: string; requestedPage: int): VNode =
+  let history = recentRunsPage(jobId, requestedPage)
+  let pageCount = max(1, (history.total + history.pageSize - 1) div history.pageSize)
+  buildHtml(section(class = "panel run-history", id = "run-history")):
+    tdiv(class = "panel-header"):
+      h3:
+        text "Run History"
+      span:
+        text $history.total & " retained attempts"
+    tdiv(class = "table-scroll"):
+      table(class = "job-table"):
+        thead:
+          tr:
+            for label in ["STARTED (UTC)", "COMPLETED (UTC)", "STATUS", "ATTEMPT", "EXIT CODE", "DURATION", "OUTPUT"]:
+              th:
+                text label
+        tbody:
+          for run in history.items:
+            tr:
+              td(class = "mono"):
+                text run.startedAt.replace("T", " ") & " UTC"
+              td(class = "mono"):
+                text run.completedAt.replace("T", " ") & " UTC"
+              td:
+                span(class = "status-pill run-status-" & run.status):
+                  text run.status
+              td:
+                text $run.attempt
+              td:
+                text (if run.exitCode.isSome: $run.exitCode.get else: "—")
+              td:
+                text formatDuration(run.durationMs.float)
+              td:
+                button(`type` = "button", class = "ghost-button",
+                    `hx-get` = "/partials/runs/" & $run.id,
+                    `hx-target` = "#run-output-" & $run.id, `hx-swap` = "innerHTML",
+                    `hx-trigger` = "click once", `aria-controls` = "run-output-" & $run.id):
+                  text "Inspect output"
+            tr(id = "run-output-" & $run.id)
+          if history.items.len == 0:
+            tr:
+              td(colspan = "7", class = "empty-state"):
+                text "No retained runs for this job."
+    tdiv(class = "inventory-pagination"):
+      span:
+        text "Page " & $history.page & " of " & $pageCount
+      tdiv:
+        if history.page > 1:
+          a(class = "inventory-page-link", href = "/jobs/" & jobId & "?page=" & $(history.page - 1) & "#run-history"):
+            text "Previous"
+        if history.page < pageCount:
+          a(class = "inventory-page-link", href = "/jobs/" & jobId & "?page=" & $(history.page + 1) & "#run-history"):
+            text "Next"
+
+proc runTrends(jobId: string): VNode =
+  buildHtml(section(class = "panel run-trends")):
+    tdiv(class = "panel-header"):
+      h3:
+        text "Execution trends (90 days, UTC)"
+    p(class = "run-chart-status", id = "run-trends-status", `aria-live` = "polite"):
+      text "Loading execution trends..."
+    tdiv(id = "run-trends-chart", class = "run-trends-chart",
+      `data-trends-url` = "/api/jobs/" & jobId & "/run-trends")
+
+proc jobPage*(job: Job; csrf = ""; role = admin; user = ""; runPage = 1): string =
   let totals = runTotals(job.id)
   let successRate = if totals.total == 0: 100.0 else: 100.0 * float(totals.total - totals.failed) / float(totals.total)
   let body = buildHtml(tdiv(class = "page-canvas detail-page")):
@@ -924,8 +1067,10 @@ proc jobPage*(job: Job; csrf = ""; role = admin; user = ""): string =
       metricCard("timer", "AVG. DURATION", formatDuration(totals.avgDuration), "")
       metricCard("error", "FAILURES", $totals.failed, "metric-red")
       metricCard("history", "TOTAL RUNS", $totals.total, "")
+    runTrends(job.id)
+    runHistory(job.id, runPage)
     logsPanel(job.id)
-  document(job.id, "jobs", body, false, role = role, csrf = csrf, user = user)
+  document(job.id, "jobs", body, false, includeCharts = true, role = role, csrf = csrf, user = user)
 
 proc notFoundPage*(message: string; role = admin; csrf = ""; user = ""): string =
   let body = buildHtml(tdiv(class = "page-canvas centered-state")):

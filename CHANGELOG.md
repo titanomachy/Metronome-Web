@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### Roadmap Category 03 — Run history, hourly trends, and filtered logs
+
+- Add paginated per-job Run History with UTC timestamps, attempt numbers, exit
+  codes, durations, outcome badges, and HTMX output expansion that preserves
+  stdout/stderr whitespace and escapes HTML.
+- Add hourly `run_rollups`, atomic insert-trigger updates, one-time legacy
+  backfill before raw pruning, 90-day retention, and job deletion cascades.
+  Table creation marks this additive v2 extension, preserving v3 for hooks.
+- Add `/api/jobs/{id}/run-trends` and ECharts hourly duration/outcome series
+  with recent attempt duration points. Metrics remain independent of output.
+- Add combined level/job/literal text/UTC since/limit filters to runtime logs,
+  preserve them while polling, and stream filtered Text or JSONL downloads with
+  fixed filenames, exact lengths, and no-cache headers.
+- Add persistence, UI, HTTP, socket, and Chromium regressions, generated API
+  documentation support, and a finite offline example with a README animation
+  and reproducible Asciinema source.
+
 ### Roadmap Category 02 — Execution resilience and structured output
 
 - Add validated `[runtime]` limits with defaults of 8 execution slots and 64

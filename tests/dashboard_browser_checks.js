@@ -11,6 +11,25 @@ document.addEventListener('DOMContentLoaded', async () => {
     throw new Error('Timed out waiting for polling/chart initialization');
   };
   try {
+    const filtered = location.pathname === '/logs' && location.search;
+    if (filtered) {
+      const entries = document.getElementById('runtime-log-entries');
+      const query = document.querySelector('#log-filter-form input[name=q]');
+      check(query.value === '100%_ +', 'Log filter text was not preserved');
+      check(entries.textContent.includes('Literal 100%_ + failure'), 'Filtered log missing');
+      check(!entries.textContent.includes('Not selected'), 'Other job leaked into filtered logs');
+      await until(() => document.getElementById('runtime-log-entries') !== entries);
+      const refreshed = document.getElementById('runtime-log-entries');
+      check(refreshed.textContent.includes('Literal 100%_ + failure'), 'Filter lost on polling');
+      check(!refreshed.textContent.includes('Not selected'), 'Polling lost job filter');
+      const link = [...document.querySelectorAll('a')].find((item) => item.textContent === 'JSONL');
+      const response = await fetch(link.href);
+      const rows = (await response.text()).trim().split('\n').map((line) => JSON.parse(line));
+      check(rows.length === 1 && rows[0].jobId === 'tick' && rows[0].level === 'error', 'Wrong exported logs');
+      check(rows[0].message === 'Literal 100%_ + failure', 'Literal export filter lost');
+      result.textContent = 'PASS';
+      return;
+    }
     const panel = document.querySelector('.terminal-panel');
     const viewport = panel.querySelector('.terminal-content');
     const input = panel.querySelector('#terminal-command-input');
@@ -70,6 +89,28 @@ document.addEventListener('DOMContentLoaded', async () => {
       check(options.xAxis[0].axisLabel.formatter(instant) === '03:04 UTC', 'Axis uses local timezone');
       check(options.xAxis[0].axisPointer.label.formatter({ value: instant }) ===
         '2030-01-02 03:04:05 UTC', 'Tooltip uses local timezone');
+    }
+    const trends = document.getElementById('run-trends-chart');
+    if (trends) {
+      const chart = window.echarts.getInstanceByDom(trends);
+      await until(() => chart.getOption().series?.length === 7);
+      const options = chart.getOption();
+      check(options.useUTC === true, 'Run trends must use UTC');
+      check(options.xAxis[0].axisLabel.formatter(Date.UTC(2030, 0, 2, 3, 4)) ===
+        '01-02 03:04 UTC', 'Run axis uses browser timezone');
+      check(options.series.find((series) => series.name === 'Failed').data[0][1] === 26,
+        'Rollup outcome count missing');
+      check(options.series.find((series) => series.name === 'Recent attempts').data.length === 27,
+        'Recent duration samples missing');
+      const button = document.querySelector('button[hx-get^="/partials/runs/"]');
+      button.click();
+      await until(() => document.querySelector('[data-run-stdout]'));
+      check(document.querySelector('[data-run-stdout]').textContent === '\n<output>\n\nlast\n',
+        'Expanded stdout lost whitespace or escaped content');
+      check(document.querySelector('[data-run-stderr]').textContent === '\nproblem\n', 'Expanded stderr missing');
+      const pageTwo = new URLSearchParams(location.search).get('page') === '2';
+      check(document.querySelectorAll('button[hx-get^="/partials/runs/"]').length === (pageTwo ? 2 : 25),
+        'History pagination did not bound rows');
     }
     result.textContent = 'PASS';
   } catch (error) {

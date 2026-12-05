@@ -1,0 +1,10 @@
+{"version":3,"term":{"cols":80,"rows":12},"timestamp":1796436720,"command":"printf '\\033[?25l'; exec /tmp/metronome-web-run-history-demo","title":"Metronome Web: run history and filtered logs"}
+[0.002, "o", "\u001b[?25l"]
+[0.005, "o", "Metronome Web: run history and filtered logs (in-memory database)\r\n"]
+[0.402, "o", "  History: 3 retained attempts; page 2 of 2 contains attempt 3.\r\n"]
+[0.400, "o", "  Inspector: stdout = \"hello\\x0A\\x0A\"; exit code = 0.\r\n"]
+[0.402, "o", "  Hourly trends: 5 attempts, 3 succeeded, 2 failed; retained for 90 days.\r\n"]
+[0.399, "o", "  Duration: hourly average 30ms; maximum 50ms; no output parsing.\r\n"]
+[0.401, "o", "  Filters: job + error + literal text -> Literal 100%_ + failure\r\n"]
+[0.400, "o", "  Browser: inspect /jobs/{id}; download Text or JSONL from /logs.\r\n"]
+[0.401, "x", "0"]

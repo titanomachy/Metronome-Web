@@ -231,6 +231,80 @@
     }
   };
 
+  const runTrendsOptions = (payload) => {
+    const rollups = payload.rollups || [];
+    const points = (field) => rollups.map((row) => [Date.parse(row.time), row[field]]);
+    const outcomes = [
+      ['Succeeded', 'succeeded', '#00ff9d'], ['Failed', 'failed', '#ff657a'],
+      ['Timed out', 'timedOut', '#ffcc00'], ['Cancelled', 'cancelled', '#8b9eb0'],
+    ].map(([name, field, color]) => ({
+      name, type: 'bar', stack: 'outcomes', data: points(field),
+      itemStyle: { color }, xAxisIndex: 1, yAxisIndex: 1,
+    }));
+    return {
+      useUTC: true,
+      backgroundColor: 'transparent',
+      textStyle: { color: '#8b9eb0' },
+      legend: { textStyle: { color: '#dce4e4' } },
+      tooltip: {
+        trigger: 'axis',
+        axisPointer: { type: 'line' },
+        valueFormatter: (value) => Number(value).toLocaleString('en-GB', { maximumFractionDigits: 1 }),
+      },
+      grid: [
+        { left: 70, right: 25, top: 65, height: '32%' },
+        { left: 70, right: 25, top: '62%', height: '25%' },
+      ],
+      xAxis: [0, 1].map((gridIndex) => ({
+        type: 'time', gridIndex,
+        axisLabel: { formatter: (value) => `${new Date(value).toISOString().slice(5, 16).replace('T', ' ')} UTC` },
+        axisPointer: { label: {
+          formatter: ({ value }) => `${new Date(value).toISOString().slice(0, 19).replace('T', ' ')} UTC`,
+        } },
+      })),
+      yAxis: [
+        { type: 'value', name: 'Duration (ms)', min: 0 },
+        { type: 'value', name: 'Attempts / hour', minInterval: 1, gridIndex: 1, min: 0 },
+      ],
+      series: [
+        { name: 'Hourly average', type: 'line', showSymbol: true, itemStyle: { color: '#00dce5' },
+          data: rollups.map((row) => [Date.parse(row.time), row.total ? row.durationMsSum / row.total : 0]) },
+        { name: 'Hourly max', type: 'line', itemStyle: { color: '#ffcc00' }, data: points('durationMsMax') },
+        { name: 'Recent attempts', type: 'scatter', itemStyle: { color: '#dce4e4' }, symbolSize: 5,
+          data: (payload.recentRuns || []).map((run) => [Date.parse(run.time), run.durationMs]) },
+        ...outcomes,
+      ],
+    };
+  };
+
+  const initializeRunTrendsChart = async () => {
+    const element = document.getElementById('run-trends-chart');
+    if (!element || element.dataset.chartReady) return;
+    const status = document.getElementById('run-trends-status');
+    if (!window.echarts) {
+      status.textContent = 'Chart library unavailable';
+      return;
+    }
+    element.dataset.chartReady = 'true';
+    const chart = window.echarts.init(element, null, { renderer: 'canvas' });
+    const observer = new ResizeObserver(() => chart.resize());
+    observer.observe(element);
+    try {
+      const response = await fetch(element.dataset.trendsUrl, {
+        headers: { Accept: 'application/json' }, cache: 'no-store',
+      });
+      if (!response.ok) throw new Error(`Execution trends request failed (${response.status})`);
+      const payload = await response.json();
+      chart.setOption(runTrendsOptions(payload), true);
+      status.textContent = payload.rollups.length
+        ? 'Hourly completion counts and durations · latest 100 retained attempts'
+        : 'No executions in the last 90 days';
+    } catch (error) {
+      status.textContent = 'Execution trends temporarily unavailable';
+      console.error(error);
+    }
+  };
+
   const refreshFormUi = () => {
     const form = document.querySelector('#job-form');
     if (form) {
@@ -335,6 +409,7 @@
     });
 
     initializeSystemLoadChart();
+    initializeRunTrendsChart();
   };
 
   window.setInterval(() => {

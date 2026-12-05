@@ -1,4 +1,4 @@
-import std/[os, sequtils, strtabs, strutils, tables, unittest, uri, xmltree]
+import std/[options, os, sequtils, strtabs, strutils, tables, unittest, uri, xmltree]
 import pkg/htmlparser
 import karax/vdom
 
@@ -20,6 +20,37 @@ suite "Metronome dashboard UI":
 
   teardown:
     removeTestDatabase()
+
+  test "run history pages and output inspection escape text and preserve newlines":
+    for index in 1..27:
+      addRun(Run(jobId: "ingest_logs", status: "failed", startedAt: timestamp(),
+        durationMs: 42, attempt: 2, exitCode: some(7),
+        stdout: "\n<script>alert(1)</script>\n\nend\n", stderr: "\nproblem\n"))
+    let html = jobPage(getJob("ingest_logs"), runPage = 2)
+    let page = parseHtml(html)
+    check page.innerText.contains("Run History")
+    check page.innerText.contains("Page 2 of 2")
+    check page.innerText.contains("UTC")
+    check page.findAll("button").countIt(it.attr("hx-get").startsWith("/partials/runs/")) == 2
+    check html.contains("/api/jobs/ingest_logs/run-trends")
+    check html.contains("/echarts.min.js")
+    let output = $runOutput(recentRuns(1, "ingest_logs")[0])
+    check not output.contains("<script>")
+    let pres = parseHtml(output).findAll("pre")
+    check pres[0].innerText == "\n<script>alert(1)</script>\n\nend\n"
+    check pres[1].innerText == "\nproblem\n"
+
+  test "log filters survive polling and export links":
+    let filter = LogFilter(level: "error", jobId: "tick", q: "100%_ +", since: "2026-01-01T00:00:00", limit: 50)
+    let html = parseHtml(logsPage(filter = filter))
+    check html.findAll("form").anyIt(it.attr("id") == "log-filter-form")
+    let polling = html.findAll("div").filterIt(it.attr("id") == "runtime-log-entries")
+    require polling.len == 1
+    let params = newStringTable()
+    for (key, value) in decodeQuery(parseUri(polling[0].attr("hx-get")).query): params[key] = value
+    check params["level"] == "error" and params["job"] == "tick"
+    check params["q"] == "100%_ +" and params["limit"] == "50"
+    check html.findAll("a").countIt(it.attr("href").startsWith("/logs/export?")) == 2
 
   test "resilience controls preserve numeric input and show configured detail":
     var job = getJob("tick")

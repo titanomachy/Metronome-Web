@@ -1,7 +1,9 @@
 ## Offline fixtures for browser polling/UTC checks; never starts the scheduler.
-import std/os
-import karax/vdom
-import ../src/[database, ui]
+import std/[options, os]
+import prologue
+import prologue/mocking
+import ../src/[database, metronome_web, models]
+import http_helpers
 
 proc main() =
   putEnv("METRONOME_DB", ":memory:")
@@ -9,18 +11,16 @@ proc main() =
   defer: closeDatabase()
   for index in 1 .. 12:
     addLog("tick", "info", "Polling entry " & $index)
+  for index in 1..26:
+    addRun(Run(jobId: "tick", status: "failed", startedAt: timestamp(),
+      durationMs: index * 10, exitCode: some(7), attempt: 2,
+      stdout: "\n<output>\n\nlast\n", stderr: "\nproblem\n"))
+  addLog("tick", "error", "Literal 100%_ + failure")
+  addLog("atick", "error", "Not selected")
 
   let path = if paramCount() > 0: paramStr(1) else: "/"
-  case path
-  of "/partials/logs": stdout.write($logEntries())
-  of "/partials/logs?job=tick": stdout.write($logEntries("tick"))
-  of "/partials/server-status":
-    let identity = serverIdentity()
-    identity.setAttr("hx-swap-oob", "outerHTML")
-    stdout.write($globalFooter() & $identity)
-  of "/partials/scheduler-runtime": stdout.write($schedulerRuntimeCard())
-  of "/logs": stdout.write(logsPage())
-  of "/jobs/tick": stdout.write(jobPage(getJob("tick")))
-  else: stdout.write(dashboardPage())
+  let app = newDashboardApp(installShutdownHook = false)
+  app.middlewares.insert(mockingMiddleware(), 0)
+  stdout.write(app.request(HttpGet, path).response.body)
 
 main()

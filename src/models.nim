@@ -69,6 +69,19 @@ type
     message*: string
     createdAt*: string
 
+  RunPage* = object
+    items*: seq[Run]
+    total*, page*, pageSize*: int
+
+  RunRollup* = object
+    bucketHour*: string ## UTC completion hour, without a suffix.
+    total*, succeeded*, failed*, timedOut*, cancelled*: int
+    durationMsSum*, durationMsMax*: int
+
+  LogFilter* = object
+    level*, jobId*, q*, since*: string
+    limit*: int = 12
+
   SystemLoadSample* = object
     sampledAt*: string
     oneMinute*: float

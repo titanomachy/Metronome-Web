@@ -29,8 +29,99 @@ proc queryParam(ctx: Context; name: string; fallback = ""): string =
 proc home(ctx: Context) {.async, gcsafe.} =
   resp htmlResponse(dashboardPage(ctx.csrfToken(), ctx.requestRole(), ctx.requestUser()))
 
+proc logFilterFromQuery(ctx: Context): LogFilter =
+  result = LogFilter(level: ctx.queryParam("level"), jobId: ctx.queryParam("job"),
+    q: ctx.queryParam("q"), since: ctx.queryParam("since"))
+  let rawLimit = ctx.queryParam("limit", "12")
+  try:
+    result.limit = rawLimit.parseInt()
+  except ValueError:
+    raise newException(ValueError, "Log limit must be a whole number")
+  validateLogFilter(result)
+
 proc logsOverview(ctx: Context) {.async, gcsafe.} =
-  resp htmlResponse(logsPage(ctx.csrfToken(), ctx.requestRole(), user = ctx.requestUser()))
+  try:
+    resp htmlResponse(logsPage(ctx.csrfToken(), ctx.requestRole(),
+      user = ctx.requestUser(), filter = ctx.logFilterFromQuery()))
+  except ValueError as exc:
+    resp plainTextResponse(exc.msg, Http400)
+
+proc exportLogLine(entry: LogEntry; format: string): string =
+  if format == "jsonl":
+    $(%* {"id": entry.id, "jobId": entry.jobId, "level": entry.level,
+      "time": entry.createdAt & "Z", "message": entry.message}) & "\n"
+  else:
+    entry.createdAt & "Z  " & entry.level & "  " & entry.jobId & "  " & entry.message & "\n"
+
+proc streamLogExport(ctx: Context; entries: seq[LogEntry]; format: string) {.async.} =
+  # Take a bounded snapshot before awaiting writes. Never keep a SQLite
+  # statement/transaction open across dispatcher turns or slow clients.
+  var chunks: seq[string]
+  var chunk = ""
+  var contentLength = 0
+  for entry in entries:
+    chunk.add(exportLogLine(entry, format))
+    if chunk.len >= 32_768:
+      contentLength += chunk.len
+      chunks.add(chunk)
+      chunk = ""
+  if chunk.len > 0:
+    contentLength += chunk.len
+    chunks.add(chunk)
+  let extension = if format == "jsonl": "jsonl" else: "txt"
+  ctx.response.setHeader("Content-Type", if format == "jsonl":
+    "application/x-ndjson; charset=UTF-8" else: "text/plain; charset=UTF-8")
+  ctx.response.setHeader("Content-Disposition", "attachment; filename=\"metronome-logs." & extension & "\"")
+  ctx.response.setHeader("Content-Length", $contentLength)
+  ctx.response.setHeader("Cache-Control", "no-store")
+  ctx.response.setHeader("Referrer-Policy", "same-origin")
+  ctx.response.setHeader("X-Content-Type-Options", "nosniff")
+  if ctx.handled:
+    # Prologue's mocking middleware suppresses sockets for handler tests.
+    if ctx.request.reqMethod != HttpHead:
+      ctx.response.body = chunks.join("")
+    return
+  ctx.handled = true
+  await ctx.respond()
+  if ctx.request.reqMethod != HttpHead:
+    for part in chunks:
+      await ctx.send(part)
+
+proc logsExport(ctx: Context) {.async, gcsafe.} =
+  let format = ctx.queryParam("format", "text")
+  if format notin ["text", "jsonl"]:
+    resp plainTextResponse("Log format must be text or jsonl", Http400)
+    return
+  try:
+    let entries = filteredLogs(ctx.logFilterFromQuery())
+    await streamLogExport(ctx, entries, format)
+  except ValueError as exc:
+    resp plainTextResponse(exc.msg, Http400)
+
+proc runTrendsApi(ctx: Context) {.async, gcsafe.} =
+  let jobId = ctx.getPathParams("id")
+  if not jobExists(jobId):
+    resp jsonResponse(%* {"error": "Unknown job"}, Http404)
+    return
+  var rollups = newJArray()
+  var runs = newJArray()
+  for rollup in jobRunRollups(jobId):
+    rollups.add(%* {"time": rollup.bucketHour & "Z", "total": rollup.total,
+      "succeeded": rollup.succeeded, "failed": rollup.failed,
+      "timedOut": rollup.timedOut, "cancelled": rollup.cancelled,
+      "durationMsSum": rollup.durationMsSum, "durationMsMax": rollup.durationMsMax})
+  for run in recentRunsPage(jobId, pageSize = 100).items:
+    runs.add(%* {"id": run.id, "time": run.completedAt & "Z",
+      "durationMs": run.durationMs, "status": run.status, "attempt": run.attempt})
+  resp jsonResponse(%* {"retentionDays": RollupRetentionDays,
+    "rollups": rollups, "recentRuns": runs})
+
+proc runOutputPartial(ctx: Context) {.async, gcsafe.} =
+  let run = getRun(ctx.getPathParams("id").parseIntOr())
+  if run.isNone:
+    resp plainTextResponse("Run not found or no longer retained", Http404)
+  else:
+    resp htmlResponse($runOutput(run.get))
 
 proc systemLoadApi(ctx: Context) {.async, gcsafe.} =
   let history = recentSystemLoad(6)
@@ -69,7 +160,8 @@ proc jobDetail(ctx: Context) {.async, gcsafe.} =
     resp htmlResponse(notFoundPage("No job named '" & id & "' is registered.",
       ctx.requestRole(), ctx.csrfToken(), ctx.requestUser()), Http404)
   else:
-    resp htmlResponse(jobPage(getJob(id), ctx.csrfToken(), ctx.requestRole(), ctx.requestUser()))
+    resp htmlResponse(jobPage(getJob(id), ctx.csrfToken(), ctx.requestRole(), ctx.requestUser(),
+      runPage = ctx.queryParam("page", "1").parseIntOr(1)))
 
 proc newJob(ctx: Context) {.async, gcsafe.} =
   resp htmlResponse(newJobPage(csrf = ctx.csrfToken(), user = ctx.requestUser()))
@@ -245,7 +337,15 @@ proc activityPartial(ctx: Context) {.async, gcsafe.} =
   resp htmlResponse($activityRows(ctx.queryParam("q", "").strip()))
 
 proc logsPartial(ctx: Context) {.async, gcsafe.} =
-  resp htmlResponse($logEntries(ctx.queryParam("job", "")))
+  try:
+    let filter = ctx.logFilterFromQuery()
+    # An explicit global scope keeps the filtered /logs viewport's stable ID.
+    if ctx.queryParam("scope") == "global":
+      resp htmlResponse($logEntries(filter = filter))
+    else:
+      resp htmlResponse($logEntries(filter.jobId, filter = filter))
+  except ValueError as exc:
+    resp plainTextResponse(exc.msg, Http400)
 
 proc serverStatusPartial(ctx: Context) {.async, gcsafe.} =
   let identity = serverIdentity()
@@ -572,7 +672,9 @@ proc newDashboardApp*(cfg: AppConfig; installShutdownHook = true): Prologue =
   app.addRoute("/new", newJob, HttpGet, middlewares = [requireRole(admin)])
   app.addRoute("/jobs", jobsOverview, HttpGet)
   app.addRoute("/logs", logsOverview, HttpGet)
+  app.addRoute("/logs/export", logsExport, HttpGet)
   app.addRoute("/api/system-load", systemLoadApi, HttpGet)
+  app.addRoute("/api/jobs/{id}/run-trends", runTrendsApi, HttpGet)
   app.addRoute("/jobs", createJob, HttpPost, middlewares = [requireRole(admin)])
   app.addRoute("/jobs/{id}/edit", editJob, HttpGet, middlewares = [requireRole(admin)])
   app.addRoute("/jobs/{id}", jobDetail, HttpGet)
@@ -580,6 +682,7 @@ proc newDashboardApp*(cfg: AppConfig; installShutdownHook = true): Prologue =
   app.addRoute("/jobs/{id}/action", jobAction, HttpPost, middlewares = [requireRole(operator)])
   app.addRoute("/partials/activity", activityPartial, HttpGet)
   app.addRoute("/partials/logs", logsPartial, HttpGet)
+  app.addRoute("/partials/runs/{id}", runOutputPartial, HttpGet)
   app.addRoute("/partials/server-status", serverStatusPartial, HttpGet)
   app.addRoute("/partials/scheduler-runtime", schedulerRuntimePartial, HttpGet)
   app.addRoute("/partials/job-preview", previewPartial, HttpGet)

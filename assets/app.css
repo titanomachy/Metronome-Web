@@ -425,6 +425,19 @@
   .visualizer-card p { @apply mt-1 font-mono text-sm text-muted; }
   .deploy-all { @apply mt-auto w-full py-4 text-base; }
 
+  .log-filters { @apply flex flex-wrap items-end gap-4 p-5; }
+  .log-filters label { @apply flex min-w-32 flex-1 flex-col gap-2 text-xs text-muted; }
+  .log-filters input, .log-filters select { @apply min-h-10 rounded border border-border bg-terminal px-3 text-sm text-white; }
+  .run-output { @apply bg-terminal p-5; }
+  .run-output > p, .run-chart-status { @apply px-5 text-xs text-muted; }
+  .run-streams { @apply grid grid-cols-1 gap-4 lg:grid-cols-2; }
+  .run-streams h4 { @apply mb-2 font-mono text-xs text-cyan; }
+  .run-streams pre { @apply max-h-80 overflow-auto whitespace-pre-wrap break-words rounded border border-border p-3 font-mono text-xs text-white; }
+  .run-trends-chart { @apply h-[420px] w-full; }
+  .run-status-success { @apply text-green; }
+  .run-status-failed, .run-status-timeout { @apply text-red; }
+  .run-status-cancelled, .run-status-paused { @apply text-muted; }
+
   .visually-hidden {
     position: absolute;
     clip-path: inset(50%);

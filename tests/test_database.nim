@@ -20,6 +20,84 @@ suite "Metronome dashboard persistence":
   teardown:
     removeTestDatabase()
 
+  test "run pages are bounded, scoped and newest first with optional lookup":
+    for index in 1..5:
+      addRun(Run(jobId: "ingest_logs", status: "failed", startedAt: timestamp(),
+        durationMs: index, attempt: index, exitCode: some(7), stdout: "one\n\n", stderr: "err\n"))
+    let page = recentRunsPage("ingest_logs", page = 2, pageSize = 2)
+    check page.total == 5
+    check page.page == 2
+    check page.items.mapIt(it.attempt) == @[3, 2]
+    check getRun(page.items[0].id).get.stdout == "one\n\n"
+    check getRun(-1).isNone
+    check recentRunsPage("ingest_logs", page = high(int), pageSize = 2).page == 3
+    check recentRunsPage("missing").items.len == 0
+
+  test "hourly rollups retain outcomes and durations after raw history is pruned":
+    let db = openDatabase(TestDb)
+    defer: db.close()
+    db.exec("DELETE FROM runs")
+    db.exec("DELETE FROM run_rollups")
+    for (status, duration) in [("success", 10), ("failed", 20), ("timeout", 30), ("cancelled", 0)]:
+      db.exec("""INSERT INTO runs(job_id, started_at, completed_at, status, duration_ms)
+        VALUES ('tick', '2030-01-02T03:04:05', '2030-01-02T04:05:06', ?, ?)""", status, duration)
+    pruneHistory("2030-01-12T04:05:06")
+    check recentRuns(10, "tick").len == 0
+    let rollups = jobRunRollups("tick", asOf = "2030-01-12T04:05:06")
+    require rollups.len == 1
+    check rollups[0].bucketHour == "2030-01-02T04:00:00"
+    check rollups[0].total == 4
+    check rollups[0].succeeded == 1 and rollups[0].failed == 1
+    check rollups[0].timedOut == 1 and rollups[0].cancelled == 1
+    check rollups[0].durationMsSum == 60 and rollups[0].durationMsMax == 30
+    initDatabase()
+    check jobRunRollups("tick", asOf = "2030-01-12T04:05:06")[0].total == 4
+    check deleteJobData("tick")
+    check jobRunRollups("tick", asOf = "2030-01-12T04:05:06").len == 0
+
+  test "rollup migration backfills once before raw pruning and rolls back atomically":
+    let db = openDatabase(TestDb)
+    defer: db.close()
+    db.exec("DROP TRIGGER rollup_completed_run")
+    db.exec("DROP TABLE run_rollups")
+    db.exec("""CREATE TRIGGER reject_rollup_prune BEFORE DELETE ON runs
+      BEGIN SELECT RAISE(ABORT, 'prune rejected'); END""")
+    db.exec("""INSERT INTO runs(job_id, started_at, completed_at, status, duration_ms)
+      VALUES ('tick', strftime('%Y-%m-%dT%H:%M:%S', 'now', '-10 days'),
+      strftime('%Y-%m-%dT%H:%M:%S', 'now', '-10 days'), 'success', 12)""")
+    expect SqliteError: initDatabase()
+    check db.value("SELECT COUNT(*) FROM sqlite_master WHERE name = 'run_rollups'").get.fromDb(int) == 0
+    db.exec("DROP TRIGGER reject_rollup_prune")
+    initDatabase()
+    check recentRuns(10, "tick").len == 1
+    check jobRunRollups("tick").mapIt(it.total).foldl(a + b) == 2
+    initDatabase()
+    check jobRunRollups("tick").mapIt(it.total).foldl(a + b) == 2
+
+  test "rollup pruning keeps the inclusive UTC hourly 90 day boundary":
+    let db = openDatabase(TestDb)
+    defer: db.close()
+    db.exec("DELETE FROM run_rollups")
+    for time in ["2030-01-01T02:59:59", "2030-01-01T03:00:00", "2030-01-01T04:00:00"]:
+      db.exec("""INSERT INTO run_rollups VALUES ('tick', ?, 1, 1, 0, 0, 0, 10, 10)""", time)
+    pruneHistory("2030-04-01T03:04:05")
+    check jobRunRollups("tick", asOf = "2030-04-01T03:04:05").len == 2
+    check db.value("SELECT COUNT(*) FROM run_rollups").get.fromDb(int) == 2
+
+  test "log filters combine before limiting and match text literally":
+    addLog("tick", "error", "literal 100%_ + failure")
+    addLog("atick", "error", "literal 100%_ + other job")
+    addLog("tick", "info", "literal 100%_ + other level")
+    addLog("tick", "error", "unrelated")
+    let entries = filteredLogs(LogFilter(jobId: "tick", level: "error", q: "100%_ +",
+      since: "2000-01-01T00:00:00", limit: 1))
+    require entries.len == 1
+    check entries[0].message == "literal 100%_ + failure"
+    check filteredLogs(LogFilter(q: "' OR 1=1 --")).len == 0
+    check filteredLogs(LogFilter(since: "2999-01-01T00:00:00")).len == 0
+    expect ValueError: discard filteredLogs(LogFilter(level: "unknown"))
+    expect ValueError: discard filteredLogs(LogFilter(since: "not a date"))
+
   test "resilience settings and separate run streams survive restart":
     var job = getJob("tick")
     job.overlapPolicy = opCancelPrevious

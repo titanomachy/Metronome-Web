@@ -175,6 +175,39 @@ The dashboard and Logs page provide a `metronome-ctl` input. Enter `help`,
 `list`, `status <job>`, or `logs [job]`. Operators and admins can also enter
 `pause <job>`, `resume <job>`, `stop <job>`, or `trigger <job>`.
 
+## Run history and log inspection
+
+Each job's detail page has a **Run History** table with 25 retained attempts per
+page, UTC start/completion times, outcome, attempt number, exit code, and
+duration. **Inspect output** expands the row through HTMX and shows separate
+stdout/stderr with their original newlines. The inspector shows the captured
+16 KiB per stream; legacy runs retain their summary. Pruned runs return 404.
+
+The ECharts **Execution trends** chart combines hourly average/maximum duration,
+the latest 100 retained attempt durations, and hourly success, failure, timeout,
+and cancellation counts. Every retry attempt contributes separately. The chart
+uses completion hours in UTC and never interprets command output.
+
+On **Logs**, combine level, job, literal message text, UTC **Since**, and a
+result limit. Filters apply before the newest-first limit and survive four-second
+polling. **Text** and **JSONL** download the same filtered selection, with a
+default limit of 12 and a maximum of 10,000. JSONL preserves multiline messages
+as one JSON object per line. Downloads use fixed filenames, `no-store` responses,
+and streamed writes from a bounded snapshot without holding a SQLite reader
+across network waits.
+
+| Read interface | Result |
+| --- | --- |
+| `GET /jobs/{id}?page=2` | Paginated history on the job page |
+| `GET /partials/runs/{id}` | Escaped stdout/stderr row fragment |
+| `GET /api/jobs/{id}/run-trends` | `retentionDays`, hourly `rollups`, and `recentRuns` duration points |
+| `GET /logs?level=error&job=tick&q=failure&limit=100` | Filtered runtime logs |
+| `GET /logs/export?level=error&job=tick&limit=100&format=jsonl` | Filtered download (`format=text` is also supported) |
+
+The log routes also accept `since=YYYY-MM-DDTHH:mm:ss` in UTC, inclusive.
+Invalid levels, dates, formats, and limits return HTTP 400. These read routes
+use the dashboard's existing authentication and are available to viewers.
+
 ## SQLite persistence
 
 Storage uses [nim_sqlite](https://github.com/titanomachy/nim-sqlite) with typed
@@ -204,6 +237,17 @@ Per-job execution totals, failure totals, average duration, and the dashboard's
 24-hour failure count survive detail pruning and restarts. On upgrade, SQLite
 backfills these aggregates from the history still present. The job's history
 table and latest-result badges use retained details.
+
+`run_rollups` retains hourly per-job counts and duration sums/maxima for **90
+days**, independently of raw history limits. SQLite updates rollups atomically
+with each run insertion and deletes them when the job is deleted. Upgrade
+backfills available history once, before pruning. History already discarded by
+an older release cannot be reconstructed. Retention uses an inclusive UTC hour
+boundary, pruned on startup and run writes.
+
+Migration coordination: Category 03 extends the existing v2 schema with
+`run_rollups`; its table's creation is the atomic, one-time backfill marker.
+The numbered v3 migration remains reserved for lifecycle hooks in Category 04.
 
 The dispatcher reuses one SQLite connection, with foreign keys, a five-second
 busy timeout, a 100-statement cache, and
@@ -481,6 +525,27 @@ header (copy `build/examples/execution_resilience` to
 The verified animation has 4 frames at 889 × 328 pixels; its first and last
 frames have no blank flashes, clipping, or cursor remnants.
 
+[`examples/run_history.nim`](examples/run_history.nim) demonstrates pagination,
+preserved output, rollups surviving raw pruning, and combined literal log
+filters. It uses in-memory SQLite without starting the scheduler:
+
+```bash
+nim c --out:build/examples/run_history examples/run_history.nim
+./build/examples/run_history
+```
+
+![Run history, captured output, hourly trends, and log filtering](assets/run-history.gif)
+
+[Source recording](docs/recordings/run-history.cast). Capture with Asciinema
+3.2.1 at 80 columns × 12 rows, using the command in the recording header
+(copy the compiled example to `/tmp/metronome-web-run-history-demo`). Render
+with Agg 1.9.0, `--text-font-family 'DejaVu Sans Mono' --font-size 18
+--line-height 1.4 --renderer swash --theme github-dark --idle-time-limit 1
+--last-frame-duration 2`. The recording command hides the cursor in its headless
+terminal; render from just after its first text event with `--select START..`.
+The verified GIF has 7 frames at 889 × 328 pixels, with no blank flashes,
+clipping, or cursor remnants in the first and last frames.
+
 [`examples/runtime_safety.nim`](examples/runtime_safety.nim) demonstrates
 timeouts, dispatcher responsiveness, stopped-job guards, replacement,
 cancellation, and shutdown using a temporary database:
@@ -520,13 +585,13 @@ These paths are ignored by Git; tests do not compile executables into `tests/`.
 
 | Suite | Coverage |
 | --- | --- |
-| [`test_database.nim`](tests/test_database.nim) | Versioned SQLite upgrades, resilience/stream round-trips, integrity, rollback, and retention |
+| [`test_database.nim`](tests/test_database.nim) | SQLite upgrades, rollup backfill/retention, pagination, filtered logs, streams, integrity, and rollback |
 | [`test_runtime.nim`](tests/test_runtime.nim) | Scheduling, queue limits, overlap, retries/jitter, streams, cancellation, and lifecycle |
 | [`test_ui.nim`](tests/test_ui.nim) | Rendered status, timestamps, navigation, and form markup |
 | [`test_dsl.nim`](tests/test_dsl.nim) | Compilation of copied DSL and Playground snippets |
 | [`test_security.nim`](tests/test_security.nim) | CSRF, port configuration, editor validation, and inventory redirects |
 | [`test_config.nim`](tests/test_config.nim) | Configuration precedence, validation, file updates, and editor permissions |
-| [`test_http.nim`](tests/test_http.nim) | Production pages, saves, validation, actions, load JSON, Playground, and 404s |
+| [`test_http.nim`](tests/test_http.nim) | Production pages/actions, history expansion, trend JSON, filtered exports over handlers and sockets, Playground, and 404s |
 
 The HTTP and security suites share request/session helpers in
 [`tests/http_helpers.nim`](tests/http_helpers.nim). They keep production routing
@@ -561,6 +626,13 @@ and UTC next-run clocks. The browser suite also runs two real HTMX polling cycle
 on the dashboard, logs, and detail pages to check scroll, input focus, text, and
 selection preservation. ECharts axis and tooltip formatters are checked in a
 browser using a non-UTC timezone.
+
+History regressions cover pagination, missing/pruned run lookup, HTML escaping
+and newline preservation, atomic backfill before pruning, 90-day hourly
+boundaries, and rollup cascades. Chromium exercises real HTMX expansion, both
+history pages, ECharts outcome/duration data, filtered polling, and JSONL
+downloads. A socket test checks multi-write log downloads, exact Content-Length,
+HEAD, and empty exports.
 
 Schedule regressions in the runtime, HTTP, and UI suites cover field shifting,
 unsupported tokens, invalid intervals, error input preservation, and disabled
