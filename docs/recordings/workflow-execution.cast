@@ -1,0 +1,13 @@
+{"version":3,"term":{"cols":80,"rows":12},"timestamp":1796566437,"command":"printf \"\\033[?25l\"; exec /tmp/metronome-web-workflow-demo","title":"Metronome Web workflow execution","env":{"SHELL":"/usr/bin/zsh"}}
+[0.003, "o", "\u001b[?25l"]
+[0.011, "o", "METRONOME WEB | Workflow execution\r\n\r\n"]
+[0.168, "o", "1. Diamond: root -> [left + right] -> join; all successful.\r\n"]
+[0.401, "o", "2. Join context: PREV_EXIT=0,0; PREV_STATUS=success,success.\r\n"]
+[0.466, "o", "3. Failure branch: exit 7 -> remediation; failed hook delivered.\r\n"]
+[0.424, "o", "4. Replay from work: upstream seeded; fixed command succeeds.\r\n"]
+[0.400, "o", "5. Unreachable repair skipped; one recovery hook delivered.\r\n"]
+[0.628, "o", "6. Cancel: process group reaped; queued and pending work cancelled.\r\n"]
+[0.570, "o", "7. Blackout suppresses scheduled runs; manual execution succeeds.\r\n"]
+[0.453, "o", "8. Shutdown drained workflows, schedules, commands and hooks.\r\n"]
+[0.401, "o", "9. SQLite integrity verified; no listener or external network used.\r\n"]
+[0.401, "x", "0"]

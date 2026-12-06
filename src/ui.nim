@@ -2085,7 +2085,7 @@ proc maintenanceForm(window: MaintenanceWindow; csrf: string): VNode =
           else:
             option(value = $scope): text $scope
     label(class = "field-label"):
-      span: text "JOB ID (EMPTY FOR GLOBAL)"
+      span: text "JOB OR WORKFLOW ID (EMPTY FOR GLOBAL)"
       input(`type` = "text", name = "target", value = window.target)
     hookTextField("starts_at", "START UTC (YYYY-MM-DDTHH:mm:ss)", window.startsAt)
     hookTextField("ends_at", "END UTC (EXCLUSIVE)", window.endsAt)

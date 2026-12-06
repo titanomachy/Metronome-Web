@@ -313,7 +313,10 @@ Migration coordination: Category 03 extends the existing v2 schema with
 Migration **v3** adds lifecycle channels, job attachments and failure state,
 delivery history, and maintenance windows with foreign-key cascade cleanup.
 Migration **v4** adds job tags, environment and encrypted secret references;
-**v5** adds workflow graphs and their run/node histories.
+**v5** adds workflow graphs and their run/node histories. Category 07 extends
+v5 with workflow channel attachments/failure state and nullable workflow foreign
+keys on deliveries and maintenance windows. Existing v5 databases upgrade
+atomically; the migration version remains 5.
 
 The dispatcher reuses one SQLite connection, with foreign keys, a five-second
 busy timeout, a 100-statement cache, and
@@ -539,8 +542,8 @@ Graphs allow 1–1,000 nodes, up to 10,000 edges, and world coordinates within
 The JSON codec uses **`schemaVersion: 1`**, camelCase fields and string enums.
 It checks types and versions before returning a validated document. Manual,
 interval, cron, timer and one-shot schedule headers are stored; expression
-evaluation belongs to the workflow execution engine. Workflow execution and
-the web canvas editor are scheduled for the next roadmap categories.
+evaluation belongs to the workflow execution engine. Workflows currently use
+the Nim APIs below; the web canvas editor belongs to the next roadmap category.
 
 ```nim
 import std/options
@@ -580,7 +583,68 @@ pending/running runs and the inclusive UTC completion cutoff. It runs on startup
 run creation/completion updates, and `pruneHistory()`. Node streams preserve
 whitespace up to 16 KiB each; callers must redact secrets before saving them.
 Persistence validates canonical UTC timestamps and immutable run identities;
-the future execution engine owns state transitions and process supervision.
+the execution engine owns state transitions and process supervision.
+
+### Execution and replay
+
+[`workflow_runtime.nim`](src/workflow_runtime.nim) registers manual, interval,
+cron, OnCalendar timer and one-shot workflows after `initRuntime()`. The server
+initializes it automatically. For embedded use, call `initWorkflowRuntime()`
+after loading storage and the command runtime, then await `stopRuntime()` before
+closing SQLite. Shutdown drains workflow beaters, node commands, waits and hooks.
+Startup marks interrupted histories cancelled; it does not resume their commands.
+
+| API | Contract |
+| --- | --- |
+| `validateWorkflowSchedule(graph)` | Validate references and evaluate schedules before saving; no execution |
+| `registerWorkflow(graph)` | Register/replace a persisted schedule; active runs retain their loaded graph |
+| `nextWorkflowRun(id)` | Live Metronome forecast, or `None` for manual/unregistered workflows |
+| `triggerWorkflow(id)` | Return the persisted run ID; stopped/active workflows raise `ValueError` |
+| `cancelWorkflowRun(runId)` | Request cancellation; returns false when no active run matches |
+| `replayWorkflowRun(runId, startNodeId)` | Seed retained upstream snapshots and rerun the selected node and descendants |
+| `replaceWorkflowNotifications(id, hooks)` | Attach existing channels using the same threshold/recovery policy as jobs |
+
+Ready nodes fan out concurrently. A join waits for **all** predecessors to settle
+and runs when **at least one** incoming edge matches. `on_failure` matches failed,
+timeout and launch-error results. `always` matches executed success or failure;
+skipped/cancelled nodes never activate edges. Unreachable nodes become skipped.
+A remediated failure remains a failed workflow result, preserving failure hooks.
+
+Workflow commands share the global command slots and bounded queue with jobs.
+Linked job nodes retain their job's environment, secrets, overlap policy, pre-run
+delay, timeout and retries; their settled result belongs to workflow history,
+without duplicate ordinary job history/hooks. Inline command nodes use their
+node command/directory/timeout. Delay nodes consume no command slots. A running
+node includes queue/retry waits. Capacity skips make the parent skipped rather
+than successful; cancellation, timeout, launch error and failure take precedence.
+One active run per workflow prevents overlapping schedules; paused workflows
+still allow manual triggers. Scheduled launches honor global, workflow and
+linked-job run blackouts, including checks after command queue/pre-run waits.
+Manual/replay launches bypass run suppression. `/maintenance` accepts workflow
+scope with the exact workflow ID; hook blackouts still advance failure state.
+
+Each node receives these child-only variables, overriding same-name job bindings:
+
+| Variable | Value |
+| --- | --- |
+| `METRONOME_WORKFLOW_ID` / `METRONOME_WORKFLOW_RUN_ID` | Workflow ID / current run ID |
+| `METRONOME_NODE_ID` | Current node ID |
+| `METRONOME_PREV_EXIT` / `METRONOME_PREV_STATUS` | Comma-separated direct predecessor results, empty for roots |
+| `METRONOME_PREV_OUTPUT` | Redacted predecessor stdout + stderr, capped at 4 KiB with NUL bytes removed |
+
+Predecessors follow incoming edge order, with duplicate source nodes included
+once; output from multiple predecessors is separated by a newline. Missing exit
+codes use empty entries. No command output is parsed. Captured streams retain
+the shared 16 KiB bound and secret redaction before persistence or context passing.
+
+Replay uses the **current** validated graph/configuration, forces the selected
+node to run, and preserves every node outside its downstream subgraph. Source
+runs must be completed and retained with the same node ID set; command edits
+are allowed, but added/removed IDs reject replay before creating any history.
+Seeding commits atomically with the new run. Parent results include seeded
+outcomes; upstream failures remain failures. Pruning a source during replay
+clears provenance without interrupting execution. Historical definitions and
+automatic crash replay are deliberately outside this category.
 
 ## Examples
 
@@ -813,6 +877,31 @@ agg --text-font-family 'JetBrainsMono Nerd Font Mono' --font-size 18 \
   docs/recordings/workflow-graph.cast assets/workflow-graph.gif
 ```
 
+[`examples/workflow_execution.nim`](examples/workflow_execution.nim) runs a
+diamond, passes predecessor context, follows a failure branch, replays from a
+node, cancels a supervised command and checks blackouts/shutdown using in-memory
+SQLite and mock hooks:
+
+```bash
+nim c --out:build/examples/workflow_execution examples/workflow_execution.nim
+./build/examples/workflow_execution
+```
+
+![Workflow fan-out, failure branches, replay, cancellation and maintenance](assets/workflow-execution.gif)
+
+[Source recording](docs/recordings/workflow-execution.cast). Recorded at 80 × 12
+with Asciinema 3.2.1 and a hidden cursor; copy the compiled example to
+`/tmp/metronome-web-workflow-demo` to repeat the cast command. The nine-frame
+animation is 886 × 328 pixels; its first/last coalesced frames were checked for
+blank flashes, clipping and cursor artifacts. Render with Agg 1.9.0:
+
+```bash
+agg --text-font-family 'JetBrainsMono Nerd Font Mono' --font-size 18 \
+  --line-height 1.4 --renderer swash --theme github-dark \
+  --idle-time-limit 1 --last-frame-duration 2 --select '0.19..' \
+  docs/recordings/workflow-execution.cast assets/workflow-execution.gif
+```
+
 ## Development and documentation
 
 `nimble test` runs the following suites; `nimble testBrowser` runs separately
@@ -823,6 +912,7 @@ These paths are ignored by Git; tests do not compile executables into `tests/`.
 | Suite | Coverage |
 | --- | --- |
 | [`test_workflow.nim`](tests/test_workflow.nim) | Pure DAG/JSON validation, v5 migration rollback, atomic graphs, run snapshots, references, cascades and retention |
+| [`test_workflow_runtime.nim`](tests/test_workflow_runtime.nim) | Async DAG branches/joins, shared admission, context/secrets, cancellation, schedules, hooks, restart and atomic replay |
 | [`test_secrets.nim`](tests/test_secrets.nim) | AEAD authentication, nonce freshness, key permissions, missing/wrong keys, and overlapping redaction |
 | [`test_organization.nim`](tests/test_organization.nim) | v4 migration rollback, tag filtering, atomic editor metadata, references and cascades |
 | [`test_notifications.nim`](tests/test_notifications.nim) | Threshold/recovery edges, blackouts, URL/address protection, bounded mock dispatch and local HTTP/command transports |
@@ -952,6 +1042,7 @@ Run the workflow suite or generate its public API documentation with:
 ```bash
 nimble c -r --out:build/tests/test_workflow tests/test_workflow.nim
 nim doc --outdir:build/docs src/workflow_models.nim
+nim doc --outdir:build/docs src/workflow_runtime.nim
 nim doc --outdir:build/docs src/database.nim
 ```
 

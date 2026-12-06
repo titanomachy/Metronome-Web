@@ -161,6 +161,25 @@ suite "Production HTTP routes and handlers":
     for path in ["/notifications/missing/test", "/notifications/missing/delete", "/maintenance/missing/delete"]:
       check app.request(HttpPost, path, session.cookie, session.token).response.code == Http404
 
+  test "existing maintenance routes validate exact workflow scope and retain job isolation":
+    saveWorkflowGraph(Workflow(id: "http-flow", name: "HTTP flow", nodes: @[
+      WorkflowNode(id: "run", label: "Run", kind: wnCommand, command: "true")]))
+    let fields = @[("id", "http-workflow-window"), ("name", "Workflow deploy"), ("scope", "workflow"),
+      ("target", "http-flow"), ("starts_at", "2000-01-01T00:00:00"),
+      ("ends_at", "2099-01-01T00:00:00"), ("suppress_runs", "true")]
+    check app.request(HttpPost, "/maintenance", session.cookie, session.token,
+      fields = fields).response.code == Http303
+    check workflowMaintenancePolicy("http-flow").suppressRuns
+    check not maintenancePolicy("http-flow").suppressRuns
+    var invalid = fields
+    invalid[3] = ("target", "unknown-workflow")
+    check app.request(HttpPost, "/maintenance", session.cookie, session.token,
+      fields = invalid).response.code == Http400
+    check listMaintenanceWindows()[0].target == "http-flow"
+    check app.request(HttpPost, "/maintenance/http-workflow-window/delete", session.cookie,
+      session.token).response.code == Http303
+    check not workflowMaintenancePolicy("http-flow").suppressRuns
+
   test "hook forms reject unsafe targets and preserve correction fields":
     let response = app.request(HttpPost, "/notifications", session.cookie, session.token,
       fields = [("id", "unsafe"), ("name", "Unsafe"), ("kind", "webhook"),

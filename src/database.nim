@@ -4,7 +4,7 @@
 ## nim_sqlite 0.5.1's forward declarations lose GC-safety inference. The public
 ## I/O boundary asserts that effect locally: all handles, cached statements, and
 ## transaction bodies belong to this thread; no GC-managed data crosses threads.
-import std/[monotimes, options, os, strutils, times]
+import std/[monotimes, options, os, sequtils, strutils, times]
 import nim_sqlite
 
 import models, organization, workflow_models
@@ -403,6 +403,30 @@ proc initializeWorkflowSchema(db: DbConn) =
   db.exec("CREATE INDEX IF NOT EXISTS idx_workflow_runs_replay ON workflow_runs(replayed_from_run_id)")
   db.exec("CREATE INDEX IF NOT EXISTS idx_workflow_node_runs_order ON workflow_node_runs(workflow_run_id, id)")
 
+proc initializeWorkflowHooks(db: DbConn) =
+  # Category 07 extends v5 additively, including already-upgraded databases.
+  db.exec("""CREATE TABLE IF NOT EXISTS workflow_notifications (
+    workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
+    channel_id TEXT NOT NULL REFERENCES notification_channels(id) ON DELETE CASCADE,
+    on_failure INTEGER NOT NULL DEFAULT 1, on_timeout INTEGER NOT NULL DEFAULT 1,
+    on_skip INTEGER NOT NULL DEFAULT 0, on_recovery INTEGER NOT NULL DEFAULT 1,
+    failure_threshold INTEGER NOT NULL DEFAULT 1 CHECK(failure_threshold BETWEEN 1 AND 1000),
+    PRIMARY KEY(workflow_id, channel_id))""")
+  db.exec("""CREATE TABLE IF NOT EXISTS workflow_hook_state (
+    workflow_id TEXT NOT NULL, channel_id TEXT NOT NULL,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    in_failure_state INTEGER NOT NULL DEFAULT 0, last_notified_at TEXT,
+    PRIMARY KEY(workflow_id, channel_id),
+    FOREIGN KEY(workflow_id, channel_id) REFERENCES workflow_notifications(workflow_id, channel_id) ON DELETE CASCADE)""")
+  for tableName in ["maintenance_windows", "notification_deliveries"]:
+    var columns: seq[string]
+    for row in db.iterate("PRAGMA table_info(" & tableName & ")"):
+      columns.add(row[1].fromDb(string))
+    if "workflow_id" notin columns:
+      db.exec("ALTER TABLE " & tableName &
+        " ADD COLUMN workflow_id TEXT REFERENCES workflows(id) ON DELETE CASCADE")
+    db.exec("CREATE INDEX IF NOT EXISTS idx_" & tableName & "_workflow ON " & tableName & "(workflow_id)")
+
 proc pruneWorkflowRuns(db: DbConn; asOf: string) =
   # Prune whole completed histories; pending/running work must survive either cap.
   db.exec("""DELETE FROM workflow_runs WHERE completed_at IS NOT NULL AND
@@ -459,6 +483,7 @@ proc migrateSchema(db: DbConn) =
     initializeWorkflowSchema(db)
     db.exec("INSERT INTO schema_migrations(version, name, applied_at) VALUES (5, ?, ?)",
       "Workflow DAGs and run history", timestamp())
+  initializeWorkflowHooks(db)
 
 proc seedDemoData(db: DbConn) =
   let current = timestamp()
@@ -973,12 +998,12 @@ proc saveHookState*(jobId, channelId: string; state: HookState) {.gcsafe.} =
       "job:" & jobId & ":channel:" & channelId, jobId, channelId,
       state.consecutiveFailures, state.inFailureState, state.lastNotifiedAt)
 
-proc addNotificationDelivery*(delivery: NotificationDelivery; jobId = "") {.gcsafe.} =
+proc addNotificationDelivery*(delivery: NotificationDelivery; jobId = ""; workflowId = "") {.gcsafe.} =
   {.cast(gcsafe).}:
     let db = databaseConnection()
     db.transaction(TransactionMode.immediate):
-      db.exec("""INSERT INTO notification_deliveries(channel_id, job_id, target_key, event_kind, status, detail, created_at)
-        VALUES (?, NULLIF(?, ''), ?, ?, ?, ?, ?)""", delivery.channelId, jobId,
+      db.exec("""INSERT INTO notification_deliveries(channel_id, job_id, workflow_id, target_key, event_kind, status, detail, created_at)
+        VALUES (?, NULLIF(?, ''), NULLIF(?, ''), ?, ?, ?, ?, ?)""", delivery.channelId, jobId, workflowId,
         delivery.targetKey, delivery.eventKind, delivery.status, delivery.detail,
         (if delivery.createdAt.len > 0: delivery.createdAt else: timestamp()))
       pruneNotificationDeliveries(db, "now")
@@ -1009,18 +1034,26 @@ proc validateMaintenanceWindow*(window: MaintenanceWindow) {.gcsafe.} =
     raise newException(ValueError, "Global maintenance has no target")
   if window.scope == msJob and not jobExists(window.target):
     raise newException(ValueError, "Maintenance target must be an existing job")
+  if window.scope == msWorkflow:
+    {.cast(gcsafe).}:
+      if databaseConnection().value("SELECT id FROM workflows WHERE id=?", window.target).isNone:
+        raise newException(ValueError, "Maintenance target must be an existing workflow")
   if not window.suppressRuns and not window.suppressHooks:
     raise newException(ValueError, "Select runs and/or hooks to suppress")
 
 proc saveMaintenanceWindow*(window: MaintenanceWindow) {.gcsafe.} =
   validateMaintenanceWindow(window)
   {.cast(gcsafe).}:
-    databaseConnection().exec("""INSERT INTO maintenance_windows VALUES (?, ?, ?, ?, NULLIF(?, ''), ?, ?, ?, ?, ?)
+    databaseConnection().exec("""INSERT INTO maintenance_windows
+      (id, name, scope, target, job_id, starts_at, ends_at, suppress_runs, suppress_hooks, created_at, workflow_id)
+      VALUES (?, ?, ?, ?, NULLIF(?, ''), ?, ?, ?, ?, ?, NULLIF(?, ''))
       ON CONFLICT(id) DO UPDATE SET name=excluded.name, scope=excluded.scope, target=excluded.target,
-      job_id=excluded.job_id, starts_at=excluded.starts_at, ends_at=excluded.ends_at,
+      job_id=excluded.job_id, workflow_id=excluded.workflow_id, starts_at=excluded.starts_at, ends_at=excluded.ends_at,
       suppress_runs=excluded.suppress_runs, suppress_hooks=excluded.suppress_hooks""",
-      window.id, window.name, $window.scope, window.target, window.target, window.startsAt,
-      window.endsAt, window.suppressRuns, window.suppressHooks, timestamp())
+      window.id, window.name, $window.scope, window.target,
+      (if window.scope == msJob: window.target else: ""), window.startsAt,
+      window.endsAt, window.suppressRuns, window.suppressHooks, timestamp(),
+      (if window.scope == msWorkflow: window.target else: ""))
 
 proc listMaintenanceWindows*(): seq[MaintenanceWindow] {.gcsafe.} =
   {.cast(gcsafe).}:
@@ -1224,6 +1257,55 @@ proc deleteWorkflow*(id: string) {.gcsafe.} =
     db.transaction(TransactionMode.immediate):
       db.exec("DELETE FROM workflows WHERE id=?", id)
 
+proc updateWorkflowState*(id: string; state: JobState) {.gcsafe.} =
+  ## Lifecycle changes do not replace the graph or its historical snapshots.
+  {.cast(gcsafe).}:
+    databaseConnection().exec("UPDATE workflows SET state=?, updated_at=? WHERE id=?",
+      $state, timestamp(), id)
+
+proc workflowNotifications*(workflowId: string): seq[JobNotification] {.gcsafe.} =
+  ## Workflows reuse the same channel attachment policy as ordinary jobs.
+  {.cast(gcsafe).}:
+    for row in databaseConnection().iterate("""SELECT channel_id, on_failure, on_timeout,
+        on_skip, on_recovery, failure_threshold FROM workflow_notifications
+        WHERE workflow_id=? ORDER BY channel_id""", workflowId):
+      let (channel, failure, timeout, skip, recovery, threshold) = row.unpack((string, bool, bool, bool, bool, int))
+      result.add JobNotification(channelId: channel, onFailure: failure, onTimeout: timeout,
+        onSkip: skip, onRecovery: recovery, failureThreshold: threshold)
+
+proc replaceWorkflowNotifications*(workflowId: string; hooks: seq[JobNotification]) {.gcsafe.} =
+  ## Replace attachments atomically, retaining failure state on unchanged channels.
+  validateJobNotifications(hooks)
+  {.cast(gcsafe).}:
+    let db = databaseConnection()
+    db.transaction(TransactionMode.immediate):
+      if getWorkflow(workflowId).isNone:
+        raise newException(ValueError, "Unknown workflow: " & workflowId)
+      for old in workflowNotifications(workflowId):
+        if not hooks.anyIt(it.channelId == old.channelId):
+          db.exec("DELETE FROM workflow_notifications WHERE workflow_id=? AND channel_id=?", workflowId, old.channelId)
+      for hook in hooks:
+        db.exec("""INSERT INTO workflow_notifications VALUES (?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(workflow_id, channel_id) DO UPDATE SET on_failure=excluded.on_failure,
+          on_timeout=excluded.on_timeout, on_skip=excluded.on_skip, on_recovery=excluded.on_recovery,
+          failure_threshold=excluded.failure_threshold""", workflowId, hook.channelId,
+          hook.onFailure, hook.onTimeout, hook.onSkip, hook.onRecovery, hook.failureThreshold)
+
+proc workflowHookState*(workflowId, channelId: string): HookState {.gcsafe.} =
+  {.cast(gcsafe).}:
+    let row = databaseConnection().one("""SELECT consecutive_failures, in_failure_state,
+      COALESCE(last_notified_at, '') FROM workflow_hook_state WHERE workflow_id=? AND channel_id=?""", workflowId, channelId)
+    if row.isSome:
+      let (failures, active, notified) = row.get.unpack((int, bool, string))
+      result = HookState(consecutiveFailures: failures, inFailureState: active, lastNotifiedAt: notified)
+
+proc saveWorkflowHookState*(workflowId, channelId: string; state: HookState) {.gcsafe.} =
+  {.cast(gcsafe).}:
+    databaseConnection().exec("""INSERT INTO workflow_hook_state VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(workflow_id, channel_id) DO UPDATE SET consecutive_failures=excluded.consecutive_failures,
+      in_failure_state=excluded.in_failure_state, last_notified_at=excluded.last_notified_at""",
+      workflowId, channelId, state.consecutiveFailures, state.inFailureState, state.lastNotifiedAt)
+
 const WorkflowRunColumns = """id, workflow_id, trigger_source, status, started_at,
   completed_at, replayed_from_run_id"""
 
@@ -1257,10 +1339,12 @@ proc validateWorkflowRunTimes(status: WorkflowStatus; startedAt, completedAt: Op
   if startedAt.isSome and completedAt.isSome and completedAt.get < startedAt.get:
     raise newException(ValueError, "Workflow completion cannot precede its start")
 
-proc createWorkflowRun*(run: WorkflowRun): int {.gcsafe.} =
+proc createWorkflowRun*(run: WorkflowRun; seedNodeIds: seq[string] = @[]): int {.gcsafe.} =
   ## Atomically create an active run plus one pending row per current node.
   ## An empty startedAt uses UTC now. Replay provenance must name a retained run
-  ## of this workflow. Returns the new ID; no commands or schedules are started.
+  ## of this workflow. Optional replay seeds copy settled source snapshots in the
+  ## same transaction; missing/active seeds roll back the entire run creation.
+  ## Returns the new ID; no commands or schedules are started.
   {.cast(gcsafe).}:
     if run.id != 0 or run.status notin {wrPending, wrRunning} or run.completedAt.isSome:
       raise newException(ValueError, "New workflow runs must be pending/running without an ID or completion")
@@ -1276,6 +1360,8 @@ proc createWorkflowRun*(run: WorkflowRun): int {.gcsafe.} =
           raise newException(ValueError, "Replay source must be a retained run of the same workflow")
       elif run.triggerSource == wtReplay:
         raise newException(ValueError, "Replay requires a source workflow run")
+      if seedNodeIds.len > 0 and run.replayedFromRunId.isNone:
+        raise newException(ValueError, "Only replay runs can seed upstream nodes")
       db.exec("""INSERT INTO workflow_runs(workflow_id, trigger_source, status,
         started_at, replayed_from_run_id) VALUES (?, ?, ?, ?, ?)""", run.workflowId,
         $run.triggerSource, $run.status, startedAt, run.replayedFromRunId)
@@ -1283,6 +1369,32 @@ proc createWorkflowRun*(run: WorkflowRun): int {.gcsafe.} =
       for row in db.iterate("SELECT id FROM workflow_nodes WHERE workflow_id=? ORDER BY sort_order, id", run.workflowId):
         db.exec("INSERT INTO workflow_node_runs(workflow_run_id, node_id, status) VALUES (?, ?, 'pending')",
           result, row[0].fromDb(string))
+      for nodeId in seedNodeIds:
+        let prior = db.one("""SELECT status FROM workflow_node_runs
+          WHERE workflow_run_id=? AND node_id=? AND status NOT IN ('pending', 'running')""",
+          run.replayedFromRunId.get, nodeId)
+        if prior.isNone:
+          raise newException(ValueError, "Replay seed must be a settled source node: " & nodeId)
+        db.exec("""UPDATE workflow_node_runs SET
+          (status, exit_code, duration_ms, stdout, stderr, started_at, completed_at) =
+          (SELECT status, exit_code, duration_ms, stdout, stderr, started_at, completed_at
+            FROM workflow_node_runs WHERE workflow_run_id=? AND node_id=?)
+          WHERE workflow_run_id=? AND node_id=?""", run.replayedFromRunId.get, nodeId, result, nodeId)
+        if db.changes() != 1:
+          raise newException(ValueError, "Replay seed must exist in the current graph: " & nodeId)
+      pruneWorkflowRuns(db, "now")
+
+proc cancelInterruptedWorkflowRuns*() {.gcsafe.} =
+  ## Startup recovery only: interrupted processes cannot resume after restart.
+  ## Preserve settled node output and cancel incomplete parents/nodes atomically.
+  {.cast(gcsafe).}:
+    let db = databaseConnection()
+    db.transaction(TransactionMode.immediate):
+      let completedAt = timestamp()
+      db.exec("""UPDATE workflow_node_runs SET status='cancelled', completed_at=?
+        WHERE status IN ('pending', 'running') AND workflow_run_id IN
+          (SELECT id FROM workflow_runs WHERE completed_at IS NULL)""", completedAt)
+      db.exec("UPDATE workflow_runs SET status='cancelled', completed_at=? WHERE completed_at IS NULL", completedAt)
       pruneWorkflowRuns(db, "now")
 
 proc updateWorkflowRun*(run: WorkflowRun) {.gcsafe.} =

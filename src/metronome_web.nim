@@ -7,6 +7,7 @@ import karax/vdom
 import posix
 
 import access, config, database, models, notifications, organization, playground, runtime, security, secrets, system_metrics, ui
+import workflow_runtime
 
 export config.configuredPort, config.AppConfig, config.loadAppConfig, config.envAppConfig
 
@@ -960,6 +961,7 @@ proc main() {.async.} =
   initDatabase(cfg.dbPath, cfg.historyDays, cfg.historyRows)
   try:
     initRuntime()
+    initWorkflowRuntime()
     initSystemMetrics()
     await (app.runAsync() or waitForTermination(signalPipe[0]))
   finally:

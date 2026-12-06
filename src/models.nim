@@ -135,6 +135,7 @@ type
   MaintenanceScope* = enum
     msGlobal = "global"
     msJob = "job"
+    msWorkflow = "workflow"
 
   MaintenanceWindow* = object
     id*, name*: string

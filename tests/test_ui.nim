@@ -47,6 +47,8 @@ suite "Metronome dashboard UI":
         check form.attr("method") == "post"
         check form.findAll("input").anyIt(it.attr("name") == "csrf_token" and it.attr("value") == "csrf-value")
     check notificationsPage().contains("&lt;Alerts&gt;")
+    check maintenancePage().contains("JOB OR WORKFLOW ID (EMPTY FOR GLOBAL)")
+    check parseHtml(maintenancePage()).findAll("option").anyIt(it.attr("value") == "workflow")
     let editor = parseHtml(editJobPage(getJob("tick")))
     check editor.findAll("input").anyIt(it.attr("name") == "hook_alerts_threshold" and it.attr("value") == "4")
     check editor.findAll("input").anyIt(it.attr("name") == "hook_alerts_enabled" and it.attrs.hasKey("checked"))

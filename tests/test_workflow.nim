@@ -162,7 +162,7 @@ suite "Workflow persistence and migration v5":
     replaceJobOrganization("tick", JobOrganization(tags: @["retained"]))
     let db = openDatabase(TestDb)
     defer: db.close()
-    for table in ["workflow_node_runs", "workflow_runs", "workflow_edges", "workflow_nodes", "workflows"]:
+    for table in ["workflow_hook_state", "workflow_notifications", "workflow_node_runs", "workflow_runs", "workflow_edges", "workflow_nodes", "workflows"]:
       db.exec("DROP TABLE " & table)
     db.exec("DELETE FROM schema_migrations WHERE version >= 5")
     db.exec("""CREATE TRIGGER reject_v5 BEFORE INSERT ON schema_migrations WHEN NEW.version=5
@@ -362,3 +362,69 @@ suite "Workflow persistence and migration v5":
     expect SqliteError: completeRun(id, "2000-01-01T00:00:00")
     check getWorkflowRun(id).get.status == wrRunning
     check workflowNodeRuns(id).len == 4
+
+  test "workflow hook extension upgrades existing v5 atomically and preserves job policy":
+    saveWorkflowGraph(diamond())
+    saveNotificationChannel(NotificationChannel(id: "alerts", name: "Alerts", kind: ckCommand, target: "true"))
+    replaceJobNotifications("tick", @[JobNotification(channelId: "alerts")])
+    saveHookState("tick", "alerts", HookState(consecutiveFailures: 2))
+    let db = openDatabase(TestDb)
+    defer: db.close()
+    db.exec("DROP TABLE workflow_hook_state")
+    db.exec("DROP TABLE workflow_notifications")
+    for table in ["maintenance_windows", "notification_deliveries"]:
+      db.exec("DROP INDEX idx_" & table & "_workflow")
+      db.exec("ALTER TABLE " & table & " DROP COLUMN workflow_id")
+    db.exec("CREATE TABLE idx_notification_deliveries_workflow (id INTEGER)")
+    expect SqliteError: initDatabase(TestDb)
+    check db.value("SELECT COUNT(*) FROM sqlite_master WHERE name='workflow_notifications'").get.fromDb(int) == 0
+    check db.value("SELECT COUNT(*) FROM pragma_table_info('maintenance_windows') WHERE name='workflow_id'").get.fromDb(int) == 0
+    db.exec("DROP TABLE idx_notification_deliveries_workflow")
+    initDatabase(TestDb)
+    replaceWorkflowNotifications("pipeline", @[JobNotification(channelId: "alerts", failureThreshold: 3)])
+    saveWorkflowHookState("pipeline", "alerts", HookState(consecutiveFailures: 1))
+    initDatabase(TestDb)
+    check workflowHookState("pipeline", "alerts").consecutiveFailures == 1
+    check getHookState("tick", "alerts").consecutiveFailures == 2
+    check workflowNotifications("pipeline")[0].failureThreshold == 3
+    check db.value("SELECT MAX(version) FROM schema_migrations").get.fromDb(int) == 5
+    saveMaintenanceWindow(MaintenanceWindow(id: "quiet", name: "Quiet", scope: msWorkflow,
+      target: "pipeline", startsAt: "2030-01-01T00:00:00", endsAt: "2030-01-02T00:00:00"))
+    addNotificationDelivery(NotificationDelivery(channelId: "alerts", targetKey: "workflow:pipeline",
+      eventKind: "failed", status: "success"), workflowId = "pipeline")
+    deleteWorkflow("pipeline")
+    check workflowNotifications("pipeline").len == 0
+    check listMaintenanceWindows().len == 0
+    check recentNotificationDeliveries().len == 0
+    check jobNotifications("tick").len == 1
+    check db.one("PRAGMA foreign_key_check").isNone
+
+  test "replay seeding is atomic and copies retained upstream outcome snapshots":
+    saveWorkflowGraph(diamond())
+    let original = createWorkflowRun(WorkflowRun(workflowId: "pipeline"))
+    var node = workflowNodeRuns(original)[0]
+    node.status = wrSuccess
+    node.stdout = "original\n"
+    node.exitCode = some(0)
+    node.completedAt = some(timestamp())
+    updateWorkflowNodeRun(node)
+    completeRun(original)
+    let replay = WorkflowRun(workflowId: "pipeline", triggerSource: wtReplay,
+      replayedFromRunId: some(original))
+    expect ValueError: discard createWorkflowRun(replay, @["missing"])
+    expect ValueError: discard createWorkflowRun(replay, @["left"])
+    check recentWorkflowRuns("pipeline").len == 1
+    let db = openDatabase(TestDb)
+    defer: db.close()
+    db.exec("""CREATE TRIGGER reject_seed BEFORE UPDATE ON workflow_node_runs
+      BEGIN SELECT RAISE(ABORT, 'seed rejected'); END""")
+    expect SqliteError: discard createWorkflowRun(replay, @["extract"])
+    check recentWorkflowRuns("pipeline").len == 1
+    db.exec("DROP TRIGGER reject_seed")
+    let id = createWorkflowRun(replay, @["extract"])
+    let seeded = workflowNodeRuns(id)[0]
+    check seeded.status == node.status
+    check seeded.stdout == node.stdout
+    check seeded.exitCode == node.exitCode
+    check seeded.completedAt == node.completedAt
+    check workflowNodeRuns(id)[1].status == wrPending

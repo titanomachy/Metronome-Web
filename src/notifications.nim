@@ -14,7 +14,7 @@ type
     status*, detail*: string
   HookDispatcher* = proc(channel: NotificationChannel; payload: JsonNode): Future[HookResult] {.closure, gcsafe.}
   HookTask = ref object
-    channelId, jobId: string
+    channelId, jobId, workflowId: string
     control: CommandControl
     socket: Option[AsyncSocket]
     discardDelivery: bool
@@ -87,7 +87,16 @@ proc maintenancePolicy*(jobId: string; asOf = ""): MaintenancePolicy =
   let instant = if asOf.len == 0: timestamp() else: asOf
   for window in listMaintenanceWindows():
     if window.startsAt <= instant and instant < window.endsAt and
-        (window.scope == msGlobal or window.target == jobId):
+        (window.scope == msGlobal or (window.scope == msJob and window.target == jobId)):
+      result.suppressRuns = result.suppressRuns or window.suppressRuns
+      result.suppressHooks = result.suppressHooks or window.suppressHooks
+
+proc workflowMaintenancePolicy*(workflowId: string; asOf = ""): MaintenancePolicy =
+  ## Global and exact-workflow windows; IDs never collide with job scopes.
+  let instant = if asOf.len == 0: timestamp() else: asOf
+  for window in listMaintenanceWindows():
+    if window.startsAt <= instant and instant < window.endsAt and
+        (window.scope == msGlobal or (window.scope == msWorkflow and window.target == workflowId)):
       result.suppressRuns = result.suppressRuns or window.suppressRuns
       result.suppressHooks = result.suppressHooks or window.suppressHooks
 
@@ -183,23 +192,24 @@ proc deliver(channel: NotificationChannel; payload: JsonNode; task: HookTask) {.
     outcome = HookResult(status: "failed", detail: "Delivery failed (target or transport rejected)")
   try:
     if not task.discardDelivery and getNotificationChannel(channel.id).isSome and
-        (task.jobId.len == 0 or jobExists(task.jobId)):
+        (task.jobId.len == 0 or jobExists(task.jobId)) and
+        (task.workflowId.len == 0 or getWorkflow(task.workflowId).isSome):
       addNotificationDelivery(NotificationDelivery(channelId: channel.id,
         targetKey: payload["targetKey"].getStr, eventKind: payload["event"].getStr,
-        status: outcome.status, detail: outcome.detail), task.jobId)
+        status: outcome.status, detail: outcome.detail), task.jobId, task.workflowId)
   except CatchableError:
     logHookWarning(task.jobId, "Could not persist notification delivery")
   finally:
     tasks.keepItIf(it != task)
 
-proc dispatchHook(channel: NotificationChannel; payload: JsonNode; jobId = "") =
+proc dispatchHook(channel: NotificationChannel; payload: JsonNode; jobId = ""; workflowId = "") =
   if not channel.enabled: return
   if tasks.len >= MaxActiveHooks:
     addNotificationDelivery(NotificationDelivery(channelId: channel.id,
       targetKey: payload["targetKey"].getStr, eventKind: payload["event"].getStr,
-      status: "failed", detail: "Hook capacity exhausted"), jobId)
+      status: "failed", detail: "Hook capacity exhausted"), jobId, workflowId)
     return
-  let task = HookTask(channelId: channel.id, jobId: jobId, control: CommandControl())
+  let task = HookTask(channelId: channel.id, jobId: jobId, workflowId: workflowId, control: CommandControl())
   tasks.add(task)
   task.future = deliver(channel, payload, task)
 
@@ -207,8 +217,7 @@ proc hookPayload(jobId: string; event: HookEvent): JsonNode =
   %* {"schemaVersion": 1, "targetKey": (if jobId.len > 0: "job:" & jobId else: "channel-test"),
     "jobId": jobId, "event": $event, "time": timestamp() & "Z"}
 
-proc advanceHookState(jobId: string; hook: JobNotification; event: HookEvent): Option[HookEvent] =
-  var state = getHookState(jobId, hook.channelId)
+proc advanceHookState(state: var HookState; hook: JobNotification; event: HookEvent): Option[HookEvent] =
   if event == heSuccess:
     if state.inFailureState and hook.onRecovery: result = some(heRecovered)
     state.consecutiveFailures = 0
@@ -221,14 +230,15 @@ proc advanceHookState(jobId: string; hook: JobNotification; event: HookEvent): O
     if selected and state.consecutiveFailures >= hook.failureThreshold and not state.inFailureState:
       state.inFailureState = true
       result = some(event)
-  saveHookState(jobId, hook.channelId, state)
 
 proc emitJobEvent*(jobId: string; event: HookEvent) =
   ## Emit once per settled retry chain. Skips are independent notifications;
   ## they neither increment failures nor recover a previously failing job.
   try:
     for hook in jobNotifications(jobId):
-      let edge = advanceHookState(jobId, hook, event)
+      var state = getHookState(jobId, hook.channelId)
+      let edge = advanceHookState(state, hook, event)
+      saveHookState(jobId, hook.channelId, state)
       let channel = getNotificationChannel(hook.channelId)
       if edge.isSome and channel.isSome and channel.get.enabled and not maintenancePolicy(jobId).suppressHooks:
         var state = getHookState(jobId, hook.channelId)
@@ -237,6 +247,26 @@ proc emitJobEvent*(jobId: string; event: HookEvent) =
         dispatchHook(channel.get, hookPayload(jobId, edge.get), jobId)
   except CatchableError:
     logHookWarning(jobId, "Lifecycle hook evaluation failed")
+
+proc emitWorkflowEvent*(workflowId: string; event: HookEvent) =
+  ## One event per settled workflow, sharing the job threshold/recovery policy.
+  ## Payloads contain identity/status only, never commands or captured output.
+  try:
+    for hook in workflowNotifications(workflowId):
+      var state = workflowHookState(workflowId, hook.channelId)
+      let edge = advanceHookState(state, hook, event)
+      let channel = getNotificationChannel(hook.channelId)
+      if edge.isSome and channel.isSome and channel.get.enabled and
+          not workflowMaintenancePolicy(workflowId).suppressHooks:
+        state.lastNotifiedAt = timestamp()
+        saveWorkflowHookState(workflowId, hook.channelId, state)
+        dispatchHook(channel.get, %*{"schemaVersion": 1,
+          "targetKey": "workflow:" & workflowId, "workflowId": workflowId,
+          "event": $edge.get, "time": timestamp() & "Z"}, workflowId = workflowId)
+      else:
+        saveWorkflowHookState(workflowId, hook.channelId, state)
+  except CatchableError:
+    logHookWarning("", "Workflow lifecycle hook evaluation failed")
 
 proc testNotificationChannel*(id: string) =
   let channel = getNotificationChannel(id)
@@ -258,6 +288,12 @@ proc cancelTask(task: HookTask) =
 proc cancelJobHooks*(jobId: string) =
   for task in tasks:
     if task.jobId == jobId:
+      task.discardDelivery = true
+      cancelTask(task)
+
+proc cancelWorkflowHooks*(workflowId: string) =
+  for task in tasks:
+    if task.workflowId == workflowId:
       task.discardDelivery = true
       cancelTask(task)
 

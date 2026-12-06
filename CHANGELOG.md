@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+### Roadmap Category 07 — Workflow execution, branching, context, and replay
+
+- Add workflow Metronome scheduling, loaded graph snapshots, concurrent DAG
+  frontiers, all-predecessor joins, conditional failure/always branches and
+  explicit unreachable/capacity skips on the shared command pool.
+- Reuse job overlap, retries, scoped environments, secret redaction, bounded
+  streams and POSIX process supervision for linked nodes; pass bounded,
+  deterministic predecessor context through child-only environment variables.
+- Cancel active commands, queued nodes, delays and retry waits; drain workflows
+  inside `stopRuntime()` and cancel interrupted histories during startup.
+- Replay a selected node and descendants using the current validated graph,
+  atomically seeding retained upstream outcomes and tolerating source pruning.
+- Extend existing v5 databases additively with workflow hook attachments/state,
+  delivery cascades and workflow maintenance scope. Share failure thresholds,
+  timeout/recovery edges and blackout behavior with existing notifications.
+- Add deterministic async, migration/rollback, persistence, maintenance HTTP and
+  UI regressions, API documentation, and a finite offline example with a README
+  animation and reproducible Asciinema source. Canvas pages remain Category 08.
+
 ### Roadmap Category 06 — Workflow domain, DAG validation, and persistence
 
 - Add typed workflow, node, conditional edge and run models with a strict JSON

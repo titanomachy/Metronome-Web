@@ -35,12 +35,27 @@ type
     beater: Beater
     loop: Future[void]
 
+  WorkflowCommandRequest* = object
+    ## A workflow node uses the same admission, environment and supervisor as jobs.
+    ## Inline nodes use an empty job ID; linked nodes retain per-job overlap rules.
+    job*: Job
+    control*: CommandControl
+    context*: seq[EnvBinding]
+    scheduledWorkflowId*: string
+
+  RuntimeShutdown* = proc(): Future[void] {.closure, gcsafe.}
+
 var
   beaters {.threadvar.}: Table[string, Beater]
   runtimeStarted {.threadvar.}: bool
   runtimeStopping {.threadvar.}: bool
   liveBeaters {.threadvar.}: seq[LiveBeater]
   executions {.threadvar.}: seq[CommandExecution]
+  workflowShutdown {.threadvar.}: RuntimeShutdown
+
+proc setWorkflowShutdown*(shutdown: RuntimeShutdown) =
+  ## The workflow module installs its teardown here to avoid a cyclic import.
+  workflowShutdown = shutdown
 
 proc defaultOneShotInput*(): string {.gcsafe.} =
   {.cast(gcsafe).}:
@@ -70,7 +85,8 @@ proc reserveAvailableSlots() =
   for execution in executions:
     if occupiedSlots() >= limit: break
     if execution.control.cancelled or execution.reserved: continue
-    if executions.anyIt(it != execution and it.jobId == execution.jobId and it.reserved): continue
+    if execution.jobId.len > 0 and
+        executions.anyIt(it != execution and it.jobId == execution.jobId and it.reserved): continue
     execution.reserved = true
 
 proc cancelCommands(jobId: string) =
@@ -122,7 +138,8 @@ proc completedRun(job: Job; captured: CommandResult): Run =
   if summaryTruncated or captured.stdoutTruncated or captured.stderrTruncated:
     result.message.add("\n[output truncated]")
 
-proc executeAttempt(job: Job; control: CommandControl): Future[tuple[run: Run, launchFailed: bool]] {.async.} =
+proc executeAttempt(job: Job; control: CommandControl;
+    context: seq[EnvBinding] = @[]): Future[tuple[run: Run, launchFailed: bool]] {.async.} =
   var captured: CommandResult
   var values: seq[string]
   if control.cancelled:
@@ -140,6 +157,7 @@ proc executeAttempt(job: Job; control: CommandControl): Future[tuple[run: Run, l
         let value = decryptSecret(encrypted.get)
         values.add(value)
         environment[reference.envKey] = value
+      for binding in context: environment[binding.key] = binding.value
       captured = await spawnAndMonitorCommand(CommandSpec(command: job.executionCommand,
         workingDirectory: job.workingDirectory, timeoutMs: job.executionTimeoutMs,
         environment: environment), control)
@@ -206,19 +224,50 @@ proc runExecution(job: Job; execution: CommandExecution; jitterMs: int): Future[
 
 proc enqueueOrLaunch(job: Job): Option[CommandExecution] =
   if runtimeStopping or job.state == jsStopped: return
-  let hasWork = executions.anyIt(it.jobId == job.id and not it.control.cancelled)
+  let hasWork = job.id.len > 0 and executions.anyIt(it.jobId == job.id and not it.control.cancelled)
   if hasWork and job.overlapPolicy == opSkip: return
-  let activeForJob = executions.anyIt(it.jobId == job.id and it.reserved)
+  let activeForJob = job.id.len > 0 and executions.anyIt(it.jobId == job.id and it.reserved)
   let cfg = activeAppConfig()
   let canLaunch = occupiedSlots() < cfg.maxConcurrentCommands and not activeForJob and not hasWork
   let supersededQueued = if job.overlapPolicy == opCancelPrevious:
     executions.countIt(it.jobId == job.id and not it.reserved and not it.control.cancelled) else: 0
   if not canLaunch and queuedCount() - supersededQueued >= cfg.maxQueueSize: return
-  if job.overlapPolicy == opCancelPrevious: cancelCommands(job.id)
+  if job.id.len > 0 and job.overlapPolicy == opCancelPrevious: cancelCommands(job.id)
   let execution = CommandExecution(jobId: job.id, reserved: canLaunch, control: CommandControl())
   executions.add(execution)
   reserveAvailableSlots()
   some(execution)
+
+proc executeWorkflowCommand*(request: WorkflowCommandRequest): Future[tuple[run: Run, launchFailed: bool]] {.async.} =
+  ## Await one node's retry chain without writing ordinary job history/hooks.
+  ## A full queue or overlap skip returns status=skipped; cancellation propagates
+  ## through the caller-owned control, including queued and retrying nodes.
+  if request.control.cancelled:
+    return (Run(status: "cancelled"), false)
+  let admitted = enqueueOrLaunch(request.job)
+  if admitted.isNone:
+    return (Run(status: "skipped"), false)
+  let execution = admitted.get
+  execution.control = request.control
+  defer:
+    executions.keepItIf(it != execution)
+    reserveAvailableSlots()
+  while not execution.reserved and not execution.control.cancelled:
+    await sleepAsync(ProcessPollMs)
+  for attempt in 1..request.job.maxRetries + 1:
+    await waitCancellable(execution, max(0, request.job.throttleMs))
+    if not execution.control.cancelled and request.scheduledWorkflowId.len > 0 and
+        (workflowMaintenancePolicy(request.scheduledWorkflowId).suppressRuns or
+        (request.job.id.len > 0 and maintenancePolicy(request.job.id).suppressRuns)):
+      return (Run(status: "skipped"), false)
+    result = await executeAttempt(request.job, execution.control, request.context)
+    result.run.attempt = attempt
+    if result.run.status in ["success", "cancelled"] or execution.control.cancelled or
+        attempt > request.job.maxRetries: return
+    await waitCancellable(execution, retryWaitMs(request.job, attempt))
+    if execution.control.cancelled:
+      result.run.status = "cancelled"
+      return
 
 proc executeWithJitter(jobId: string; jitterMs: int; source = esManual): Future[void] {.async.} =
   let job = getJob(jobId)
@@ -293,15 +342,8 @@ proc validateCronFields*(fields: openArray[string]): array[5, string] =
         raise newException(ValueError,
           "Cron " & names[index] & " contains a token Metronome cannot evaluate")
 
-proc buildBeater(job: Job): Beater =
-  var owner: Beater
-  let callback = proc(): Future[void] {.async, gcsafe.} =
-    if beaters.getOrDefault(job.id) != owner:
-      return
-    await executeScheduledJob(job.id)
-    # A replaced one-shot must not stop a newly saved revision of the job.
-    if job.kind == jkOneShot and beaters.getOrDefault(job.id) == owner:
-      updateJobState(job.id, jsStopped)
+proc scheduleBeater*(job: Job; callback: proc(): Future[void] {.closure, gcsafe.}): Beater =
+  ## Shared Metronome schedule construction; callers own callbacks and fire loops.
   case job.kind
   of jkInterval:
     result = initBeater(
@@ -330,12 +372,22 @@ proc buildBeater(job: Job): Beater =
     result = initTimerBeater(newTimer(job.expression), callback, id = job.id, throttleNum = high(int))
   of jkOneShot:
     result = initBeater(oneShotTime(job), callback, id = job.id, throttleNum = high(int))
-  owner = result
-
   case job.state
   of jsPaused: result.pause()
   of jsStopped: result.stop()
   of jsRunning: discard
+
+proc buildBeater(job: Job): Beater =
+  var owner: Beater
+  let callback = proc(): Future[void] {.async, gcsafe.} =
+    if beaters.getOrDefault(job.id) != owner:
+      return
+    await executeScheduledJob(job.id)
+    # A replaced one-shot must not stop a newly saved revision of the job.
+    if job.kind == jkOneShot and beaters.getOrDefault(job.id) == owner:
+      updateJobState(job.id, jsStopped)
+  result = scheduleBeater(job, callback)
+  owner = result
 
 proc validateJob*(job: Job) {.gcsafe.} =
   ## Parse and evaluate the schedule before persistence, without starting jobs.
@@ -415,6 +467,8 @@ proc stopRuntime*(): Future[void] {.async.} =
     entry.beater.stop()
   for execution in executions:
     execution.control.cancelled = true
+  if workflowShutdown != nil:
+    await workflowShutdown()
   for entry in liveBeaters:
     await entry.loop
   while executions.len > 0 or liveBeaters.anyIt(it.beater.runningCount > 0):
