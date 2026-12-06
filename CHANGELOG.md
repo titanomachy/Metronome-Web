@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+### Roadmap Category 08 — Workflow canvas editor and live run viewer
+
+- Add workflow inventory, creation, graph/history and live run pages with sidebar
+  navigation, admin authoring/hooks, operator execution controls, viewer access,
+  signed-session CSRF and JSON/form/HTMX responses.
+- Build the local, dependency-free HTML/SVG canvas with explicit coordinate
+  transforms, pointer-anchored 25–200% zoom, pan/fit, baseline-relative dragging,
+  16 px grid snapping, bound Bezier connectors and editable branch conditions.
+- Add atomic undo/redo for completed edits, pointer cancellation rollback, node
+  and workflow/schedule inspectors, and validated JSON v1 save/reload without
+  serializing camera or selection state.
+- Overlay live node statuses with preserved stdout/stderr inspection, retry failed
+  polls without moving the view, and expose run cancellation and replay from a
+  selected node. Keep removed historical nodes inspectable on the current layout.
+- Share hook policy fields with job editors, preserve attachments across graph
+  saves, and expose workflow scheduler registration safely on its dispatcher.
+- Add HTTP/RBAC/CSRF regressions and Chromium checks including trusted pointer
+  capture, high-DPI geometry, gesture cleanup, edge binding, history, persistence
+  round-trips and live inspection/replay; add a runnable example and README image.
+
 ### Roadmap Category 07 — Workflow execution, branching, context, and replay
 
 - Add workflow Metronome scheduling, loaded graph snapshots, concurrent DAG

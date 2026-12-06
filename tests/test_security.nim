@@ -5,7 +5,7 @@ import prologue
 import prologue/mocking
 import metronome except newSettings
 
-import ../src/[access, database, metronome_web, models, runtime, security, ui]
+import ../src/[access, database, metronome_web, models, runtime, security, ui, workflow_models]
 import http_helpers
 
 const
@@ -14,7 +14,9 @@ const
   Mutations = ["/jobs", "/jobs/tick", "/jobs/tick/action?action=pause",
     "/playground/deploy", "/jobs/tick/delete", "/terminal", "/notifications", "/notifications/test/test",
     "/notifications/test/delete", "/maintenance", "/maintenance/test/delete",
-    "/secrets", "/secrets/token/delete", "/jobs/bulk?tag=ops&action=pause"]
+    "/secrets", "/secrets/token/delete", "/jobs/bulk?tag=ops&action=pause",
+    "/workflows", "/workflows/validate", "/workflows/test", "/workflows/test/hooks",
+    "/workflows/test/trigger", "/workflows/test/runs/1/cancel", "/workflows/test/runs/1/replay"]
   ReaderPass = "reader-correct-horse-1"
   RunnerPass = "runner-correct-horse-2"
   ManagerPass = "manager-correct-horse-3"
@@ -558,6 +560,20 @@ suite "Dashboard CSRF policy on production routes":
     require readerSession.ctx.response.code == Http303
     require operatorSession.ctx.response.code == Http303
     require adminSession.ctx.response.code == Http303
+    saveWorkflowGraph(Workflow(id: "role-flow", name: "Role flow", nodes: @[
+      WorkflowNode(id: "step", label: "Step", kind: wnCommand, command: "true")]))
+    for session in [readerSession, operatorSession]:
+      let inspected = secured.request(HttpGet, "/workflows/role-flow", session.cookie)
+      check inspected.response.code == Http200
+      check inspected.response.body.contains("data-editable=\"false\"")
+      check not inspected.response.body.contains("data-canvas-action=\"save\"")
+      check not inspected.response.body.contains("Save lifecycle hooks")
+      check secured.request(HttpGet, "/workflows/new", session.cookie).response.code == Http403
+      for path in ["/workflows", "/workflows/validate", "/workflows/role-flow", "/workflows/role-flow/hooks"]:
+        check secured.request(HttpPost, path, session.cookie, session.token).response.code == Http403
+    for path in ["/workflows/role-flow/trigger", "/workflows/role-flow/runs/1/cancel", "/workflows/role-flow/runs/1/replay"]:
+      check secured.request(HttpPost, path, readerSession.cookie, readerSession.token).response.code == Http403
+      check secured.request(HttpPost, path, operatorSession.cookie, operatorSession.token).response.code != Http403
     for path in ["/new", "/playground", "/jobs/tick/edit", "/jobs/tick/delete", "/notifications", "/maintenance"]:
       check secured.request(HttpGet, path, operatorSession.cookie).response.code == Http403
       check secured.request(HttpGet, path, readerSession.cookie).response.code == Http403

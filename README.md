@@ -530,6 +530,89 @@ key makes saved values unrecoverable. Keep the same key across restarts;
 changing it requires re-entering affected secrets. Never place credentials in
 ordinary environment fields or literal command text.
 
+## Workflow canvas
+
+Open **Workflows** to create or inspect a DAG. Admins can add existing jobs,
+inline shell commands and delays; select a card to configure it in the inspector.
+Use **Apply changes** to commit inspector fields, then **Save** to persist the
+graph. Click **Workflow settings** to edit its name, description, lifecycle state
+or manual/interval/cron/timer/one-shot schedule. **Validate** evaluates the graph,
+linked jobs and schedule without writing or executing anything.
+
+![Workflow canvas example with conditional branches](assets/workflow-canvas.png)
+
+| Action | Control |
+| --- | --- |
+| Move around | Drag the background; **Fit to view** frames the graph |
+| Zoom | Wheel at the pointer, or **− / +**; range 25–200% |
+| Move a node | Drag its card; positions snap to a 16 px world grid |
+| Connect nodes | Drag the right output port onto a left input port |
+| Change a branch | Select its curve/label; choose `on_success`, `on_failure`, or `always` |
+| Remove a node/edge | Select it and use **Delete selection** or Delete/Backspace |
+| Undo / redo | Toolbar or Ctrl/Cmd+Z / Ctrl/Cmd+Shift+Z outside text fields |
+
+Each completed move, connection, inspector edit or deletion is one undo step.
+Cancelled pointers restore the previous graph. Camera and selection state stay
+outside JSON and history; the last 100 edits are held in browser memory until a
+page reload. Saving a graph preserves its lifecycle-hook attachments, edited in
+the separate **Lifecycle hooks** form below the canvas.
+
+Operators and admins can **Trigger workflow**, **Cancel run**, and **Replay from
+node**. Viewers can inspect graphs and retained run output. The live run page
+polls every 1.5 seconds until settled, colors node outcomes and displays selected
+stdout/stderr as plain text with whitespace preserved. Poll failures retry while
+keeping the camera, selection and inspector mounted.
+
+Run viewers use the **current layout**, because histories retain node IDs and
+results rather than graph definitions. Removed historical nodes remain
+inspectable as separate cards; newly added nodes are marked `not_in_run`.
+Replay uses current definitions and requires the original node ID set to remain
+unchanged. All displayed run timestamps are UTC.
+
+Browser authoring reserves workflow IDs `new` and `validate` for the creation
+and validation routes. This routing constraint leaves the Nim/JSON domain codec
+unchanged.
+
+These browser routes retain signed-session CSRF and role checks:
+
+| Route | Contract |
+| --- | --- |
+| `GET /workflows`, `/workflows/new`, `/workflows/{id}` | Inventory, admin creation form, graph/history page |
+| `POST /workflows/validate` | Admin validation; no writes |
+| `POST /workflows`, `/workflows/{id}` | Admin create/update of JSON v1, up to 8 MiB; URL IDs are immutable |
+| `POST /workflows/{id}/hooks` | Admin channel attachments using the job hook field names |
+| `POST /workflows/{id}/trigger` | Operator/admin manual run admission |
+| `GET /workflows/{id}/runs/{runId}` and `/status` | Viewer canvas and JSON status/streams; run ownership is checked |
+| `POST /workflows/{id}/runs/{runId}/cancel` and `/replay` | Operator/admin cancellation and replay (`nodeId` form or JSON field) |
+
+Saves accept `Content-Type: application/json` with a signed cookie and
+`X-CSRF-Token`, or form field `document` plus `csrf_token`. JSON saves return
+`workflow` and `href` (201 on creation, 200 on update); actions return `runId`
+and `href` when JSON is requested. Forms redirect with 303, while HTMX requests
+receive `HX-Redirect`. Validation errors return 400, duplicate creation and
+execution/replay conflicts return 409, and missing or mismatched run IDs return
+404. These session routes are separate from the later programmatic REST API.
+
+Run the disposable example from the repository root:
+
+```bash
+nimble c --out:build/examples/workflow_canvas examples/workflow_canvas.nim
+./build/examples/workflow_canvas --serve
+# Open http://127.0.0.1:8081/workflows/release-pipeline; Ctrl+C discards demo data.
+```
+
+[`examples/workflow_canvas.nim`](examples/workflow_canvas.nim) starts an in-memory
+workflow with a linked job, commands, a delay and a failure branch. Existing demo
+job schedules are paused. Without `--serve`, it prints a finite HTML snapshot.
+The screenshot above is the real browser rendering of this example, captured
+with Chromium at 1600 × 1100:
+
+```bash
+chromium --headless --disable-gpu --hide-scrollbars --window-size=1600,1100 \
+  --screenshot=assets/workflow-canvas.png --virtual-time-budget=2000 \
+  http://127.0.0.1:8081/workflows/release-pipeline
+```
+
 ## Workflow documents and persistence
 
 [`workflow_models.nim`](src/workflow_models.nim) defines typed workflow documents,
@@ -542,8 +625,8 @@ Graphs allow 1–1,000 nodes, up to 10,000 edges, and world coordinates within
 The JSON codec uses **`schemaVersion: 1`**, camelCase fields and string enums.
 It checks types and versions before returning a validated document. Manual,
 interval, cron, timer and one-shot schedule headers are stored; expression
-evaluation belongs to the workflow execution engine. Workflows currently use
-the Nim APIs below; the web canvas editor belongs to the next roadmap category.
+evaluation belongs to the workflow execution engine. The web canvas uses the
+same document codec and persistence APIs shown below.
 
 ```nim
 import std/options
@@ -912,6 +995,7 @@ These paths are ignored by Git; tests do not compile executables into `tests/`.
 | Suite | Coverage |
 | --- | --- |
 | [`test_workflow.nim`](tests/test_workflow.nim) | Pure DAG/JSON validation, v5 migration rollback, atomic graphs, run snapshots, references, cascades and retention |
+| [`test_workflow_browser.mjs`](tests/test_workflow_browser.mjs) | HTML/SVG canvas coordinates, trusted pointer capture, cancelled gestures, bound edges, history, save/reload and live output/replay |
 | [`test_workflow_runtime.nim`](tests/test_workflow_runtime.nim) | Async DAG branches/joins, shared admission, context/secrets, cancellation, schedules, hooks, restart and atomic replay |
 | [`test_secrets.nim`](tests/test_secrets.nim) | AEAD authentication, nonce freshness, key permissions, missing/wrong keys, and overlapping redaction |
 | [`test_organization.nim`](tests/test_organization.nim) | v4 migration rollback, tag filtering, atomic editor metadata, references and cascades |
@@ -920,9 +1004,9 @@ These paths are ignored by Git; tests do not compile executables into `tests/`.
 | [`test_runtime.nim`](tests/test_runtime.nim) | Scheduling, queue limits, overlap, retries/jitter, streams, cancellation, and lifecycle |
 | [`test_ui.nim`](tests/test_ui.nim) | Rendered status, timestamps, navigation, and form markup |
 | [`test_dsl.nim`](tests/test_dsl.nim) | Compilation of copied DSL and Playground snippets |
-| [`test_security.nim`](tests/test_security.nim) | CSRF, port configuration, editor validation, and inventory redirects |
+| [`test_security.nim`](tests/test_security.nim) | CSRF, job/workflow role checks, port configuration, editor validation, and inventory redirects |
 | [`test_config.nim`](tests/test_config.nim) | Configuration precedence, validation, file updates, and editor permissions |
-| [`test_http.nim`](tests/test_http.nim) | Production pages/actions, history expansion, trend JSON, filtered exports over handlers and sockets, Playground, and 404s |
+| [`test_http.nim`](tests/test_http.nim) | Workflow JSON/forms, run ownership/replay, hooks, production pages/actions, history expansion, trend JSON, filtered exports over handlers and sockets, Playground, and 404s |
 
 The HTTP and security suites share request/session helpers in
 [`tests/http_helpers.nim`](tests/http_helpers.nim). They keep production routing

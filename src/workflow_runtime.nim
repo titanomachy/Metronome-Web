@@ -300,43 +300,46 @@ proc replayWorkflowRun*(runId: int; startNodeId: string): int =
 proc handleWorkflowError(future: Future[void]) {.gcsafe.} =
   addLog("", "error", "Workflow scheduler callback failed")
 
-proc registerWorkflow*(workflow: Workflow) =
+proc registerWorkflow*(workflow: Workflow) {.gcsafe.} =
   ## Register/replace a persisted schedule without cancelling graph snapshots.
   ## Manual workflows have no beater. Fire loops always carry an error handler.
-  if not initialized or stopping:
-    raise newException(ValueError, "Initialize the workflow runtime before registration")
-  validateWorkflowReferences(workflow, listJobs().mapIt(it.id))
-  var owner: Beater
-  let callback = proc(): Future[void] {.async, gcsafe.} =
-    if beaters.getOrDefault(workflow.id) != owner: return
-    if getWorkflow(workflow.id).isNone:
-      owner.stop()
-      beaters.del workflow.id
-      cancelWorkflowHooks(workflow.id)
-      return
-    discard triggerScheduledWorkflow(workflow.id)
-    if workflow.scheduleKind == wsOneShot and beaters.getOrDefault(workflow.id) == owner:
-      updateWorkflowState(workflow.id, jsStopped)
-  if workflow.scheduleKind != wsManual:
-    owner = scheduleBeater(workflowSchedule(workflow), callback)
-    try:
-      let candidate = owner.fireTime(none(DateTime), now())
-      if candidate.isNone:
-        raise newException(ValueError, "Workflow schedule has no evaluable fire time")
-      if workflow.scheduleKind == wsOneShot and candidate.get.toTime <= now().toTime:
+  # Metronome's schedule evaluation and fire callback lose GC-safety inference.
+  # Registration, callbacks and beaters stay on the owning async dispatcher.
+  {.cast(gcsafe).}:
+    if not initialized or stopping:
+      raise newException(ValueError, "Initialize the workflow runtime before registration")
+    validateWorkflowReferences(workflow, listJobs().mapIt(it.id))
+    var owner: Beater
+    let callback = proc(): Future[void] {.async, gcsafe.} =
+      if beaters.getOrDefault(workflow.id) != owner: return
+      if getWorkflow(workflow.id).isNone:
         owner.stop()
+        beaters.del workflow.id
+        cancelWorkflowHooks(workflow.id)
+        return
+      discard triggerScheduledWorkflow(workflow.id)
+      if workflow.scheduleKind == wsOneShot and beaters.getOrDefault(workflow.id) == owner:
         updateWorkflowState(workflow.id, jsStopped)
-    except UnpackDefect, DivByZeroDefect, OverflowDefect:
-      raise newException(ValueError, "Workflow schedule contains a token Metronome cannot evaluate")
-  if beaters.hasKey(workflow.id):
-    beaters[workflow.id].stop()
-    beaters.del workflow.id
-  if workflow.scheduleKind == wsManual: return
-  beaters[workflow.id] = owner
-  live.keepItIf(not it.loop.finished or it.beater.runningCount > 0)
-  let loop = owner.fire(handleWorkflowError)
-  live.add WorkflowBeater(beater: owner, loop: loop)
-  asyncCheck loop
+    if workflow.scheduleKind != wsManual:
+      owner = scheduleBeater(workflowSchedule(workflow), callback)
+      try:
+        let candidate = owner.fireTime(none(DateTime), now())
+        if candidate.isNone:
+          raise newException(ValueError, "Workflow schedule has no evaluable fire time")
+        if workflow.scheduleKind == wsOneShot and candidate.get.toTime <= now().toTime:
+          owner.stop()
+          updateWorkflowState(workflow.id, jsStopped)
+      except UnpackDefect, DivByZeroDefect, OverflowDefect:
+        raise newException(ValueError, "Workflow schedule contains a token Metronome cannot evaluate")
+    if beaters.hasKey(workflow.id):
+      beaters[workflow.id].stop()
+      beaters.del workflow.id
+    if workflow.scheduleKind == wsManual: return
+    beaters[workflow.id] = owner
+    live.keepItIf(not it.loop.finished or it.beater.runningCount > 0)
+    let loop = owner.fire(handleWorkflowError)
+    live.add WorkflowBeater(beater: owner, loop: loop)
+    asyncCheck loop
 
 proc nextWorkflowRun*(id: string): Option[DateTime] =
   ## Live scheduler forecast; manual/unregistered workflows return none.

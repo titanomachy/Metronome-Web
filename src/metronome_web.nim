@@ -7,7 +7,7 @@ import karax/vdom
 import posix
 
 import access, config, database, models, notifications, organization, playground, runtime, security, secrets, system_metrics, ui
-import workflow_runtime
+import workflow_models, workflow_runtime
 
 export config.configuredPort, config.AppConfig, config.loadAppConfig, config.envAppConfig
 
@@ -200,9 +200,7 @@ proc submittedEditorFields(ctx: Context): Table[string, string] =
         let name = "hook_" & channel.id & "_" & suffix
         result[name] = ctx.getFormParams(name)
 
-proc submittedJobHooks(ctx: Context; jobId: string): seq[JobNotification] =
-  if ctx.getFormParams("hooks_present") != "true":
-    return jobNotifications(jobId)
+proc submittedHooks(ctx: Context): seq[JobNotification] =
   for channel in listNotificationChannels():
     let prefix = "hook_" & channel.id & "_"
     if ctx.getFormParams(prefix & "enabled") != "true": continue
@@ -214,6 +212,10 @@ proc submittedJobHooks(ctx: Context; jobId: string): seq[JobNotification] =
       failureThreshold: ctx.getFormParams(prefix & "threshold").parseIntOr())
     result.add(hook)
   validateJobNotifications(result)
+
+proc submittedJobHooks(ctx: Context; jobId: string): seq[JobNotification] =
+  if ctx.getFormParams("hooks_present") == "true": ctx.submittedHooks()
+  else: jobNotifications(jobId)
 
 proc submittedOrganization(ctx: Context; jobId: string): JobOrganization =
   if ctx.getFormParams("organization_present") != "true": return jobOrganization(jobId)
@@ -780,6 +782,183 @@ proc removeSecret(ctx: Context) {.async, gcsafe.} =
   except ValueError as exc:
     resp htmlResponse(secretsPage(ctx.csrfToken(), ctx.requestUser(), error = exc.msg), Http409)
 
+proc workflowJsonRequest(ctx: Context): bool =
+  ctx.request.getHeaderOrDefault("Content-Type")[0].startsWith("application/json") or
+    ctx.request.getHeaderOrDefault("Accept")[0].contains("application/json")
+
+proc workflowError(ctx: Context; message: string; code: HttpCode) =
+  if ctx.workflowJsonRequest():
+    ctx.response = jsonResponse(%*{"error": message}, code)
+  else:
+    ctx.response = htmlResponse($workflowFeedback(message), code)
+
+proc workflowBrowserRedirect(ctx: Context; href: string) =
+  if ctx.request.getHeaderOrDefault("HX-Request")[0] == "true":
+    ctx.response = htmlResponse($workflowFeedback("Saved."))
+    ctx.response.headers["HX-Redirect"] = href
+  else:
+    ctx.response = redirect(href, Http303)
+
+proc submittedWorkflow(ctx: Context): Workflow =
+  let raw = if ctx.request.getHeaderOrDefault("Content-Type")[0].startsWith("application/json"):
+    ctx.request.body else: ctx.getFormParams("document")
+  if raw.len > 8 * 1024 * 1024:
+    raise newException(ValueError, "Workflow document exceeds 8 MiB")
+  try:
+    result = workflowFromJson(parseJson(raw))
+  except JsonParsingError:
+    raise newException(ValueError, "Malformed workflow JSON")
+  if result.id in ["new", "validate"]:
+    raise newException(ValueError, "Workflow IDs 'new' and 'validate' are reserved by browser routes")
+  validateWorkflowSchedule(result)
+
+proc workflowsOverview(ctx: Context) {.async, gcsafe.} =
+  resp htmlResponse(workflowsPage(ctx.csrfToken(), ctx.requestRole(), ctx.requestUser()))
+
+proc newWorkflow(ctx: Context) {.async, gcsafe.} =
+  let graph = Workflow(id: "workflow-" & newCsrfToken()[0..11], name: "New workflow",
+    nodes: @[WorkflowNode(id: "start", label: "Start", kind: wnCommand,
+      command: "printf 'hello\\n'", x: 64, y: 64)])
+  resp htmlResponse(workflowPage(graph, ctx.csrfToken(), admin, ctx.requestUser(), "/workflows"))
+
+proc workflowDetail(ctx: Context) {.async, gcsafe.} =
+  let graph = getWorkflow(ctx.getPathParams("id"))
+  if graph.isNone:
+    ctx.workflowError("Workflow not found", Http404)
+    return
+  resp htmlResponse(workflowPage(graph.get, ctx.csrfToken(), ctx.requestRole(), ctx.requestUser(),
+    "/workflows/" & graph.get.id))
+
+proc validateWorkflowDocument(ctx: Context) {.async, gcsafe.} =
+  try:
+    discard ctx.submittedWorkflow()
+    if ctx.workflowJsonRequest():
+      resp jsonResponse(%*{"valid": true})
+    else:
+      resp htmlResponse($workflowFeedback("Workflow is valid."))
+  except ValueError as exc:
+    ctx.workflowError(exc.msg, Http400)
+
+proc saveWorkflowDocument(ctx: Context) {.async, gcsafe.} =
+  let id = ctx.getPathParams("id")
+  if id.len > 0 and getWorkflow(id).isNone:
+    ctx.workflowError("Workflow not found", Http404)
+    return
+  try:
+    let graph = ctx.submittedWorkflow()
+    if id.len > 0 and graph.id != id:
+      raise newException(ValueError, "Workflow ID must match the URL")
+    if id.len == 0 and getWorkflow(graph.id).isSome:
+      ctx.workflowError("A workflow with this ID already exists", Http409)
+      return
+    saveWorkflowGraph(graph)
+    registerWorkflow(graph)
+    let href = "/workflows/" & graph.id
+    if ctx.workflowJsonRequest():
+      resp jsonResponse(%*{"workflow": workflowToJson(getWorkflow(graph.id).get), "href": href},
+        if id.len == 0: Http201 else: Http200)
+    else:
+      ctx.workflowBrowserRedirect(href)
+  except ValueError as exc:
+    ctx.workflowError(exc.msg, Http400)
+
+proc workflowRunForRequest(ctx: Context): Option[WorkflowRun] =
+  result = getWorkflowRun(ctx.getPathParams("runId").parseIntOr())
+  if result.isSome and result.get.workflowId != ctx.getPathParams("id"):
+    result = none(WorkflowRun)
+
+proc workflowRunData(run: WorkflowRun): JsonNode =
+  result = %*{"id": run.id, "workflowId": run.workflowId, "status": $run.status,
+    "startedAt": run.startedAt & "Z", "completedAt": newJNull(), "nodes": []}
+  if run.completedAt.isSome: result["completedAt"] = %(run.completedAt.get & "Z")
+  for node in workflowNodeRuns(run.id):
+    result["nodes"].add %*{"nodeId": node.nodeId, "status": $node.status,
+      "exitCode": node.exitCode, "durationMs": node.durationMs,
+      "stdout": node.stdout, "stderr": node.stderr}
+
+proc workflowRunView(ctx: Context) {.async, gcsafe.} =
+  let run = ctx.workflowRunForRequest()
+  if run.isNone:
+    ctx.workflowError("Workflow run not found", Http404)
+    return
+  resp htmlResponse(workflowRunPage(getWorkflow(run.get.workflowId).get, run.get,
+    workflowRunData(run.get), ctx.csrfToken(), ctx.requestRole(), ctx.requestUser()))
+
+proc workflowRunStatus(ctx: Context) {.async, gcsafe.} =
+  let run = ctx.workflowRunForRequest()
+  if run.isNone:
+    ctx.workflowError("Workflow run not found", Http404)
+    return
+  resp jsonResponse(workflowRunData(run.get))
+
+proc workflowRunRedirect(ctx: Context; workflowId: string; runId: int) =
+  let href = "/workflows/" & workflowId & "/runs/" & $runId
+  if ctx.workflowJsonRequest():
+    ctx.response = jsonResponse(%*{"runId": runId, "href": href})
+  else:
+    ctx.workflowBrowserRedirect(href)
+
+proc triggerWorkflowRoute(ctx: Context) {.async, gcsafe.} =
+  let id = ctx.getPathParams("id")
+  if getWorkflow(id).isNone:
+    ctx.workflowError("Workflow not found", Http404)
+    return
+  try:
+    ctx.workflowRunRedirect(id, triggerWorkflow(id))
+  except ValueError as exc:
+    ctx.workflowError(exc.msg, Http409)
+
+proc cancelWorkflowRoute(ctx: Context) {.async, gcsafe.} =
+  let run = ctx.workflowRunForRequest()
+  if run.isNone:
+    ctx.workflowError("Workflow run not found", Http404)
+  elif not cancelWorkflowRun(run.get.id):
+    ctx.workflowError("Workflow run is already settled", Http409)
+  else:
+    ctx.workflowRunRedirect(run.get.workflowId, run.get.id)
+
+proc submittedReplayNode(ctx: Context): string =
+  if not ctx.request.getHeaderOrDefault("Content-Type")[0].startsWith("application/json"):
+    return ctx.getFormParams("nodeId")
+  if ctx.request.body.len > 4096:
+    raise newException(ValueError, "Replay request is too large")
+  try:
+    let payload = parseJson(ctx.request.body)
+    if payload.kind != JObject or not payload.hasKey("nodeId") or payload["nodeId"].kind != JString:
+      raise newException(ValueError, "Replay requires a nodeId string")
+    result = payload["nodeId"].getStr
+  except JsonParsingError:
+    raise newException(ValueError, "Malformed replay JSON")
+
+proc replayWorkflowRoute(ctx: Context) {.async, gcsafe.} =
+  let run = ctx.workflowRunForRequest()
+  if run.isNone:
+    ctx.workflowError("Workflow run not found", Http404)
+    return
+  var nodeId: string
+  try:
+    nodeId = ctx.submittedReplayNode()
+  except ValueError as exc:
+    ctx.workflowError(exc.msg, Http400)
+    return
+  try:
+    ctx.workflowRunRedirect(run.get.workflowId, replayWorkflowRun(run.get.id, nodeId))
+  except ValueError as exc:
+    ctx.workflowError(exc.msg, Http409)
+
+proc saveWorkflowHooks(ctx: Context) {.async, gcsafe.} =
+  let id = ctx.getPathParams("id")
+  if getWorkflow(id).isNone:
+    ctx.workflowError("Workflow not found", Http404)
+    return
+  try:
+    if ctx.getFormParams("hooks_present") != "true":
+      raise newException(ValueError, "Workflow hook form marker is required")
+    replaceWorkflowNotifications(id, ctx.submittedHooks())
+    ctx.workflowBrowserRedirect("/workflows/" & id)
+  except ValueError as exc:
+    ctx.workflowError(exc.msg, Http400)
+
 proc newDashboardApp*(cfg: AppConfig; installShutdownHook = true): Prologue =
   ## Assemble the production middleware and routes without starting services.
   ## Initialize storage and the runtime separately before serving requests.
@@ -806,6 +985,7 @@ proc newDashboardApp*(cfg: AppConfig; installShutdownHook = true): Prologue =
   app.use(staticFileMiddleware("public", "node_modules/htmx.org/dist"))
   app.addRoute("/app.css", redirectTo("public/app.css"), HttpGet)
   app.addRoute("/app.js", redirectTo("public/app.js"), HttpGet)
+  app.addRoute("/workflow_canvas.js", redirectTo("public/workflow_canvas.js"), HttpGet)
   app.addRoute("/favicon.svg",
     redirectTo("public/favicon.svg", mimetype = "image/svg+xml", charset = ""), HttpGet)
   for pngIcon in ["/favicon-32x32.png", "/apple-touch-icon.png",
@@ -822,6 +1002,18 @@ proc newDashboardApp*(cfg: AppConfig; installShutdownHook = true): Prologue =
   app.addRoute("/logout", logoutSubmit(authMgr), HttpPost)
   app.addRoute("/", home, HttpGet)
   app.addRoute("/new", newJob, HttpGet, middlewares = [requireRole(admin)])
+  app.addRoute("/workflows", workflowsOverview, HttpGet)
+  app.addRoute("/workflows/new", newWorkflow, HttpGet, middlewares = [requireRole(admin)])
+  app.addRoute("/workflows/validate", validateWorkflowDocument, HttpPost, middlewares = [requireRole(admin)])
+  app.addRoute("/workflows", saveWorkflowDocument, HttpPost, middlewares = [requireRole(admin)])
+  app.addRoute("/workflows/{id}", workflowDetail, HttpGet)
+  app.addRoute("/workflows/{id}", saveWorkflowDocument, HttpPost, middlewares = [requireRole(admin)])
+  app.addRoute("/workflows/{id}/hooks", saveWorkflowHooks, HttpPost, middlewares = [requireRole(admin)])
+  app.addRoute("/workflows/{id}/trigger", triggerWorkflowRoute, HttpPost, middlewares = [requireRole(operator)])
+  app.addRoute("/workflows/{id}/runs/{runId}", workflowRunView, HttpGet)
+  app.addRoute("/workflows/{id}/runs/{runId}/status", workflowRunStatus, HttpGet)
+  app.addRoute("/workflows/{id}/runs/{runId}/cancel", cancelWorkflowRoute, HttpPost, middlewares = [requireRole(operator)])
+  app.addRoute("/workflows/{id}/runs/{runId}/replay", replayWorkflowRoute, HttpPost, middlewares = [requireRole(operator)])
   app.addRoute("/jobs", jobsOverview, HttpGet)
   app.addRoute("/logs", logsOverview, HttpGet)
   app.addRoute("/logs/export", logsExport, HttpGet)

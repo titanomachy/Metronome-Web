@@ -41,3 +41,5 @@ task testBrowser, "Verify editor serialization with real HTMX in headless Chromi
   exec "node tests/test_form_browser.mjs"
   exec "nimble c --out:build/tests/dashboard_fixture tests/dashboard_fixture.nim"
   exec "node tests/test_dashboard_browser.mjs"
+  exec "nimble c --out:build/tests/workflow_fixture tests/workflow_fixture.nim"
+  exec "node tests/test_workflow_browser.mjs"

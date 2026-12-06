@@ -8,7 +8,7 @@ import ../src/security
 
 proc request*(app: Prologue; verb: HttpMethod; path: string;
     cookie = ""; token = ""; fields: openArray[(string, string)] = [];
-    headers: openArray[(string, string)] = []): Context =
+    headers: openArray[(string, string)] = []; body = ""): Context =
   var jar = initCookieJar()
   if cookie.len > 0:
     jar.parse(cookie)
@@ -26,8 +26,10 @@ proc request*(app: Prologue; verb: HttpMethod; path: string;
     requestHeaders.add(name, value)
   if not requestHeaders.hasKey("Host"):
     requestHeaders["Host"] = "127.0.0.1:8080"
-  app.runOnce(initMockingRequest(verb, requestHeaders, url,
-    cookies = jar, formParams = form, queryParams = query))
+  var mocked = initMockingRequest(verb, requestHeaders, url,
+    cookies = jar, formParams = form, queryParams = query)
+  mocked.nativeRequest.body = body
+  app.runOnce(mocked)
 
 proc cookiePairs*(ctx: Context): string =
   var pairs: seq[string]

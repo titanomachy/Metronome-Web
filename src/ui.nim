@@ -2,7 +2,7 @@ import std/[json, nativesockets, options, os, strformat, strutils, tables, times
 
 import karax/[karaxdsl, vdom]
 
-import access, config, database, models, organization, playground, runtime, security
+import access, config, database, models, organization, playground, runtime, security, workflow_models
 
 export PlaygroundCode
 
@@ -88,6 +88,7 @@ proc sidebar(active: string; role: Role): VNode =
     nav(class = "sidebar-nav"):
       navItem("Dashboard", "dashboard", "/", active)
       navItem("Jobs", "work", "/jobs", active)
+      navItem("Workflows", "account_tree", "/workflows", active)
       navItem("Logs", "terminal", "/logs", active)
       if role == admin:
         navItem("Playground", "code", "/playground", active)
@@ -197,11 +198,13 @@ proc pageHead(titleText: string; scripts: openArray[string]): VNode =
 
 proc document(title, active: string; content: VNode; showSearch = true;
     searchForm = ""; searchValue = ""; topbarTitle = "";
-    includeCharts = false; role = admin; csrf = ""; user = ""): string =
+    includeCharts = false; role = admin; csrf = ""; user = "";
+    extraScripts: openArray[string] = []): string =
   var scripts = @["/htmx.min.js"]
   if includeCharts:
     scripts.add("/echarts.min.js")
   scripts.add("/app.js")
+  scripts.add(extraScripts)
   let page = buildHtml(html(lang = "en", class = "dark")):
     pageHead(title & " · Metronome", scripts)
     body:
@@ -1311,11 +1314,10 @@ proc hookCheckbox(name, caption: string; selected: bool): VNode =
       input(`type` = "checkbox", name = name, value = "true")
     text caption
 
-proc jobHookFields(jobId: string; submitted: Table[string, string]): VNode =
+proc hookFields(attached: seq[JobNotification]; submitted: Table[string, string]): VNode =
   if databaseStatus().readLatency.isNone:
     return buildHtml(p(class = "form-help")):
       text "Lifecycle hook settings are unavailable while storage is closed."
-  let attached = jobNotifications(jobId)
   let channels = listNotificationChannels()
   result = buildHtml(section(class = "hook-fields")):
     h3:
@@ -1353,6 +1355,10 @@ proc jobHookFields(jobId: string; submitted: Table[string, string]): VNode =
             text "CONSECUTIVE FAILURE THRESHOLD"
           input(`type` = "number", name = prefix & "threshold", min = "1", max = "1000",
             value = submitted.getOrDefault(prefix & "threshold", $hook.failureThreshold), required = "")
+
+proc jobHookFields(jobId: string; submitted: Table[string, string]): VNode =
+  let attached = if databaseStatus().readLatency.isSome: jobNotifications(jobId) else: @[]
+  hookFields(attached, submitted)
 
 proc organizationFields(jobId: string; submitted: Table[string, string]): VNode =
   var organization: JobOrganization
@@ -2139,3 +2145,129 @@ proc secretsPage*(csrf = ""; user = ""; error = ""): string =
             text "Value hidden"
           hookPostButton("/secrets/" & name & "/delete", "Delete secret", csrf)
   document("Secrets", "secrets", body, false, csrf = csrf, user = user)
+
+proc workflowFeedback*(message: string): VNode =
+  ## Escaped HTMX response for validation and mutation errors.
+  buildHtml(tdiv(id = "workflow-feedback", role = "status", class = "form-help")):
+    text message
+
+proc workflowPost(action, caption, csrf: string): VNode =
+  buildHtml(form(action = action, `method` = "post")):
+    csrfField(csrf)
+    button(`type` = "submit", class = "ghost-button"):
+      text caption
+
+proc workflowsPage*(csrf = ""; role = admin; user = ""): string =
+  ## Workflow inventory with role-scoped authoring and execution controls.
+  let content = buildHtml(tdiv(class = "page-canvas")):
+    section(class = "panel workflow-list"):
+      h2:
+        text "Workflows"
+      if role == admin:
+        a(class = "primary-button", href = "/workflows/new"):
+          text "New workflow"
+      let workflows = listWorkflows()
+      if workflows.len == 0:
+        p:
+          text "No workflows yet. Create a graph of jobs, commands and delays."
+      for graph in workflows:
+        article(class = "workflow-list-row"):
+          a(href = "/workflows/" & graph.id):
+            strong:
+              text graph.name
+          span(class = "form-help"):
+            text $graph.scheduleKind & " · " & $graph.state
+          if role != viewer:
+            workflowPost("/workflows/" & graph.id & "/trigger", "Trigger", csrf)
+  document("Workflows", "workflows", content, showSearch = false, role = role, csrf = csrf, user = user)
+
+proc canvasButton(action, caption: string): VNode =
+  buildHtml(button(`type` = "button", class = "ghost-button", `data-canvas-action` = action)):
+    text caption
+
+proc workflowCanvas(graph: Workflow; csrf: string; role: Role; saveUrl: string;
+    runData: JsonNode): VNode =
+  var jobs = newJArray()
+  for job in listJobs(): jobs.add %*{"id": job.id}
+  result = buildHtml(section(id = "workflow-editor", class = "workflow-editor",
+      `data-document` = $workflowToJson(graph), `data-jobs` = $jobs,
+      `data-save-url` = saveUrl, `data-csrf` = csrf,
+      `data-editable` = $(role == admin and runData.isNil), `data-operator` = $(role != viewer))):
+    tdiv(class = "workflow-toolbar"):
+      if role == admin and runData.isNil:
+        canvasButton("settings", "Workflow settings")
+        canvasButton("add-command", "+ Command")
+        canvasButton("add-job", "+ Job")
+        canvasButton("add-delay", "+ Delay")
+        canvasButton("undo", "Undo")
+        canvasButton("redo", "Redo")
+        canvasButton("validate", "Validate")
+        canvasButton("save", "Save")
+      canvasButton("zoom-out", "−")
+      span(id = "workflow-zoom"):
+        text "100%"
+      canvasButton("zoom-in", "+")
+      canvasButton("fit", "Fit to view")
+    workflowFeedback("")
+    tdiv(class = "workflow-workspace"):
+      tdiv(id = "workflow-stage", class = "workflow-stage", tabindex = "0",
+          `aria-label` = "Workflow canvas; drag background to pan, scroll to zoom"):
+        tdiv(id = "workflow-world", class = "workflow-world")
+      aside(id = "workflow-inspector", class = "workflow-inspector", `aria-label` = "Node inspector")
+    p(class = "form-help"):
+      text "Drag the background to pan · Scroll to zoom · Fit to view"
+      if role == admin and runData.isNil:
+        text " · Drag nodes to move (16 px grid) · Connect an output port to an input port · Ctrl/Cmd+Z to undo"
+    noscript:
+      text "JavaScript is required for the workflow canvas."
+  if not runData.isNil:
+    result.setAttr("data-run", $runData)
+    result.setAttr("data-status-url", "/workflows/" & graph.id & "/runs/" & $runData["id"].getInt & "/status")
+
+proc workflowPage*(graph: Workflow; csrf: string; role: Role; user, saveUrl: string): string =
+  ## Graph editor for admins, inspectable graph and history for other roles.
+  let content = buildHtml(tdiv(class = "page-canvas workflow-page")):
+    tdiv(class = "workflow-heading"):
+      h2:
+        text graph.name
+      if role != viewer and saveUrl != "/workflows":
+        workflowPost("/workflows/" & graph.id & "/trigger", "Trigger workflow", csrf)
+    workflowCanvas(graph, csrf, role, saveUrl, nil)
+    if saveUrl != "/workflows":
+      section(class = "panel workflow-list"):
+        h3:
+          text "Recent runs (UTC)"
+        let runs = recentWorkflowRuns(graph.id)
+        if runs.len == 0:
+          p:
+            text "No runs yet."
+        for run in runs:
+          a(class = "workflow-list-row", href = "/workflows/" & graph.id & "/runs/" & $run.id):
+            text "#" & $run.id & " · " & $run.status & " · " & run.startedAt & " UTC · " & $run.triggerSource
+      if role == admin:
+        form(class = "panel workflow-list", action = "/workflows/" & graph.id & "/hooks", `method` = "post"):
+          csrfField(csrf)
+          hookFields(workflowNotifications(graph.id), initTable[string, string]())
+          button(`type` = "submit", class = "ghost-button"):
+            text "Save lifecycle hooks"
+  document(graph.name, "workflows", content, showSearch = false, role = role, csrf = csrf, user = user,
+    extraScripts = ["/workflow_canvas.js"])
+
+proc workflowRunPage*(graph: Workflow; run: WorkflowRun; runData: JsonNode;
+    csrf: string; role: Role; user: string): string =
+  ## Live status overlays use retained node snapshots on the current graph layout.
+  let content = buildHtml(tdiv(class = "page-canvas workflow-page")):
+    tdiv(class = "workflow-heading"):
+      h2:
+        text graph.name & " · Run #" & $run.id
+      a(class = "ghost-button", href = "/workflows/" & graph.id):
+        text "Back to workflow"
+      if role != viewer and run.completedAt.isNone:
+        workflowPost("/workflows/" & graph.id & "/runs/" & $run.id & "/cancel", "Cancel run", csrf)
+    p(class = "form-help"):
+      text "Current graph layout; historical graph definitions are not retained. Select a node to inspect captured output."
+    p(id = "workflow-run-status", role = "status"):
+      text $run.status & " · Started " & run.startedAt & " UTC"
+    workflowCanvas(graph, csrf, role, "", runData)
+  document("Workflow run", "workflows", content, showSearch = false, role = role, csrf = csrf, user = user,
+    extraScripts = ["/workflow_canvas.js"])

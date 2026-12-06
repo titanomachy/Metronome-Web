@@ -8,7 +8,7 @@ import nim_sqlite
 import prologue
 import prologue/mocking
 
-import ../src/[config, database, metronome_web, models, notifications, playground, runtime, security, secrets, ui, workflow_models]
+import ../src/[config, database, metronome_web, models, notifications, playground, runtime, security, secrets, ui, workflow_models, workflow_runtime]
 import http_helpers
 
 const JobFields = [("name", "http-job"), ("scheduler_type", "interval"),
@@ -40,6 +40,7 @@ suite "Production HTTP routes and handlers":
       job.state = jsPaused
       updateJob(job)
     initRuntime()
+    initWorkflowRuntime()
     let app = newDashboardApp()
     app.middlewares.insert(mockingMiddleware(), 0)
     let session = app.browser()
@@ -49,6 +50,132 @@ suite "Production HTTP routes and handlers":
     closeDatabase()
     if hadDb: putEnv("METRONOME_DB", previousDb)
     else: delEnv("METRONOME_DB")
+
+  test "workflow editor validates atomically and round-trips the versioned document":
+    var graph = Workflow(id: "http-flow", name: "<Workflow>", nodes: @[
+      WorkflowNode(id: "first", label: "<First>", kind: wnCommand,
+        command: "printf '<output>'", x: -32, y: 48)])
+    let fields = [("document", $workflowToJson(graph))]
+    check app.request(HttpGet, "/workflows", session.cookie).response.code == Http200
+    let editor = app.request(HttpGet, "/workflows/new", session.cookie)
+    check editor.response.code == Http200
+    check editor.response.body.contains("/workflow_canvas.js")
+    check app.request(HttpPost, "/workflows", session.cookie, fields = fields).response.code == Http403
+    let validated = app.request(HttpPost, "/workflows/validate", session.cookie, session.token, fields = fields)
+    check validated.response.code == Http200
+    check getWorkflow(graph.id).isNone
+    let saved = app.request(HttpPost, "/workflows", session.cookie, session.token, fields = fields)
+    check saved.response.code == Http303
+    require getWorkflow(graph.id).isSome
+    check getWorkflow(graph.id).get.nodes == graph.nodes
+    check app.request(HttpPost, "/workflows", session.cookie, session.token, fields = fields).response.code == Http409
+    let page = app.request(HttpGet, "/workflows/http-flow", session.cookie)
+    check page.response.code == Http200
+    check page.response.body.contains("&lt;Workflow&gt;")
+    check not page.response.body.contains("<First>")
+    check app.request(HttpPost, "/workflows/http-flow", session.cookie, session.token,
+      fields = [("document", $ %*{"schemaVersion": 1})]).response.code == Http400
+    # Cycle rejected before storage writes (the encoder also validates).
+    var cyclic = workflowToJson(getWorkflow("http-flow").get)
+    cyclic["edges"].add %*{"id": "loop", "sourceNodeId": "first", "targetNodeId": "first"}
+    check app.request(HttpPost, "/workflows/http-flow", session.cookie, session.token,
+      fields = [("document", $cyclic)]).response.code == Http400
+    check getWorkflow("http-flow").get.nodes.len == 1
+    let mismatch = Workflow(id: "other", name: "Other", nodes: getWorkflow("http-flow").get.nodes)
+    check app.request(HttpPost, "/workflows/http-flow", session.cookie, session.token,
+      fields = [("document", $workflowToJson(mismatch))]).response.code == Http400
+
+  test "canvas JSON writes require header CSRF, reject malformed schedules and preserve hooks":
+    var graph = Workflow(id: "json-flow", name: "JSON flow", nodes: @[
+      WorkflowNode(id: "run", label: "Run", kind: wnCommand, command: "printf 'safe'")])
+    let jsonHeaders = @[("Content-Type", "application/json"), ("Accept", "application/json")]
+    let signedHeaders = jsonHeaders & @[(CsrfHeaderName, session.token)]
+    check app.request(HttpPost, "/workflows", session.cookie,
+      headers = jsonHeaders, body = $workflowToJson(graph)).response.code == Http403
+    check app.request(HttpPost, "/workflows", headers = signedHeaders,
+      body = $workflowToJson(graph)).response.code == Http403
+    check app.request(HttpPost, "/workflows", session.cookie, headers = signedHeaders,
+      body = "{").response.code == Http400
+    for reserved in ["new", "validate"]:
+      var document = workflowToJson(graph)
+      document["id"] = %reserved
+      check app.request(HttpPost, "/workflows", session.cookie, headers = signedHeaders,
+        body = $document).response.code == Http400
+      check getWorkflow(reserved).isNone
+    let saved = app.request(HttpPost, "/workflows", session.cookie,
+      headers = signedHeaders, body = $workflowToJson(graph))
+    check saved.response.code == Http201
+    check workflowFromJson(parseJson(saved.response.body)["workflow"]).nodes == graph.nodes
+    graph.scheduleKind = wsCron
+    graph.expression = "bad cron"
+    check app.request(HttpPost, "/workflows/json-flow", session.cookie,
+      headers = signedHeaders, body = $workflowToJson(graph)).response.code == Http400
+    check getWorkflow(graph.id).get.scheduleKind == wsManual
+    graph = getWorkflow(graph.id).get
+    graph.name = "Updated JSON"
+    let updated = app.request(HttpPost, "/workflows/json-flow", session.cookie,
+      headers = signedHeaders, body = $workflowToJson(graph))
+    check updated.response.code == Http200
+    check getWorkflow(graph.id).get.name == graph.name
+    let htmxSave = app.request(HttpPost, "/workflows/json-flow", session.cookie, session.token,
+      fields = [("document", $workflowToJson(graph))], headers = [("HX-Request", "true")])
+    check htmxSave.response.code == Http200
+    check htmxSave.response.headers["HX-Redirect"] == @["/workflows/json-flow"]
+    saveNotificationChannel(NotificationChannel(id: "flow-alert", name: "Alert", kind: ckCommand, target: "true"))
+    let hooks = [("hooks_present", "true"), ("hook_flow-alert_enabled", "true"),
+      ("hook_flow-alert_failure", "true"), ("hook_flow-alert_threshold", "2")]
+    check app.request(HttpPost, "/workflows/json-flow/hooks", session.cookie, session.token,
+      fields = hooks).response.code == Http303
+    check workflowNotifications(graph.id)[0].failureThreshold == 2
+    check app.request(HttpGet, "/workflows/json-flow", session.cookie).response.body.contains("hook_flow-alert_threshold")
+    check app.request(HttpPost, "/workflows/json-flow", session.cookie,
+      headers = signedHeaders, body = $workflowToJson(graph)).response.code == Http200
+    check workflowNotifications(graph.id).len == 1
+    check app.request(HttpPost, "/workflows/json-flow/hooks", session.cookie, session.token,
+      fields = [("hooks_present", "true"), ("hook_flow-alert_enabled", "true"),
+        ("hook_flow-alert_threshold", "0")]).response.code == Http400
+    check workflowNotifications(graph.id)[0].failureThreshold == 2
+
+  test "workflow run routes enforce ownership, cancellation and replay errors":
+    for id in ["route-flow", "other-flow"]:
+      saveWorkflowGraph(Workflow(id: id, name: id, nodes: @[
+        WorkflowNode(id: "wait", label: "Wait", kind: wnDelay, delayMs: 5000)]))
+    check app.request(HttpPost, "/workflows/route-flow/trigger", session.cookie).response.code == Http403
+    let triggered = app.request(HttpPost, "/workflows/route-flow/trigger", session.cookie, session.token)
+    check triggered.response.code == Http303
+    let runId = recentWorkflowRuns("route-flow")[0].id
+    let runPath = "/workflows/route-flow/runs/" & $runId
+    check app.request(HttpGet, runPath, session.cookie).response.code == Http200
+    check app.request(HttpGet, runPath & "/status", session.cookie).response.code == Http200
+    check app.request(HttpPost, "/workflows/route-flow/trigger", session.cookie, session.token).response.code == Http409
+    let foreignPath = "/workflows/other-flow/runs/" & $runId
+    for path in [foreignPath, foreignPath & "/status"]:
+      check app.request(HttpGet, path, session.cookie).response.code == Http404
+    for suffix in ["/cancel", "/replay"]:
+      check app.request(HttpPost, foreignPath & suffix, session.cookie, session.token).response.code == Http404
+    check app.request(HttpPost, runPath & "/replay", session.cookie, session.token,
+      fields = [("nodeId", "wait")]).response.code == Http409
+    check app.request(HttpPost, runPath & "/cancel", session.cookie, session.token).response.code == Http303
+    for _ in 0..<100:
+      if getWorkflowRun(runId).get.completedAt.isSome: break
+      waitFor sleepAsync(10)
+    check getWorkflowRun(runId).get.status == wrCancelled
+    check app.request(HttpPost, runPath & "/cancel", session.cookie, session.token).response.code == Http409
+    check app.request(HttpPost, runPath & "/replay", session.cookie, session.token,
+      fields = [("nodeId", "missing")]).response.code == Http409
+    check app.request(HttpPost, runPath & "/replay", session.cookie,
+      headers = [("Content-Type", "application/json"), (CsrfHeaderName, session.token)],
+      body = "{").response.code == Http400
+    check app.request(HttpPost, runPath & "/replay", session.cookie,
+      headers = [("Content-Type", "application/json"), (CsrfHeaderName, session.token)],
+      body = "{\"nodeId\":5}").response.code == Http400
+    let replayed = app.request(HttpPost, runPath & "/replay", session.cookie,
+      headers = [("Content-Type", "application/json"), (CsrfHeaderName, session.token)],
+      body = "{\"nodeId\":\"wait\"}")
+    check replayed.response.code == Http200
+    check parseJson(replayed.response.body)["runId"].getInt > runId
+    for path in ["/workflows/missing", "/workflows/route-flow/runs/999999"]:
+      check app.request(HttpGet, path, session.cookie).response.code == Http404
 
   test "secrets management is write-only including errors and restricted deletion":
     let previousKey = getEnv("METRONOME_SECRET_KEY")
