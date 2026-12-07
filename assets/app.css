@@ -594,3 +594,11 @@
     .workflow-inspector { max-height: 400px; border-left: 0; border-top: 1px solid #1e2a37; }
   }
 }
+
+/* Host telemetry keeps capacity percentages separate from load averages. */
+.host-window { display: flex; align-items: center; gap: .75rem; margin-top: 1rem; font-size: .75rem; color: var(--color-on-surface-variant, #8b9eb0); }
+.host-window select { min-width: 0; flex: 1; }
+.host-capacity-values { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .5rem; margin: .75rem 0; }
+.host-capacity-values span, .host-capacity-values strong { display: block; font-size: .75rem; }
+.host-capacity-values strong { font-family: "JetBrains Mono", monospace; font-size: 1rem; margin-top: .25rem; }
+.host-capacity-chart { height: 180px; }

@@ -1,0 +1,28 @@
+[Unit]
+Description=Metronome Web scheduler
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=metronome
+Group=metronome
+WorkingDirectory=/opt/metronome-web
+StateDirectory=metronome-web
+StateDirectoryMode=0700
+UMask=0077
+Environment=HOST=127.0.0.1
+Environment=PORT=8080
+Environment=PROLOGUE_DEBUG=false
+Environment=METRONOME_AUTH_FILE=/etc/metronome-web/auth.cfg
+ExecStartPre=/usr/bin/test -s /etc/metronome-web/auth.cfg
+ExecStart=/opt/metronome-web/build/metronome_web --config=/var/lib/metronome-web/metronome.cfg
+Restart=always
+RestartSec=3
+KillSignal=SIGTERM
+KillMode=mixed
+TimeoutStopSec=30
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

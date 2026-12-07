@@ -10,6 +10,7 @@ import { promisify } from 'node:util';
 const execute = promisify(execFile);
 const telemetryPaths = ['/partials/server-status', '/partials/scheduler-runtime'];
 const failedPolls = new Set();
+let metricsUnavailable = false;
 const pathKey = (path) => {
   const url = new URL(path, 'http://localhost');
   const query = url.searchParams.toString();
@@ -31,17 +32,23 @@ const scripts = Object.fromEntries(await Promise.all(Object.entries({
 }).map(async ([url, file]) => [url, await readFile(file)])));
 const server = createServer((request, response) => {
   const route = pathKey(request.url);
-  if (scripts[request.url]) {
+  if (scripts[new URL(request.url, 'http://localhost').pathname]) {
     response.setHeader('Content-Type', 'text/javascript');
-    response.end(scripts[request.url]);
+    response.end(scripts[new URL(request.url, 'http://localhost').pathname]);
   } else if (request.method === 'POST' && request.url === '/terminal') {
     response.writeHead(404, { 'Content-Type': 'text/html' });
     response.end('<pre id="terminal-result">Unknown job: missing</pre>');
-  } else if (request.url === '/api/system-load') {
+  } else if (route.startsWith('/fixture/metrics-')) {
+    metricsUnavailable = route.endsWith('unavailable');
+    response.end('ok');
+  } else if (route.startsWith('/api/system-load')) {
+    if (metricsUnavailable) { response.writeHead(503).end(); return; }
     response.setHeader('Content-Type', 'application/json');
-    response.end(JSON.stringify({ windowHours: 6, cpuCount: 4, samples: [{
-      time: new Date().toISOString(), oneMinute: 0.1, fiveMinutes: 0.2, fifteenMinutes: 0.3,
-    }] }));
+    const hours = { '6h': 6, '24h': 24, '7d': 168 }[new URL(request.url, 'http://localhost').searchParams.get('window')];
+    const sample = { time: new Date().toISOString(), oneMinute: 0.1, fiveMinutes: 0.2,
+      fifteenMinutes: 0.3, memUsedPct: 60, diskUsedPct: 40, rootDiskUsedPct: hours === 168 ? null : 20 };
+    response.end(JSON.stringify({ windowHours: hours, cpuCount: 4,
+      aggregation: hours === 6 ? 'minute' : 'hourly', samples: [sample], latest: sample }));
   } else if (telemetryPaths.includes(request.url) && !failedPolls.has(request.url)) {
     failedPolls.add(request.url);
     response.writeHead(503).end();
@@ -56,7 +63,7 @@ const server = createServer((request, response) => {
     response.setHeader('Content-Type', 'text/html');
     response.end(pages[route].replace(/<link\b[^>]*>/g, '').replace('</head>',
       '<style>.log-line{height:30px;margin:0}#system-load-chart{width:500px;height:200px}' +
-      '#run-trends-chart{width:800px;height:420px}</style>' +
+      '#host-capacity-chart{width:500px;height:180px}#run-trends-chart{width:800px;height:420px}</style>' +
       '<script defer src="/browser-checks.js"></script></head>'));
   } else {
     response.writeHead(404).end();
@@ -68,6 +75,7 @@ try {
   for (const path of ['/secrets', '/jobs?tag=ops', '/notifications', '/maintenance', '/jobs/tick/edit', '/', '/logs', '/jobs/tick', '/jobs/tick?page=2',
     '/logs?job=tick&level=error&q=100%25_%20%2B&limit=50']) {
     failedPolls.clear();
+    metricsUnavailable = false;
     const { stdout } = await execute(process.env.CHROMIUM || 'chromium', [
       '--headless', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage',
       '--no-first-run', '--no-default-browser-check', `--user-data-dir=${profile}`,

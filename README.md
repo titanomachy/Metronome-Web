@@ -37,7 +37,9 @@ process-group signals. Windows is not currently supported.
 Webhook hostname resolution requires `getent` (glibc NSS utilities on Linux).
 HTTPS hooks use OpenSSL and system CA certificates; builds enable `-d:ssl`.
 
-Nim 2.2.10 or newer, Node.js, npm, and a C compiler are required.
+Nim 2.2.10 or newer, Node.js, npm, a C compiler, and the standalone
+Tailwind CSS CLI are required for development. Node/npm install the local HTMX
+and ECharts assets; there is no frontend bundler.
 SQLite is compiled into the application through `nim_sqlite` / `sqlite3_abi`.
 
 ```bash
@@ -46,7 +48,12 @@ cd Metronome-Web
 
 # Install the declared backend and frontend dependencies.
 nimble install -d
-npm install
+npm ci
+
+# Install the standalone Tailwind CLI (Linux x86-64; use your platform's asset).
+mkdir -p build
+curl -fL https://github.com/tailwindlabs/tailwindcss/releases/download/v4.3.2/tailwindcss-linux-x64 -o build/tailwindcss
+chmod +x build/tailwindcss
 
 # Build both assets and the server.
 npm run build:css
@@ -428,6 +435,49 @@ timeline; paused pages retain hypothetical schedule forecasts.
 Logs refresh their entries every four seconds, preserving the terminal's scroll
 position and any focused command input. Reload the page to update the dashboard's
 job counts and next-fire countdown.
+
+## Host telemetry
+
+The dashboard shows host load averages and a separate memory/disk percentage
+chart. Select **6 hours** for minute samples, or **24 hours / 7 days** for hourly
+rollups. Sampling runs every minute; times and axes use UTC.
+
+![Host telemetry example with synthetic data](assets/screenshot-host-metrics.png)
+
+Memory uses Linux `MemTotal - MemAvailable`, excluding reclaimable cache. Disk
+usage uses `statvfs` available blocks on both the database and root filesystems,
+including blocks reserved from the service account as used. These are host
+metrics, not per-process or cgroup quotas. Missing capacity readings display
+`--` and gaps rather than zero. An in-memory database uses the working directory
+for its database filesystem reading.
+
+`GET /api/system-load?window=6h|24h|7d` retains `windowHours`,
+`sampleIntervalSeconds`, `cpuCount` and `samples`. Each point retains `time`,
+`oneMinute`, `fiveMinutes`, `fifteenMinutes` and adds nullable `memUsedPct`,
+`diskUsedPct`, `rootDiskUsedPct`. Longer windows average load and memory and take
+the maximum disk usage per UTC hour; each hourly point includes `loadMax` and
+`samples`. `latest` holds the most recent minute sample within six hours, or
+`null`, independently of the selected history window. Invalid windows return
+400. Responses remain authenticated and `no-store`.
+
+SQLite retains seven hours of raw samples and 30 days of hourly
+`host_metric_rollups`, independently of execution-history retention. The v6
+extension backfills available raw history once, before pruning. It never
+rebuilds rollups after raw rows expire.
+
+## Install as an app and deploy
+
+On HTTPS or localhost, supported browsers can install Metronome Web through
+their install menu. The local manifest uses standalone display and the existing
+192/512px app icons. A minimal worker caches only explicitly versioned static
+assets; pages, login, APIs and actions require a reachable server.
+
+The [deployment guide](docs/DEPLOYMENT.md) covers release builds, service-account
+permissions, persistent SQLite/configuration/keys, backups, upgrades and PWA
+cache versions. It includes a [Caddy site](docs/caddy/Caddyfile.example) for TLS
+and a [systemd service](docs/systemd/metronome-web.service.example) with graceful
+SIGTERM handling and automatic restart. Change `public/asset-version.txt` when
+cached scripts/styles change and deploy the rebuilt binary and assets together.
 
 ## Schedule validation
 
@@ -814,6 +864,19 @@ PWA support remain in Category 10.
 
 ## Examples
 
+[`examples/host_metrics.nim`](examples/host_metrics.nim) builds synthetic minute
+and hourly telemetry in memory without starting the scheduler or running
+commands. Run it with `--serve` to explore the real charts and PWA on loopback:
+
+```sh
+nimble c --out:build/examples/host_metrics examples/host_metrics.nim
+./build/examples/host_metrics
+./build/examples/host_metrics --serve  # http://127.0.0.1:8082; PORT overrides it
+```
+
+The host telemetry screenshot above uses this example; data is illustrative.
+
+
 [`examples/programmatic_api.nim`](examples/programmatic_api.nim) exercises
 Bearer authentication, atomic imports, webhook triggers, output history,
 JSON/DSL transfers, health, metrics, audit and revocation without a listener or
@@ -1113,6 +1176,8 @@ These paths are ignored by Git; tests do not compile executables into `tests/`.
 | [`test_secrets.nim`](tests/test_secrets.nim) | AEAD authentication, nonce freshness, key permissions, missing/wrong keys, and overlapping redaction |
 | [`test_organization.nim`](tests/test_organization.nim) | v4 migration rollback, tag filtering, atomic editor metadata, references and cascades |
 | [`test_notifications.nim`](tests/test_notifications.nim) | Threshold/recovery edges, blackouts, URL/address protection, bounded mock dispatch and local HTTP/command transports |
+| [`test_system_metrics.nim`](tests/test_system_metrics.nim) | Linux memory/disk boundaries, live sampling, nullable metrics, hourly averages and 30-day retention |
+| [`test_pwa.mjs`](tests/test_pwa.mjs), [`test_pwa_browser.mjs`](tests/test_pwa_browser.mjs) | Manifest/icons, static-only versioned cache, upgrades, real Chromium registration and network-only private routes |
 | [`test_database.nim`](tests/test_database.nim) | SQLite upgrades including v6 token/audit rollback and retention, atomic imports, rollups, pagination, filtered logs, streams and integrity |
 | [`test_runtime.nim`](tests/test_runtime.nim) | Scheduling, queue limits, overlap, retries/jitter, streams, cancellation, and lifecycle |
 | [`test_ui.nim`](tests/test_ui.nim) | Rendered status, timestamps, navigation, and form markup |
@@ -1246,6 +1311,8 @@ nim doc --outdir:build/docs src/database.nim
 Generate API/interchange and access documentation with:
 
 ```bash
+nim doc --outdir:build/docs src/system_metrics.nim
+nim doc --outdir:build/docs src/ui.nim
 nim doc --outdir:build/docs src/api.nim
 nim doc --outdir:build/docs src/exchange.nim
 nim doc --outdir:build/docs src/access.nim

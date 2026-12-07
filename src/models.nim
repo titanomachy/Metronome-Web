@@ -148,11 +148,19 @@ type
     suppressRuns*, suppressHooks*: bool
 
   SystemLoadSample* = object
+    ## Host readings at a canonical UTC instant. Capacity is 0..100 percent;
+    ## missing OS data stays none, including older persisted load-only samples.
     sampledAt*: string
     oneMinute*: float
     fiveMinutes*: float
     fifteenMinutes*: float
     cpuCount*: int
+    memUsedPct*, diskUsedPct*, rootDiskUsedPct*: Option[float]
+
+  HostMetricRollup* = object
+    sample*: SystemLoadSample ## Hourly averages; disk percentages are maxima.
+    loadMax*: float
+    samples*: int
 
   ApiToken* = object
     id*, name*, role*, tokenPrefix*, tokenHash*, createdBy*, createdAt*: string

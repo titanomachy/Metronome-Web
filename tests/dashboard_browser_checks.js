@@ -160,6 +160,43 @@ document.addEventListener('DOMContentLoaded', async () => {
       check(options.xAxis[0].axisPointer.label.formatter({ value: instant }) ===
         '2030-01-02 03:04:05 UTC', 'Tooltip uses local timezone');
     }
+    if (chartElement) {
+      const selector = document.querySelector('#host-metric-window');
+      const loadChart = window.echarts.getInstanceByDom(chartElement);
+      const capacity = window.echarts.getInstanceByDom(document.querySelector('#host-capacity-chart'));
+      await until(() => capacity.getOption().series?.length === 3);
+      check(capacity.getOption().yAxis[0].max === 100, 'Capacity is not a percentage axis');
+      check(document.querySelector('#host-memory-current').textContent === '60.0%', 'Memory reading missing');
+      for (const [window, hours] of [['24h', 24], ['7d', 168], ['6h', 6]]) {
+        selector.value = window;
+        selector.dispatchEvent(new Event('change', { bubbles: true }));
+        await until(() => document.querySelector('#system-load-meta').textContent.includes(hours === 6 ? 'minute' : 'hourly') &&
+          Math.abs(loadChart.getOption().xAxis[0].max - loadChart.getOption().xAxis[0].min - hours * 3600000) < 1000);
+        check(loadChart.getOption().series.length === 3, 'Window switch lost legacy load series');
+        check(capacity.getOption().useUTC === true, 'Capacity chart uses browser timezone');
+        if (hours === 168) {
+          check(capacity.getOption().series[2].data[0][1] === null, 'Unavailable disk rendered as zero');
+          check(document.querySelector('#host-root-disk-current').textContent === '--', 'Unavailable disk current is stale');
+          check(loadChart.getOption().xAxis[0].axisLabel.formatter(Date.UTC(2030, 0, 2, 3, 4)) ===
+            '01-02 03:04 UTC', 'Long window labels lost UTC date');
+        }
+      }
+    }
+    if (chartElement) {
+      const selector = document.querySelector('#host-metric-window');
+      await fetch('/fixture/metrics-unavailable');
+      selector.value = '24h'; selector.dispatchEvent(new Event('change', { bubbles: true }));
+      await until(() => document.querySelector('#system-load-meta').textContent === 'Metrics temporarily unavailable');
+      check(document.querySelector('#system-load-current').textContent === '--', 'Failed load request left stale reading');
+      check(document.querySelector('#host-memory-current').textContent === '--', 'Failed capacity request left stale reading');
+      await fetch('/fixture/metrics-available');
+      // A quick change while a request is pending must settle on the last choice.
+      for (const window of ['24h', '7d', '6h']) {
+        selector.value = window; selector.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+      await until(() => document.querySelector('#system-load-meta').textContent.includes('minute'));
+      check(document.querySelector('#host-memory-current').textContent === '60.0%', 'Capacity did not recover');
+    }
     const trends = document.getElementById('run-trends-chart');
     if (trends) {
       const chart = window.echarts.getInstanceByDom(trends);

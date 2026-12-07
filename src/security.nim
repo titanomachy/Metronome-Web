@@ -54,7 +54,7 @@ proc parseHostAuthority*(value: string): tuple[host: string; port: int] =
 
 proc isStaticAssetPath*(path: string): bool =
   path in ["/app.css", "/app.js", "/workflow_canvas.js", "/htmx.min.js", "/echarts.min.js",
-    "/favicon.svg", "/favicon-32x32.png", "/apple-touch-icon.png"] or
+    "/favicon.svg", "/favicon-32x32.png", "/apple-touch-icon.png", "/manifest.json", "/sw.js"] or
     path.startsWith("/fonts/") or path.startsWith("/icons/") or path.startsWith("/public/")
 
 proc browserOriginAllowed(ctx: Context): bool =
@@ -97,7 +97,8 @@ proc csrfProtection*(): HandlerAsync =
     var issueCookie = false
     if staticAsset:
       # staticFileResponse writes to the socket directly before defer runs.
-      ctx.response.setHeader("Cache-Control", "private, max-age=3600")
+      ctx.response.setHeader("Cache-Control", if ctx.request.path in ["/sw.js", "/public/sw.js"]:
+        "no-store" else: "private, max-age=3600")
       ctx.response.setHeader("Referrer-Policy", "same-origin")
     # Rendering replaces the response, so stamp headers and newly issued cookies
     # on the final response (including early rejection and error responses).

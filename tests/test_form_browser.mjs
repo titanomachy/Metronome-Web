@@ -18,9 +18,9 @@ const scripts = {
   '/browser-checks.js': await readFile('tests/form_browser_checks.js'),
 };
 const server = createServer((request, response) => {
-  if (scripts[request.url]) {
+  if (scripts[new URL(request.url, 'http://localhost').pathname]) {
     response.setHeader('Content-Type', 'text/javascript');
-    response.end(scripts[request.url]);
+    response.end(scripts[new URL(request.url, 'http://localhost').pathname]);
   } else if (request.method === 'POST' && request.url === '/playground/deploy') {
     response.writeHead(400, { 'Content-Type': 'text/html' });
     response.end('<div id="playground-result">Line 2: invalid declaration</div>');
@@ -29,7 +29,7 @@ const server = createServer((request, response) => {
     let html = (request.url === '/playground' ? playground : request.url === '/error' ? error : normal)
       .replace(/<link\b[^>]*>/g, '')
       .replace('</head>', '<script defer src="/browser-checks.js"></script></head>');
-    if (request.url === '/?no-app') html = html.replace(/<script\b[^>]*src="\/app.js"[^>]*><\/script>/, '');
+    if (request.url === '/?no-app') html = html.replace(/<script\b[^>]*src="\/app.js(?:\?[^"]*)?"[^>]*><\/script>/, '');
     response.setHeader('Content-Type', 'text/html');
     response.end(html);
   }

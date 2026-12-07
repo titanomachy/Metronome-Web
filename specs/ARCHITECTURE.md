@@ -162,6 +162,30 @@ Starting in Category 01, `src/database.nim` tracks applied integer versions in `
   - Category 09 implements tokens and audit; Category 10 extends v6 idempotently with host metrics inside the startup transaction. Active API tokens persist; revoked metadata and audit history follow configured history retention.
   - `system_load_samples`: add `mem_used_pct REAL`, `disk_used_pct REAL`; add `host_metric_rollups(bucket_hour TEXT PRIMARY KEY, load_1_avg REAL, load_1_max REAL, mem_pct_avg REAL, disk_pct_max REAL, samples INTEGER NOT NULL)` retained up to 30 days.
 
+### Category 10 telemetry and static asset contracts
+
+- Extend v6 inside the existing startup transaction with nullable capacity fields
+  and `host_metric_rollups`; table existence is the one-time backfill marker.
+  `root_disk_used_pct` / `root_disk_pct_max` distinguish both required filesystems.
+  Additional load-5/load-15 averages preserve the existing three chart series;
+  `mem_samples` weights memory averages correctly when readings are unavailable.
+  Raw history lasts seven hours; hourly UTC buckets retain an inclusive 30-day
+  boundary. Startup, telemetry writes and explicit pruning all enforce retention.
+- `/api/system-load?window=6h|24h|7d` keeps the default minute response fields and
+  adds nullable capacity percentages. Longer windows use hourly load/memory
+  averages and disk maxima, with sample counts/load maxima; `latest` remains an
+  independent current minute sample (within six hours), never an hourly maximum.
+- `public/asset-version.txt` is embedded in HTML static URLs and worker registration;
+  change it whenever cached bytes change and rebuild/deploy both binary and assets.
+  The worker intercepts only same-origin allowlisted versioned static GETs, omits
+  credentials on network reads, validates response types and removes its older
+  caches. All authenticated HTML, API JSON, navigation and mutations remain on
+  network. There is deliberately no offline authenticated application shell.
+- Preserve the existing icons and local asset paths. `npm run build:css` and
+  `watch:css` use `build/tailwindcss` (standalone CLI), while npm installs runtime
+  HTMX/ECharts only. Deployment uses loopback Prologue behind Caddy with preserved
+  Host/overwritten scheme, and a systemd unit with persistent writable state.
+
 ### Category 09 interchange contract and implementation decisions
 
 - `src/api.nim` owns versioned REST serialization/handlers and is installed by `src/metronome_web.nim`; `src/exchange.nim` owns configuration codecs. These cohesive modules keep browser routing separate from programmatic transport without another service layer.

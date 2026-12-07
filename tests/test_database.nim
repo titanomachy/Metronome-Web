@@ -20,6 +20,30 @@ suite "Metronome dashboard persistence":
   teardown:
     removeTestDatabase()
 
+  test "v6 host extension rolls back and backfills legacy samples exactly once":
+    let db = openDatabase(TestDb)
+    defer: db.close()
+    db.exec("DROP TRIGGER rollup_host_sample")
+    db.exec("DROP TABLE host_metric_rollups")
+    for column in ["mem_used_pct", "disk_used_pct", "root_disk_used_pct"]:
+      db.exec("ALTER TABLE system_load_samples DROP COLUMN " & column)
+    db.exec("INSERT INTO system_load_samples(sampled_at,load_1,load_5,load_15,cpu_count) VALUES (?,2,3,4,8)", timestamp())
+    db.exec("CREATE VIEW host_metric_rollups AS SELECT 1 AS bucket_hour")
+    expect SqliteError: initDatabase()
+    check db.value("SELECT COUNT(*) FROM pragma_table_info('system_load_samples') WHERE name='mem_used_pct'").get.fromDb(int) == 0
+    check db.value("SELECT COUNT(*) FROM system_load_samples").get.fromDb(int) == 1
+    db.exec("DROP VIEW host_metric_rollups")
+    initDatabase()
+    require hostMetricRollups().len == 1
+    check hostMetricRollups()[0].samples == 1
+    check hostMetricRollups()[0].sample.memUsedPct.isNone
+    check recentSystemLoad()[0].diskUsedPct.isNone
+    db.exec("DELETE FROM system_load_samples")
+    initDatabase()
+    check hostMetricRollups()[0].samples == 1
+    check db.value("SELECT MAX(version) FROM schema_migrations").get.fromDb(int) == 6
+    check jobExists("tick")
+
   test "v6 upgrades existing data atomically and persists token revocation":
     let db = openDatabase(TestDb)
     defer: db.close()

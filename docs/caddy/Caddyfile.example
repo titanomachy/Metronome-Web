@@ -1,0 +1,9 @@
+# Replace this hostname; point its DNS to this server and allow ports 80/443.
+scheduler.example.com {
+	reverse_proxy 127.0.0.1:8080 {
+		# Preserve the public authority used by login and CSRF verification.
+		header_up Host {http.request.hostport}
+		# Overwrite client input; only Caddy can reach the loopback upstream.
+		header_up X-Forwarded-Proto {scheme}
+	}
+}

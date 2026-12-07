@@ -749,8 +749,12 @@ suite "Production HTTP routes and handlers":
     let response = app.request(HttpGet, "/api/system-load")
     require response.response.code == Http200
     check response.response.headers["content-type"][0].startsWith("application/json")
-    check parseJson(response.response.body) == %* {
-      "windowHours": 6, "sampleIntervalSeconds": 60, "cpuCount": 0, "samples": []}
+    let body = parseJson(response.response.body)
+    check body["windowHours"].getInt == 6
+    check body["sampleIntervalSeconds"].getInt == 60
+    check body["cpuCount"].getInt == 0
+    check body["samples"].len == 0
+    check body["latest"].kind == JNull
 
   test "load API filters six hours orders samples and emits explicit UTC":
     let reference = now().utc
@@ -762,11 +766,41 @@ suite "Production HTTP routes and handlers":
         fiveMinutes: load + 1, fifteenMinutes: load + 2, cpuCount: cpus))
     let response = app.request(HttpGet, "/api/system-load")
     require response.response.code == Http200
-    check parseJson(response.response.body) == %* {
-      "windowHours": 6, "sampleIntervalSeconds": 60, "cpuCount": 8,
-      "samples": [
-        {"time": older & "Z", "oneMinute": 0.25, "fiveMinutes": 1.25, "fifteenMinutes": 2.25},
-        {"time": newer & "Z", "oneMinute": 0.75, "fiveMinutes": 1.75, "fifteenMinutes": 2.75}]}
+    let body = parseJson(response.response.body)
+    check body["windowHours"].getInt == 6
+    check body["cpuCount"].getInt == 8
+    check body["samples"].len == 2
+    for (index, time, load) in [(0, older, 0.25), (1, newer, 0.75)]:
+      let point = body["samples"][index]
+      check point["time"].getStr == time & "Z"
+      check point["oneMinute"].getFloat == load
+      check point["fiveMinutes"].getFloat == load + 1
+      check point["fifteenMinutes"].getFloat == load + 2
+      check point["memUsedPct"].kind == JNull
+    check body["latest"]["time"].getStr == newer & "Z"
+
+  test "host telemetry selects bounded hourly windows with current capacity separate":
+    let reference = now().utc
+    for age in [0, 8, 48, 200]:
+      addSystemLoadSample(SystemLoadSample(
+        sampledAt: timestamp(reference - initDuration(hours = age)),
+        oneMinute: age.float, cpuCount: 4, memUsedPct: some(60.0),
+        diskUsedPct: some(40.0), rootDiskUsedPct: some(20.0)))
+    for (window, hours, count) in [("6h", 6, 1), ("24h", 24, 2), ("7d", 168, 3)]:
+      let response = app.request(HttpGet, "/api/system-load?window=" & window)
+      require response.response.code == Http200
+      let body = parseJson(response.response.body)
+      check body["windowHours"].getInt == hours
+      check body["samples"].len == count
+      check body["sampleIntervalSeconds"].getInt == (if hours == 6: 60 else: 3600)
+      check body["latest"]["memUsedPct"].getFloat == 60
+      check body["latest"]["diskUsedPct"].getFloat == 40
+      check body["latest"]["rootDiskUsedPct"].getFloat == 20
+      if hours > 6:
+        check body["samples"][0]["samples"].getInt == 1
+        check body["samples"][0]["loadMax"].kind == JFloat
+      check response.response.headers["cache-control"][0] == "no-store"
+    check app.request(HttpGet, "/api/system-load?window=30d").response.code == Http400
 
   test "playground deploys edited declarations without touching the seeded jobs":
     let code = PlaygroundCode.replace("Log buffer processed", "Playground HTTP check")
@@ -1004,6 +1038,18 @@ scheduler schedules:
         check response.headers["referrer-policy"] == "same-origin"
         check not response.headers.hasKey("set-cookie")
         check response.body.startsWith("\x89PNG\r\n\x1a\n")
+      for (path, mime) in [("/manifest.json", "application/manifest+json"),
+          ("/sw.js?v=" & StaticAssetVersion, "application/javascript")]:
+        let response = client.get("http://127.0.0.1:" & $port & path)
+        check response.code == Http200
+        check response.headers["content-type"] == mime
+        check not response.headers.hasKey("set-cookie")
+        check response.headers["cache-control"] == (if path.startsWith("/sw.js"):
+          "no-store" else: "private, max-age=3600")
+        if path == "/manifest.json":
+          check parseJson(response.body)["display"].getStr == "standalone"
+        else:
+          check response.body.contains("self.addEventListener('fetch'")
       let missing = client.get("http://127.0.0.1:" & $port & "/fonts/missing.woff2")
       check missing.code == Http404
       check missing.headers["cache-control"] == "no-store"

@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### Roadmap Category 10 — Host telemetry, PWA, and deployment
+
+- Add Linux memory usage and database/root filesystem usage beside load averages,
+  preserving unavailable readings as null. Extend v6 atomically with nullable
+  samples and weighted hourly rollups, one-time backfill and 30-day retention.
+- Extend `/api/system-load` without removing existing fields; add selectable
+  6h/24h/7d histories, current readings and separate ECharts capacity/load panels.
+- Add a standalone PWA manifest using existing icons, versioned static URLs and
+  a minimal static-only worker. Never cache private pages, APIs or mutations;
+  verify cache behavior in deterministic tests and real Chromium.
+- Add Caddy/systemd templates and a deployment guide covering TLS headers,
+  service-account permissions, graceful shutdown, persistent keys and upgrades.
+  Use the standalone Tailwind binary for npm CSS build/watch commands and remove
+  the npm Tailwind build dependencies.
+- Add a finite synthetic telemetry example, README screenshot, metric/migration,
+  HTTP/security/browser regressions and generated Nim module documentation.
+
 ### Roadmap Category 09 — REST API, tokens, transfers, metrics, and audit
 
 - Add atomic SQLite v6 upgrades for indexed API credentials and audit history,

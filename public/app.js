@@ -1,4 +1,11 @@
 (() => {
+  const staticVersion = new URL(document.currentScript.src).searchParams.get('v');
+  if (staticVersion && 'serviceWorker' in navigator && window.isSecureContext) {
+    navigator.serviceWorker.register(`/sw.js?v=${encodeURIComponent(staticVersion)}`, {
+      scope: '/', updateViaCache: 'none',
+    }).catch((error) => console.error('Static asset worker unavailable', error));
+  }
+
   const systemLoadCharts = new WeakMap();
   const loadColors = ['#00f5ff', '#00ff9d', '#ffcc00'];
   const timeFormatter = new Intl.DateTimeFormat('en-GB', {
@@ -73,162 +80,153 @@
     }
   };
 
-  const systemLoadSeries = (name, field, color, samples, withArea = false) => ({
-    name,
+  const hostSeries = (definition, samples) => ({
+    name: definition.name,
     type: 'line',
-    data: samples.map((sample) => [new Date(sample.time).getTime(), sample[field]]),
+    data: samples.map((sample) => [Date.parse(sample.time), sample[definition.field] ?? null]),
     smooth: 0.25,
     showSymbol: samples.length < 2,
     symbol: 'circle',
-    symbolSize: samples.length < 2 ? 9 : 6,
-    lineStyle: { color, width: withArea ? 2.5 : 1.5, opacity: withArea ? 1 : 0.78 },
-    itemStyle: { color },
+    symbolSize: 6,
+    lineStyle: { color: definition.color, width: 2 },
+    itemStyle: { color: definition.color },
     emphasis: { focus: 'series' },
-    areaStyle: withArea ? {
-      color: new window.echarts.graphic.LinearGradient(0, 0, 0, 1, [
-        { offset: 0, color: 'rgba(0, 245, 255, 0.28)' },
-        { offset: 1, color: 'rgba(0, 245, 255, 0.01)' },
-      ]),
-    } : undefined,
   });
 
-  const systemLoadOptions = (payload) => {
-    const samples = payload.samples || [];
-    const now = Date.now();
-    const windowStart = now - (payload.windowHours || 6) * 60 * 60 * 1000;
+  const hostChartOptions = (payload) => ({
+    useUTC: true,
+    animationDuration: 350,
+    backgroundColor: 'transparent',
+    grid: { left: 7, right: 8, top: 32, bottom: 25, containLabel: true },
+    legend: {
+      top: 2, left: 0, itemWidth: 12, itemHeight: 3, itemGap: 12,
+      textStyle: { color: '#8b9eb0', fontFamily: 'JetBrains Mono', fontSize: 9 },
+    },
+    tooltip: {
+      trigger: 'axis', backgroundColor: '#192121', borderColor: '#2e3637',
+      textStyle: { color: '#dce4e4', fontFamily: 'JetBrains Mono', fontSize: 11 },
+      valueFormatter: (value) => value == null ? 'Unavailable' : Number(value).toFixed(2),
+    },
+    xAxis: {
+      type: 'time',
+      min: Date.now() - (payload.windowHours || 6) * 60 * 60 * 1000,
+      max: Date.now(), boundaryGap: false, splitNumber: 3,
+      axisPointer: { label: {
+        formatter: ({ value }) => `${new Date(value).toISOString().slice(0, 19).replace('T', ' ')} UTC`,
+      } },
+      axisLine: { lineStyle: { color: '#2e3637' } }, axisTick: { show: false },
+      axisLabel: {
+        color: '#8b9eb0', fontFamily: 'JetBrains Mono', fontSize: 9, hideOverlap: true,
+        formatter: (value) => payload.windowHours > 6
+          ? `${new Date(value).toISOString().slice(5, 16).replace('T', ' ')} UTC`
+          : `${timeFormatter.format(value)} UTC`,
+      },
+      splitLine: { show: false },
+    },
+    yAxis: {
+      type: 'value', min: 0, splitNumber: 3,
+      axisLine: { show: false }, axisTick: { show: false },
+      axisLabel: {
+        color: '#8b9eb0', fontFamily: 'JetBrains Mono', fontSize: 9,
+        formatter: (value) => Number(value).toFixed(value < 10 ? 1 : 0),
+      },
+      splitLine: { lineStyle: { color: 'rgba(139, 158, 176, 0.12)' } },
+    },
+  });
 
-    return {
-      useUTC: true,
-      animationDuration: 350,
-      backgroundColor: 'transparent',
-      color: loadColors,
-      aria: {
-        enabled: true,
-        description: 'Host load averages over the last six hours.',
-      },
-      grid: { left: 7, right: 8, top: 32, bottom: 25, containLabel: true },
-      legend: {
-        top: 2,
-        left: 0,
-        itemWidth: 12,
-        itemHeight: 3,
-        itemGap: 12,
-        textStyle: { color: '#8b9eb0', fontFamily: 'JetBrains Mono', fontSize: 9 },
-      },
-      tooltip: {
-        trigger: 'axis',
-        backgroundColor: '#192121',
-        borderColor: '#2e3637',
-        textStyle: { color: '#dce4e4', fontFamily: 'JetBrains Mono', fontSize: 11 },
-        axisPointer: { lineStyle: { color: 'rgba(0, 245, 255, 0.4)' } },
-        valueFormatter: (value) => Number(value).toFixed(2),
-      },
-      xAxis: {
-        type: 'time',
-        min: windowStart,
-        max: now,
-        boundaryGap: false,
-        splitNumber: 3,
-        axisPointer: {
-          label: {
-            formatter: ({ value }) => `${new Date(value).toISOString().slice(0, 19).replace('T', ' ')} UTC`,
-          },
-        },
-        axisLine: { lineStyle: { color: '#2e3637' } },
-        axisTick: { show: false },
-        axisLabel: {
-          color: '#8b9eb0',
-          fontFamily: 'JetBrains Mono',
-          fontSize: 9,
-          hideOverlap: true,
-          formatter: (value) => `${timeFormatter.format(value)} UTC`,
-        },
-        splitLine: { show: false },
-      },
-      yAxis: {
-        type: 'value',
-        min: 0,
-        splitNumber: 3,
-        axisLine: { show: false },
-        axisTick: { show: false },
-        axisLabel: {
-          color: '#8b9eb0',
-          fontFamily: 'JetBrains Mono',
-          fontSize: 9,
-          formatter: (value) => Number(value).toFixed(value < 10 ? 1 : 0),
-        },
-        splitLine: { lineStyle: { color: 'rgba(139, 158, 176, 0.12)' } },
-      },
-      series: [
-        systemLoadSeries('1 min', 'oneMinute', loadColors[0], samples, true),
-        systemLoadSeries('5 min', 'fiveMinutes', loadColors[1], samples),
-        systemLoadSeries('15 min', 'fifteenMinutes', loadColors[2], samples),
-      ],
-      graphic: samples.length === 0 ? [{
-        type: 'text',
-        left: 'center',
-        top: 'middle',
-        style: {
-          text: 'WAITING FOR LOAD SAMPLES',
-          fill: '#8b9eb0',
-          font: '10px JetBrains Mono',
-        },
-      }] : [],
-    };
+  const systemLoadOptions = (payload) => ({
+    ...hostChartOptions(payload),
+    aria: { enabled: true, description: `Host load averages over ${payload.windowHours} hours.` },
+    series: [
+      { name: '1 min', field: 'oneMinute', color: loadColors[0] },
+      { name: '5 min', field: 'fiveMinutes', color: loadColors[1] },
+      { name: '15 min', field: 'fifteenMinutes', color: loadColors[2] },
+    ].map((definition) => hostSeries(definition, payload.samples || [])),
+  });
+
+  const capacityOptions = (payload) => {
+    const options = hostChartOptions(payload);
+    options.yAxis.max = 100;
+    options.yAxis.axisLabel.formatter = (value) => `${value}%`;
+    options.tooltip.valueFormatter = (value) => value == null ? 'Unavailable' : `${Number(value).toFixed(1)}%`;
+    options.aria = { enabled: true, description: 'Host memory and filesystem usage percentages.' };
+    options.series = [
+      { name: 'Memory', field: 'memUsedPct', color: '#00ff9d' },
+      { name: 'DB disk', field: 'diskUsedPct', color: '#ffcc00' },
+      { name: 'Root disk', field: 'rootDiskUsedPct', color: '#c4a0ff' },
+    ].map((definition) => hostSeries(definition, payload.samples || []));
+    return options;
   };
 
-  const refreshSystemLoadChart = async (element, chart) => {
+  const hostWindow = () => document.querySelector('#host-metric-window')?.value || '6h';
+  const displayHostCapacity = (latest) => {
+    for (const [id, field] of [['host-memory-current', 'memUsedPct'],
+      ['host-disk-current', 'diskUsedPct'], ['host-root-disk-current', 'rootDiskUsedPct']]) {
+      const target = document.getElementById(id);
+      if (target) target.textContent = latest?.[field] == null ? '--' : `${Number(latest[field]).toFixed(1)}%`;
+    }
+  };
+
+  const refreshSystemLoadChart = async (element, charts) => {
     if (element.dataset.loadPending) return;
     element.dataset.loadPending = 'true';
+    const selectedWindow = hostWindow();
     const current = document.querySelector('#system-load-current');
     const metadata = document.querySelector('#system-load-meta');
-
     try {
-      const response = await fetch('/api/system-load', {
-        headers: { Accept: 'application/json' },
-        cache: 'no-store',
+      const response = await fetch(`/api/system-load?window=${selectedWindow}`, {
+        headers: { Accept: 'application/json' }, cache: 'no-store',
       });
       if (!response.ok) throw new Error(`Metrics request failed (${response.status})`);
       const payload = await response.json();
+      if (hostWindow() !== selectedWindow) return;
       const samples = payload.samples || [];
-      const latest = samples[samples.length - 1];
-
-      chart.setOption(systemLoadOptions(payload), true);
+      const latest = payload.latest;
+      charts.load.setOption(systemLoadOptions(payload), true);
+      charts.capacity.setOption(capacityOptions(payload), true);
       if (current) current.textContent = latest ? Number(latest.oneMinute).toFixed(2) : '--';
-      if (metadata) {
-        const sampleLabel = samples.length === 1 ? 'sample' : 'samples';
-        metadata.textContent = samples.length === 1
-          ? `${payload.cpuCount || '--'} CPU cores · next point in under a minute`
-          : `${payload.cpuCount || '--'} CPU cores · ${samples.length} ${sampleLabel}`;
-      }
+      displayHostCapacity(latest);
+      if (metadata) metadata.textContent = `${payload.cpuCount || '--'} CPU cores · ${samples.length} points · ${payload.aggregation || 'minute'}`;
+      const note = document.querySelector('#host-aggregation-note');
+      if (note) note.textContent = payload.aggregation === 'hourly'
+        ? 'Hourly averages for load and memory; maximum disk usage. Current values use the latest minute sample.'
+        : 'Memory excludes reclaimable cache. Disk includes reserved blocks.';
     } catch (error) {
       if (metadata) metadata.textContent = 'Metrics temporarily unavailable';
+      if (current) current.textContent = '--';
+      displayHostCapacity(null);
+      charts.load.clear();
+      charts.capacity.clear();
       console.error(error);
     } finally {
       delete element.dataset.loadPending;
+      if (hostWindow() !== selectedWindow) refreshSystemLoadChart(element, charts);
     }
   };
 
   const initializeSystemLoadChart = () => {
     const element = document.querySelector('#system-load-chart');
-    if (!element || element.dataset.chartReady) return;
+    const capacity = document.querySelector('#host-capacity-chart');
+    if (!element || !capacity || element.dataset.chartReady) return;
     if (!window.echarts) {
       const metadata = document.querySelector('#system-load-meta');
       if (metadata) metadata.textContent = 'Chart library unavailable';
       return;
     }
-
     element.dataset.chartReady = 'true';
-    const chart = window.echarts.init(element, null, { renderer: 'canvas' });
-    systemLoadCharts.set(element, chart);
-    refreshSystemLoadChart(element, chart);
-
+    const charts = {
+      load: window.echarts.init(element, null, { renderer: 'canvas' }),
+      capacity: window.echarts.init(capacity, null, { renderer: 'canvas' }),
+    };
+    systemLoadCharts.set(element, charts);
+    refreshSystemLoadChart(element, charts);
+    document.querySelector('#host-metric-window')?.addEventListener('change', () => refreshSystemLoadChart(element, charts));
+    const resize = () => { charts.load.resize(); charts.capacity.resize(); };
     if ('ResizeObserver' in window) {
-      const observer = new ResizeObserver(() => chart.resize());
+      const observer = new ResizeObserver(resize);
       observer.observe(element);
-    } else {
-      window.addEventListener('resize', () => chart.resize());
-    }
+      observer.observe(capacity);
+    } else window.addEventListener('resize', resize);
   };
 
   const runTrendsOptions = (payload) => {

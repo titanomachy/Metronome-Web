@@ -4,7 +4,7 @@
 ## nim_sqlite 0.5.1's forward declarations lose GC-safety inference. The public
 ## I/O boundary asserts that effect locally: all handles, cached statements, and
 ## transaction bodies belong to this thread; no GC-managed data crosses threads.
-import std/[monotimes, options, os, sequtils, strutils, times]
+import std/[math, monotimes, options, os, sequtils, strutils, times]
 import nim_sqlite
 
 import models, organization, workflow_models
@@ -15,6 +15,7 @@ const
   MaxHistoryRows* = 10_000 ## Maximum retained rows in each history table.
   RollupRetentionDays* = 90
   RollupRetentionModifier = "-" & $RollupRetentionDays & " days"
+  HostMetricRetentionDays* = 30
 
 var
   managedDb {.threadvar.}: DbConn
@@ -128,6 +129,12 @@ proc pruneRunRollups(db: DbConn; asOf: string) =
     WHERE bucket_hour < strftime('%Y-%m-%dT%H:00:00', ?, ?)
   """, asOf, RollupRetentionModifier)
 
+proc pruneHostMetrics(db: DbConn; asOf: string) =
+  db.exec("""DELETE FROM system_load_samples
+    WHERE sampled_at < strftime('%Y-%m-%dT%H:%M:%S', ?, '-7 hours')""", asOf)
+  db.exec("""DELETE FROM host_metric_rollups
+    WHERE bucket_hour < strftime('%Y-%m-%dT%H:00:00', ?, '-30 days')""", asOf)
+
 proc pruneNotificationDeliveries(db: DbConn; asOf: string)
 proc pruneWorkflowRuns(db: DbConn; asOf: string)
 proc pruneApiTokens(db: DbConn; asOf: string) =
@@ -151,6 +158,7 @@ proc pruneHistory*(asOf = "now") {.gcsafe.} =
       pruneRuns(db, asOf)
       pruneLogs(db, asOf)
       pruneRunRollups(db, asOf)
+      pruneHostMetrics(db, asOf)
       pruneNotificationDeliveries(db, asOf)
       pruneWorkflowRuns(db, asOf)
       pruneAuditLog(db, asOf)
@@ -464,6 +472,50 @@ proc initializeApiSchema(db: DbConn) =
   db.exec("CREATE INDEX IF NOT EXISTS idx_audit_target ON audit_log(target_type, target_id, id DESC)")
   db.exec("CREATE INDEX IF NOT EXISTS idx_audit_action ON audit_log(action, id DESC)")
 
+proc initializeHostMetrics(db: DbConn) =
+  # Extend existing v6 installations atomically. Table existence marks the
+  # one-time backfill; retained rollups must never be rebuilt from pruned raw data.
+  var columns: seq[string]
+  for row in db.iterate("PRAGMA table_info(system_load_samples)"):
+    columns.add(row[1].fromDb(string))
+  for name in ["mem_used_pct", "disk_used_pct", "root_disk_used_pct"]:
+    if name notin columns:
+      db.exec("ALTER TABLE system_load_samples ADD COLUMN " & name & " REAL")
+  let firstMigration = db.value("""SELECT COUNT(*) FROM sqlite_master
+    WHERE type='table' AND name='host_metric_rollups'""").get.fromDb(int) == 0
+  db.exec("""CREATE TABLE IF NOT EXISTS host_metric_rollups (
+    bucket_hour TEXT PRIMARY KEY, load_1_avg REAL NOT NULL, load_1_max REAL NOT NULL,
+    load_5_avg REAL NOT NULL, load_15_avg REAL NOT NULL, mem_pct_avg REAL,
+    disk_pct_max REAL, root_disk_pct_max REAL, cpu_count INTEGER NOT NULL,
+    samples INTEGER NOT NULL, mem_samples INTEGER NOT NULL)""")
+  if firstMigration:
+    db.exec("""INSERT INTO host_metric_rollups
+      SELECT substr(sampled_at,1,13) || ':00:00', avg(load_1), max(load_1),
+        avg(load_5), avg(load_15), avg(mem_used_pct), max(disk_used_pct),
+        max(root_disk_used_pct), max(cpu_count), count(*), count(mem_used_pct)
+      FROM system_load_samples GROUP BY substr(sampled_at,1,13)""")
+  db.exec("""CREATE TRIGGER IF NOT EXISTS rollup_host_sample
+    AFTER INSERT ON system_load_samples BEGIN
+      INSERT INTO host_metric_rollups VALUES (
+        substr(NEW.sampled_at,1,13) || ':00:00', NEW.load_1, NEW.load_1,
+        NEW.load_5, NEW.load_15, NEW.mem_used_pct, NEW.disk_used_pct,
+        NEW.root_disk_used_pct, NEW.cpu_count, 1, NEW.mem_used_pct IS NOT NULL)
+      ON CONFLICT(bucket_hour) DO UPDATE SET
+        load_1_avg = (load_1_avg * samples + NEW.load_1) / (samples + 1),
+        load_1_max = max(load_1_max, NEW.load_1),
+        load_5_avg = (load_5_avg * samples + NEW.load_5) / (samples + 1),
+        load_15_avg = (load_15_avg * samples + NEW.load_15) / (samples + 1),
+        mem_pct_avg = CASE WHEN NEW.mem_used_pct IS NULL THEN mem_pct_avg
+          ELSE (coalesce(mem_pct_avg,0) * mem_samples + NEW.mem_used_pct) / (mem_samples + 1) END,
+        mem_samples = mem_samples + (NEW.mem_used_pct IS NOT NULL),
+        disk_pct_max = CASE WHEN NEW.disk_used_pct IS NULL THEN disk_pct_max
+          ELSE max(coalesce(disk_pct_max,0), NEW.disk_used_pct) END,
+        root_disk_pct_max = CASE WHEN NEW.root_disk_used_pct IS NULL THEN root_disk_pct_max
+          ELSE max(coalesce(root_disk_pct_max,0), NEW.root_disk_used_pct) END,
+        cpu_count = NEW.cpu_count,
+        samples = samples + 1;
+    END""")
+
 proc migrateSchema(db: DbConn) =
   db.exec("""
     CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -516,6 +568,7 @@ proc migrateSchema(db: DbConn) =
     initializeApiSchema(db)
     db.exec("INSERT INTO schema_migrations(version, name, applied_at) VALUES (6, ?, ?)",
       "API tokens and audit history", timestamp())
+  initializeHostMetrics(db)
 
 proc seedDemoData(db: DbConn) =
   let current = timestamp()
@@ -607,6 +660,7 @@ proc initDatabase*(path = ""; historyDays = 0; historyRows = 0) {.gcsafe.} =
         pruneRuns(db, "now")
         pruneLogs(db, "now")
         pruneRunRollups(db, "now")
+        pruneHostMetrics(db, "now")
         pruneNotificationDeliveries(db, "now")
         pruneWorkflowRuns(db, "now")
         pruneAuditLog(db, "now")
@@ -898,35 +952,72 @@ proc recentLogs*(limit = 12; jobId = ""): seq[LogEntry] {.gcsafe.} =
   ## Compatibility query with newest insertion IDs; empty job includes globals.
   filteredLogs(LogFilter(jobId: jobId, limit: clamp(limit, 0, MaxHistoryRows)))
 
+proc validateSystemLoad(sample: SystemLoadSample) =
+  if timestamp(parse(sample.sampledAt, "yyyy-MM-dd'T'HH:mm:ss", utc())) != sample.sampledAt:
+    raise newException(ValueError, "Host sample time must be canonical UTC")
+  if sample.cpuCount < 1:
+    raise newException(ValueError, "Host CPU count must be positive")
+  for value in [sample.oneMinute, sample.fiveMinutes, sample.fifteenMinutes]:
+    if value.classify in {fcNan, fcInf, fcNegInf} or value < 0:
+      raise newException(ValueError, "Host load must be finite and nonnegative")
+  for value in [sample.memUsedPct, sample.diskUsedPct, sample.rootDiskUsedPct]:
+    if value.isSome and (value.get.classify in {fcNan, fcInf, fcNegInf} or
+        value.get < 0 or value.get > 100):
+      raise newException(ValueError, "Host capacity must be between 0 and 100 percent")
+
 proc addSystemLoadSample*(sample: SystemLoadSample) {.gcsafe.} =
+  ## Atomically insert a sample, update hourly rollups and prune old telemetry.
+  validateSystemLoad(sample)
   {.cast(gcsafe).}:
     let db = databaseConnection()
     db.transaction(TransactionMode.immediate):
-      db.exec("""
-        INSERT INTO system_load_samples
-          (sampled_at, load_1, load_5, load_15, cpu_count)
-        VALUES (?, ?, ?, ?, ?)
-      """, sample.sampledAt, sample.oneMinute, sample.fiveMinutes,
-        sample.fifteenMinutes, sample.cpuCount)
-      db.exec("""
-        DELETE FROM system_load_samples
-        WHERE sampled_at < strftime('%Y-%m-%dT%H:%M:%S', 'now', '-7 hours')
-      """)
+      db.exec("""INSERT INTO system_load_samples
+        (sampled_at, load_1, load_5, load_15, cpu_count,
+         mem_used_pct, disk_used_pct, root_disk_used_pct)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+        sample.sampledAt, sample.oneMinute, sample.fiveMinutes,
+        sample.fifteenMinutes, sample.cpuCount, sample.memUsedPct,
+        sample.diskUsedPct, sample.rootDiskUsedPct)
+      pruneHostMetrics(db, "now")
 
-proc recentSystemLoad*(hours = 6): seq[SystemLoadSample] {.gcsafe.} =
+proc recentSystemLoad*(hours = 6; asOf = "now"): seq[SystemLoadSample] {.gcsafe.} =
+  ## Raw minute samples, retained seven hours; use hostMetricRollups for longer windows.
   {.cast(gcsafe).}:
     let db = databaseConnection()
-    let window = "-" & $max(1, hours) & " hours"
+    let window = "-" & $clamp(hours, 1, 7) & " hours"
     for row in db.iterate("""
-      SELECT sampled_at, load_1, load_5, load_15, cpu_count
+      SELECT sampled_at, load_1, load_5, load_15, cpu_count,
+        mem_used_pct, disk_used_pct, root_disk_used_pct
       FROM system_load_samples
-      WHERE sampled_at >= strftime('%Y-%m-%dT%H:%M:%S', 'now', ?)
+      WHERE sampled_at >= strftime('%Y-%m-%dT%H:%M:%S', ?, ?)
+        AND sampled_at <= strftime('%Y-%m-%dT%H:%M:%S', ?)
       ORDER BY sampled_at ASC, id ASC
-    """, window):
-      let (sampledAt, oneMinute, fiveMinutes, fifteenMinutes, cpuCount) =
-        row.unpack((string, float, float, float, int))
+    """, asOf, window, asOf):
+      let (sampledAt, oneMinute, fiveMinutes, fifteenMinutes, cpuCount,
+          memory, disk, rootDisk) = row.unpack((string, float, float, float, int,
+            Option[float], Option[float], Option[float]))
       result.add SystemLoadSample(sampledAt: sampledAt, oneMinute: oneMinute,
-        fiveMinutes: fiveMinutes, fifteenMinutes: fifteenMinutes, cpuCount: cpuCount)
+        fiveMinutes: fiveMinutes, fifteenMinutes: fifteenMinutes, cpuCount: cpuCount,
+        memUsedPct: memory, diskUsedPct: disk, rootDiskUsedPct: rootDisk)
+
+proc hostMetricRollups*(hours = 24; asOf = "now"): seq[HostMetricRollup] {.gcsafe.} =
+  ## Hourly UTC averages and disk maxima, with an inclusive 30-day hour boundary.
+  {.cast(gcsafe).}:
+    let db = databaseConnection()
+    let window = "-" & $clamp(hours, 1, HostMetricRetentionDays * 24) & " hours"
+    for row in db.iterate("""SELECT bucket_hour, load_1_avg, load_5_avg, load_15_avg,
+        cpu_count, mem_pct_avg, disk_pct_max, root_disk_pct_max, load_1_max, samples
+      FROM host_metric_rollups
+      WHERE bucket_hour >= strftime('%Y-%m-%dT%H:00:00', ?, ?)
+        AND bucket_hour <= strftime('%Y-%m-%dT%H:%M:%S', ?)
+      ORDER BY bucket_hour""", asOf, window, asOf):
+      let (hour, load1, load5, load15, cpus, memory, disk, rootDisk, loadMax, samples) =
+        row.unpack((string, float, float, float, int, Option[float], Option[float],
+          Option[float], float, int))
+      result.add HostMetricRollup(sample: SystemLoadSample(sampledAt: hour,
+        oneMinute: load1, fiveMinutes: load5, fifteenMinutes: load15, cpuCount: cpus,
+        memUsedPct: memory, diskUsedPct: disk, rootDiskUsedPct: rootDisk),
+        loadMax: loadMax, samples: samples)
 
 proc jobStats*(asOf = "now"): tuple[total, running, paused, failed: int] {.gcsafe.} =
   ## Count jobs and distinct jobs that failed since the inclusive 24-hour cutoff.

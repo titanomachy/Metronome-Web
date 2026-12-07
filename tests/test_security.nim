@@ -511,9 +511,14 @@ suite "Dashboard CSRF policy on production routes":
       resp "body{}"
     assetApp.addRoute("/app.css", cssHandler, HttpGet)
     assetApp.addRoute("/favicon.svg", cssHandler, HttpGet)
+    assetApp.addRoute("/manifest.json", cssHandler, HttpGet)
+    assetApp.addRoute("/sw.js", cssHandler, HttpGet)
     assetApp.addRoute("/icons/icon-192.png", cssHandler, HttpGet)
     check assetApp.request(HttpGet, "/app.css").response.code == Http200
     check assetApp.request(HttpGet, "/favicon.svg").response.code == Http200
+    check assetApp.request(HttpGet, "/manifest.json").response.code == Http200
+    let worker = assetApp.request(HttpGet, "/sw.js")
+    check worker.response.code == Http200
     check assetApp.request(HttpGet, "/icons/icon-192.png").response.code == Http200
     check assetApp.request(HttpGet, "/app.css",
       headers = [("Host", "scheduler.example")]).response.code == Http403

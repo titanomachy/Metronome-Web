@@ -124,24 +124,42 @@ proc runOutputPartial(ctx: Context) {.async, gcsafe.} =
   else:
     resp htmlResponse($runOutput(run.get))
 
+proc systemLoadJson(sample: SystemLoadSample): JsonNode =
+  %* {"time": sample.sampledAt & "Z", "oneMinute": sample.oneMinute,
+    "fiveMinutes": sample.fiveMinutes, "fifteenMinutes": sample.fifteenMinutes,
+    "memUsedPct": sample.memUsedPct, "diskUsedPct": sample.diskUsedPct,
+    "rootDiskUsedPct": sample.rootDiskUsedPct}
+
 proc systemLoadApi(ctx: Context) {.async, gcsafe.} =
+  let window = ctx.queryParam("window", "6h")
+  if window notin ["6h", "24h", "7d"]:
+    resp jsonResponse(%* {"error": "Host metric window must be 6h, 24h or 7d"}, Http400)
+    return
+  let hours = case window
+    of "24h": 24
+    of "7d": 168
+    else: 6
   let history = recentSystemLoad(6)
-  var
-    samples = newJArray()
-    cpuCount = 0
-  for sample in history:
-    cpuCount = sample.cpuCount
-    samples.add(%* {
-      "time": sample.sampledAt & "Z",
-      "oneMinute": sample.oneMinute,
-      "fiveMinutes": sample.fiveMinutes,
-      "fifteenMinutes": sample.fifteenMinutes
-    })
+  var samples = newJArray()
+  var latest = newJNull()
+  var cpuCount = 0
+  if history.len > 0:
+    latest = systemLoadJson(history[^1])
+    cpuCount = history[^1].cpuCount
+  if hours == 6:
+    for sample in history:
+      samples.add(systemLoadJson(sample))
+  else:
+    for rollup in hostMetricRollups(hours):
+      let point = systemLoadJson(rollup.sample)
+      point["loadMax"] = %rollup.loadMax
+      point["samples"] = %rollup.samples
+      samples.add(point)
   resp jsonResponse(%* {
-    "windowHours": 6,
-    "sampleIntervalSeconds": 60,
-    "cpuCount": cpuCount,
-    "samples": samples
+    "windowHours": hours, "sampleIntervalSeconds": (if hours == 6: 60 else: 3600),
+    "retentionDays": HostMetricRetentionDays,
+    "aggregation": (if hours == 6: "minute" else: "hourly"),
+    "cpuCount": cpuCount, "samples": samples, "latest": latest
   })
 
 proc inventoryFilters(ctx: Context): tuple[query, status, kind, tag: string; page: int] =
@@ -1042,6 +1060,10 @@ proc newDashboardApp*(cfg: AppConfig; installShutdownHook = true): Prologue =
   app.use(shutdownGate, auth, csrfProtection(), auditMutation())
   app.use(staticFileMiddleware("public", "node_modules/htmx.org/dist"))
   installApiRoutes(app)
+  app.addRoute("/manifest.json", redirectTo("public/manifest.json",
+    mimetype = "application/manifest+json", charset = ""), HttpGet)
+  app.addRoute("/sw.js", redirectTo("public/sw.js",
+    mimetype = "application/javascript", charset = ""), HttpGet)
   app.addRoute("/app.css", redirectTo("public/app.css"), HttpGet)
   app.addRoute("/app.js", redirectTo("public/app.js"), HttpGet)
   app.addRoute("/workflow_canvas.js", redirectTo("public/workflow_canvas.js"), HttpGet)

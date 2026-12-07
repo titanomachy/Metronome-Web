@@ -181,6 +181,12 @@ proc globalFooter*(): VNode =
       text (if available: "SQLITE AVAILABLE" else: "SQLITE UNAVAILABLE")
     telemetryUnavailable()
 
+const StaticAssetVersion* = staticRead("../public/asset-version.txt").strip()
+
+proc versionedAsset*(path: string): string =
+  ## Bump public/asset-version.txt whenever deployed cached static bytes change.
+  path & "?v=" & StaticAssetVersion
+
 proc pageHead(titleText: string; scripts: openArray[string]): VNode =
   let pngIcon = buildHtml(link(rel = "icon", `type` = "image/png", href = "/favicon-32x32.png"))
   discard pngIcon.setAttrs([("sizes", "32x32")])
@@ -189,15 +195,16 @@ proc pageHead(titleText: string; scripts: openArray[string]): VNode =
   buildHtml(head):
     meta(charset = "utf-8")
     meta(name = "viewport", content = "width=device-width, initial-scale=1")
-    meta(name = "theme-color", content = "#0d1515")
+    meta(name = "theme-color", content = "#00dce5")
+    link(rel = "manifest", href = "/manifest.json")
     title:
       text titleText
     link(rel = "icon", `type` = "image/svg+xml", href = "/favicon.svg")
     pngIcon
     appleIcon
-    link(rel = "stylesheet", href = "/app.css")
+    link(rel = "stylesheet", href = versionedAsset("/app.css"))
     for scriptPath in scripts:
-      script(src = scriptPath, `defer` = "")
+      script(src = versionedAsset(scriptPath), `defer` = "")
 
 proc document(title, active: string; content: VNode; showSearch = true;
     searchForm = ""; searchValue = ""; topbarTitle = "";
@@ -475,7 +482,7 @@ proc loadChart(): VNode =
     tdiv(class = "load-card-header"):
       tdiv:
         p(class = "eyebrow"):
-          text "SYSTEM LOAD (6H, UTC)"
+          text "HOST METRICS · UTC"
         p(class = "load-card-caption"):
           text "Host load average"
       tdiv(class = "load-current"):
@@ -483,7 +490,22 @@ proc loadChart(): VNode =
           text "--"
         span:
           text "1 MIN"
+    label(class = "host-window", `for` = "host-metric-window"):
+      text "History window"
+      select(id = "host-metric-window", class = "select-input"):
+        option(value = "6h"): text "6 hours · minute samples"
+        option(value = "24h"): text "24 hours · hourly rollups"
+        option(value = "7d"): text "7 days · hourly rollups"
     tdiv(class = "system-load-chart", id = "system-load-chart")
+    tdiv(class = "host-capacity-values"):
+      for (id, caption) in [("host-memory-current", "Memory"),
+          ("host-disk-current", "DB filesystem"), ("host-root-disk-current", "Root filesystem")]:
+        tdiv:
+          span: text caption
+          strong(id = id): text "--"
+    tdiv(class = "system-load-chart host-capacity-chart", id = "host-capacity-chart")
+    p(class = "load-card-caption", id = "host-aggregation-note"):
+      text "Memory excludes reclaimable cache. Disk includes reserved blocks."
     tdiv(class = "load-card-footer"):
       span:
         statusDot()

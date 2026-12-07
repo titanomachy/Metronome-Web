@@ -248,7 +248,7 @@ suite "Metronome dashboard UI":
     check detail.contains("Jan 13")
     job.expression = "2030-07-14T23:15 Europe/Amsterdam"
     check jobPage(job).contains("21:15:00 UTC")
-    check dashboardPage().contains("SYSTEM LOAD (6H, UTC)")
+    check dashboardPage().contains("HOST METRICS · UTC")
 
   test "only log entries poll and the terminal viewport and input stay outside the swap":
     for jobId in ["", "tick"]:
@@ -359,10 +359,13 @@ suite "Metronome dashboard UI":
 
   test "dashboard renders the live Apache ECharts system load panel":
     let page = dashboardPage()
-    check page.contains("src=\"/echarts.min.js\"")
+    check page.contains("src=\"" & versionedAsset("/echarts.min.js") & "\"")
     check page.contains("id=\"system-load-chart\"")
     check page.contains("id=\"system-load-current\"")
     check page.contains("Host load average")
+    for id in ["host-capacity-chart", "host-metric-window", "host-memory-current",
+        "host-disk-current", "host-root-disk-current"]:
+      check page.contains("id=\"" & id & "\"")
     check not page.contains("class=\"load-bars\"")
     check page.find("id=\"system-load-chart\"") < page.find("id=\"recent-activity\"")
 
@@ -472,6 +475,12 @@ suite "Metronome dashboard UI":
       submitted = {"interval_value": "-2", "interval_unit": "days"}.toTable))
     check interval.findAll("input").anyIt(it.attr("name") == "interval_value" and
       it.attr("value") == "-2")
+
+  test "document and login pages link an installable manifest and versioned scripts":
+    for page in [dashboardPage(), loginPage()]:
+      check page.contains("rel=\"manifest\" href=\"/manifest.json\"")
+      check page.contains("src=\"" & versionedAsset("/app.js") & "\"")
+      check page.contains("#00dce5")
 
   test "document and login pages include local favicon and touch icon links":
     for htmlText in [dashboardPage(), loginPage()]:
