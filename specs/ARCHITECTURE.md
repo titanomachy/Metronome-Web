@@ -159,7 +159,16 @@ Starting in Category 01, `src/database.nim` tracks applied integer versions in `
 - **v6 (API tokens, audit log & host metric rollups)**:
   - `api_tokens(id TEXT PRIMARY KEY, name TEXT NOT NULL, role TEXT NOT NULL, token_prefix TEXT NOT NULL, token_hash TEXT NOT NULL, created_by TEXT NOT NULL, created_at TEXT NOT NULL, last_used_at TEXT, revoked_at TEXT)`
   - `audit_log(id INTEGER PRIMARY KEY AUTOINCREMENT, actor TEXT NOT NULL, role TEXT NOT NULL, action TEXT NOT NULL, target_type TEXT NOT NULL, target_id TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL)`
+  - Category 09 implements tokens and audit; Category 10 extends v6 idempotently with host metrics inside the startup transaction. Active API tokens persist; revoked metadata and audit history follow configured history retention.
   - `system_load_samples`: add `mem_used_pct REAL`, `disk_used_pct REAL`; add `host_metric_rollups(bucket_hour TEXT PRIMARY KEY, load_1_avg REAL, load_1_max REAL, mem_pct_avg REAL, disk_pct_max REAL, samples INTEGER NOT NULL)` retained up to 30 days.
+
+### Category 09 interchange contract and implementation decisions
+
+- `src/api.nim` owns versioned REST serialization/handlers and is installed by `src/metronome_web.nim`; `src/exchange.nim` owns configuration codecs. These cohesive modules keep browser routing separate from programmatic transport without another service layer.
+- `/api/v1/*` is Bearer-only, including reads; browser cookies never authenticate the versioned API. Tokens also authenticate read-only `/metrics`; `/healthz` returns only database readiness. Browser mutation routes always retain CSRF.
+- JSON bundles use `{schemaVersion: 1, jobs: [...], workflows: [...]}`. New-only imports validate the entire selection, resolve incoming job references and commit atomically before live registration. No uploaded Nim is compiled or executed.
+- **Necessary DSL adaptation:** Metronome exposes job-schedule DSL but no workflow/resilience/environment declarations. Exported Nim bundles therefore include canonical JSON in a `# metronome-bundle-v1` comment alongside native job declarations and inert workflow JSON values. Import checks metadata/declaration equivalence. Plain restricted Playground job DSL is also accepted. JSON is the editable lossless interchange format; workflow hook attachments and channel/secret definitions are outside these bundles.
+- Audit records successful unsafe UI/API requests and terminal commands, with account/local-admin/token-name actors, validated targets and HTTP status only. Bodies, credentials and command strings are excluded. API validation and dry-run requests have audit entries but never modify definitions/schedules.
 
 ### End-to-End Execution Flows
 

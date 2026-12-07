@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+### Roadmap Category 09 — REST API, tokens, transfers, metrics, and audit
+
+- Add atomic SQLite v6 upgrades for indexed API credentials and audit history,
+  history-bound pruning, persistent last-use/revocation metadata, and rollback
+  regressions that preserve existing jobs and workflows.
+- Add role-scoped 256-bit Bearer credentials with SHA-256 storage, constant-time
+  verification, failure rate limiting, immediate revocation, and an admin
+  show-once Tokens page. Keep browser CSRF mandatory and preserve TLS proxy rules.
+- Expose versioned job/workflow CRUD, webhook trigger admission and redacted run
+  history APIs; guard workflow-run ownership and deletion of active graphs.
+- Add transactional JSON and Metronome Nim DSL imports with dry runs, reference
+  validation across incoming jobs/graphs, admin transfer controls and downloads.
+  Document the canonical JSON metadata adaptation needed for dashboard policies
+  and workflow graphs absent from Metronome's native job-schedule DSL.
+- Add minimal `/healthz`, authenticated Prometheus `/metrics`, actor-attributed
+  UI/terminal/API audit history and an admin page with exact UTC/filter bounds.
+  Keep request bodies, credentials and command strings out of audit records.
+- Add security, persistence, HTTP and generated-DSL compilation checks, preserve
+  all Chromium regressions, and publish a finite in-memory API example with its
+  source recording, README animation and generated Nim API documentation.
+
 ### Roadmap Category 08 — Workflow canvas editor and live run viewer
 
 - Add workflow inventory, creation, graph/history and live run pages with sidebar

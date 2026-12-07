@@ -154,6 +154,23 @@ type
     fifteenMinutes*: float
     cpuCount*: int
 
+  ApiToken* = object
+    id*, name*, role*, tokenPrefix*, tokenHash*, createdBy*, createdAt*: string
+    lastUsedAt*, revokedAt*: string
+
+  AuditEntry* = object
+    id*: int
+    actor*, role*, action*, targetType*, targetId*, detail*, createdAt*: string
+
+  AuditFilter* = object
+    actor*, action*, targetType*, targetId*, since*: string
+    limit*: int = 100
+
+  ConfiguredJob* = object
+    job*: Job
+    organization*: JobOrganization
+    hooks*: seq[JobNotification]
+
 proc parseOverlapPolicy*(value: string): OverlapPolicy =
   case value
   of "skip": opSkip

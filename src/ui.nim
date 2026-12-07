@@ -94,6 +94,9 @@ proc sidebar(active: string; role: Role): VNode =
         navItem("Playground", "code", "/playground", active)
         navItem("Notifications", "notifications", "/notifications", active)
         navItem("Secrets", "key", "/secrets", active)
+        navItem("Tokens", "vpn_key", "/tokens", active)
+        navItem("Audit", "history", "/audit", active)
+        navItem("Import / Export", "swap_horiz", "/import", active)
         navItem("Maintenance", "event_busy", "/maintenance", active)
     tdiv(class = "sidebar-meta"):
       navItem("Configuration", "settings", "/config", active)
@@ -2271,3 +2274,98 @@ proc workflowRunPage*(graph: Workflow; run: WorkflowRun; runData: JsonNode;
     workflowCanvas(graph, csrf, role, "", runData)
   document("Workflow run", "workflows", content, showSearch = false, role = role, csrf = csrf, user = user,
     extraScripts = ["/workflow_canvas.js"])
+
+proc tokensPage*(csrf = ""; user = ""; plaintext = ""; error = ""): string =
+  ## Plaintext is supplied only by the create response and never reloaded.
+  let body = buildHtml(tdiv(class = "hook-page")):
+    h1: text "API tokens"
+    p: text "Tokens grant their selected role to API requests. Copy a new token now; it is shown once."
+    if error.len > 0:
+      p(class = "form-error", role = "alert"): text error
+    if plaintext.len > 0:
+      pre(id = "new-api-token", class = "dsl-code"): text plaintext
+      button(`type` = "button", class = "ghost-button", `data-copy-target` = "new-api-token"):
+        text "Copy token"
+    form(`method` = "post", action = "/tokens", class = "hook-card"):
+      csrfField(csrf)
+      label(class = "field-label"):
+        span: text "NAME"
+        input(name = "name", required = "", maxlength = "64", autocomplete = "off")
+      label(class = "field-label"):
+        span: text "ROLE"
+        select(name = "role"):
+          for role in Role:
+            option(value = $role): text $role
+      button(`type` = "submit", class = "primary-button"): text "Create token"
+    section(class = "hook-grid"):
+      for token in listApiTokens():
+        article(class = "hook-card"):
+          h2: text token.name
+          p: text token.role & " · " & token.tokenPrefix & "…"
+          p: text "Created by " & token.createdBy & " · " & token.createdAt & " UTC"
+          p: text "Last used: " & (if token.lastUsedAt.len > 0: token.lastUsedAt & " UTC" else: "Never")
+          if token.revokedAt.len > 0:
+            p: text "Revoked · " & token.revokedAt & " UTC"
+          else:
+            hookPostButton("/tokens/" & token.id & "/revoke", "Revoke", csrf)
+  document("Tokens", "tokens", body, false, csrf = csrf, user = user)
+
+proc auditPage*(entries: seq[AuditEntry]; filter: AuditFilter; csrf = ""; user = ""; error = ""): string =
+  let body = buildHtml(tdiv(class = "hook-page")):
+    h1: text "Audit history"
+    p: text "Successful mutations and terminal commands, newest first. Times are UTC."
+    if error.len > 0:
+      p(class = "form-error", role = "alert"): text error
+    form(`method` = "get", action = "/audit", class = "hook-card"):
+      for field in [("actor", filter.actor), ("action", filter.action),
+          ("targetType", filter.targetType), ("targetId", filter.targetId), ("since", filter.since), ("limit", $filter.limit)]:
+        label(class = "field-label"):
+          span: text field[0]
+          input(name = field[0], value = field[1])
+      button(`type` = "submit", class = "primary-button"): text "Filter"
+    tdiv(class = "table-wrap"):
+      table(class = "jobs-table"):
+        thead:
+          tr:
+            for title in ["UTC", "Actor", "Role", "Action", "Target", "Result"]:
+              th: text title
+        tbody:
+          for entry in entries:
+            tr:
+              td: text entry.createdAt & " UTC"
+              td: text entry.actor
+              td: text entry.role
+              td: text entry.action
+              td: text entry.targetType & ":" & entry.targetId
+              td: text entry.detail
+  document("Audit", "audit", body, false, csrf = csrf, user = user)
+
+proc transferPage*(csrf = ""; user = ""; source = ""; message = ""; format = "json"): string =
+  let body = buildHtml(tdiv(class = "hook-page")):
+    h1: text "Import and export"
+    p: text "Transfer job settings and workflow graphs. Import creates new IDs and validates the whole bundle before saving. Secrets and run history are excluded."
+    section(class = "hook-card"):
+      h2: text "Export"
+      for kind in ["all", "jobs", "workflows"]:
+        for format in ["json", "dsl"]:
+          a(class = "ghost-button", href = "/export?type=" & kind & "&format=" & format):
+            text kind & " · " & format.toUpperAscii()
+    if message.len > 0:
+      p(role = "status"): text message
+    form(`method` = "post", action = "/import", class = "hook-card"):
+      csrfField(csrf)
+      label(class = "field-label"):
+        span: text "FORMAT"
+        select(name = "format"):
+          if format == "dsl":
+            option(value = "json"): text "JSON v1"
+            option(value = "dsl", selected = ""): text "Metronome Nim DSL"
+          else:
+            option(value = "json", selected = ""): text "JSON v1"
+            option(value = "dsl"): text "Metronome Nim DSL"
+      label(class = "field-label"):
+        span: text "DEFINITIONS"
+        textarea(name = "document", rows = "16", required = ""): text source
+      button(`type` = "submit", name = "mode", value = "validate", class = "ghost-button"): text "Validate dry run"
+      button(`type` = "submit", name = "mode", value = "import", class = "primary-button"): text "Import definitions"
+  document("Import / Export", "transfer", body, false, csrf = csrf, user = user)

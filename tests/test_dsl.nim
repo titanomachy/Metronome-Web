@@ -3,6 +3,7 @@ import std/[os, osproc, strutils, unittest, xmltree]
 import pkg/htmlparser
 import karax/vdom
 import ../src/ui
+import ../src/[exchange, models, workflow_models]
 
 const GeneratedDir = "build/tests/generated_dsl"
 
@@ -19,6 +20,19 @@ proc compileSnippet(name, code: string): bool =
   compiled.exitCode == 0
 
 suite "Copyable Metronome DSL":
+  test "exported job schedules and workflow data compile as inert Nim declarations":
+    var bundle = DefinitionBundle(workflows: @[Workflow(id: "export-flow", name: "Exported",
+      nodes: @[WorkflowNode(id: "root", label: "Root", kind: wnDelay, delayMs: 1)])])
+    for kind in JobKind:
+      bundle.jobs.add ConfiguredJob(job: Job(id: "export-" & ($kind).replace("-", "_"),
+        kind: kind, intervalSeconds: 3600, asyncEnabled: true, executionCommand: "printf 'literal\\n'",
+        expression: case kind
+          of jkCron: "0 9 * * 1-5"
+          of jkTimer: "daily Europe/Amsterdam"
+          of jkOneShot: "2030-07-14T23:15 Europe/Amsterdam"
+          else: "every 3600 seconds"))
+    check compileSnippet("export_bundle", bundleToDsl(bundle))
+
   test "all four schedule types compile with async and thread callbacks":
     for kind in ["interval", "cron", "timer", "one-shot"]:
       for asyncEnabled in [false, true]:

@@ -6,7 +6,7 @@ import prologue/middlewares/staticfile
 import karax/vdom
 import posix
 
-import access, config, database, models, notifications, organization, playground, runtime, security, secrets, system_metrics, ui
+import access, api, config, database, exchange, models, notifications, organization, playground, runtime, security, secrets, system_metrics, ui
 import workflow_models, workflow_runtime
 
 export config.configuredPort, config.AppConfig, config.loadAppConfig, config.envAppConfig
@@ -380,7 +380,10 @@ proc bulkJobAction(ctx: Context) {.async, gcsafe.} =
   var applied, rejected = 0
   # Snapshot the exact tag before mutating lifecycle state or admitting work.
   for job in listJobs(tag = filters.tag):
-    if applyJobAction(action, job.id): inc applied
+    if applyJobAction(action, job.id):
+      inc applied
+      ctx.recordAudit(AuditEntry(action: "jobs." & action, targetType: "jobs",
+        targetId: job.id, detail: "Bulk action"))
     else: inc rejected
   let href = jobsHref(filters.query, filters.status, filters.kind, filters.page, filters.tag)
   if applied == 0:
@@ -661,6 +664,7 @@ proc loginSubmit(authMgr: AuthManager): HandlerAsync =
     var role = viewer
     case authMgr.authenticateCredentials(username, password, role)
     of aoOk:
+      ctx.identifyActor(username, role)
       authMgr.revokeSession(ctx.getCookie(AuthSessionName))
       let sid = authMgr.createSession(username, role)
       resp redirect(nextPath, Http303)
@@ -853,6 +857,7 @@ proc saveWorkflowDocument(ctx: Context) {.async, gcsafe.} =
       return
     saveWorkflowGraph(graph)
     registerWorkflow(graph)
+    ctx.ctxData["metronome.audit_target"] = graph.id
     let href = "/workflows/" & graph.id
     if ctx.workflowJsonRequest():
       resp jsonResponse(%*{"workflow": workflowToJson(getWorkflow(graph.id).get), "href": href},
@@ -959,6 +964,59 @@ proc saveWorkflowHooks(ctx: Context) {.async, gcsafe.} =
   except ValueError as exc:
     ctx.workflowError(exc.msg, Http400)
 
+proc tokensView(ctx: Context) {.async, gcsafe.} =
+  resp htmlResponse(tokensPage(ctx.csrfToken(), ctx.requestUser()))
+
+proc createToken(ctx: Context) {.async, gcsafe.} =
+  try:
+    let role = parseEnum[Role](ctx.getFormParams("role"))
+    let actor = if ctx.requestUser().len > 0: ctx.requestUser() else: "local-admin"
+    let issued = issueApiToken(ctx.getFormParams("name"), role, actor)
+    ctx.ctxData["metronome.audit_target"] = issued.metadata.id
+    resp htmlResponse(tokensPage(ctx.csrfToken(), ctx.requestUser(), issued.plaintext), Http201)
+  except ValueError:
+    resp htmlResponse(tokensPage(ctx.csrfToken(), ctx.requestUser(), error = "Enter a printable name and select a valid role."), Http400)
+
+proc revokeToken(ctx: Context) {.async, gcsafe.} =
+  if revokeApiToken(ctx.getPathParams("id")):
+    resp redirect("/tokens", Http303)
+  else:
+    resp plainTextResponse("Active token not found", Http404)
+
+proc auditView(ctx: Context) {.async, gcsafe.} =
+  var filter = AuditFilter(actor: ctx.queryParam("actor"), action: ctx.queryParam("action"),
+    targetType: ctx.queryParam("targetType"), targetId: ctx.queryParam("targetId"), since: ctx.queryParam("since"))
+  try:
+    filter.limit = parseInt(ctx.queryParam("limit", "100"))
+    resp htmlResponse(auditPage(auditEntries(filter), filter, ctx.csrfToken(), ctx.requestUser()))
+  except ValueError:
+    resp htmlResponse(auditPage(@[], filter, ctx.csrfToken(), ctx.requestUser(), "Invalid limit or UTC timestamp."), Http400)
+
+proc transferView(ctx: Context) {.async, gcsafe.} =
+  resp htmlResponse(transferPage(ctx.csrfToken(), ctx.requestUser()))
+
+proc transferImport(ctx: Context) {.async, gcsafe.} =
+  let source = ctx.getFormParams("document")
+  let format = ctx.getFormParams("format", "json")
+  try:
+    let bundle = prepareImport(source, format)
+    let mode = ctx.getFormParams("mode")
+    if mode notin ["validate", "import"]: raise newException(ValueError, "Select an import action")
+    if mode == "import": commitImport(bundle)
+    resp htmlResponse(transferPage(ctx.csrfToken(), ctx.requestUser(), source,
+      (if mode == "import": "Imported " else: "Validated without saving: ") &
+      $bundle.jobs.len & " jobs and " & $bundle.workflows.len & " workflows.", format = format))
+  except ValueError:
+    resp htmlResponse(transferPage(ctx.csrfToken(), ctx.requestUser(), source,
+      "Invalid definitions, duplicate IDs, missing references or unsupported schedule.", format = format), Http400)
+
+proc transferExport(ctx: Context) {.async, gcsafe.} =
+  try:
+    ctx.response = exportResponse(exportDefinitions(ctx.queryParam("type", "all"), ctx.queryParam("id")),
+      ctx.queryParam("format", "json"))
+  except ValueError:
+    resp plainTextResponse("Invalid export selection or format", Http400)
+
 proc newDashboardApp*(cfg: AppConfig; installShutdownHook = true): Prologue =
   ## Assemble the production middleware and routes without starting services.
   ## Initialize storage and the runtime separately before serving requests.
@@ -981,8 +1039,9 @@ proc newDashboardApp*(cfg: AppConfig; installShutdownHook = true): Prologue =
   else: @[]
   var app = newApp(settings = settings, shutdown = shutdown)
   let shutdownGate: HandlerAsync = acceptWhileRunning
-  app.use(shutdownGate, auth, csrfProtection())
+  app.use(shutdownGate, auth, csrfProtection(), auditMutation())
   app.use(staticFileMiddleware("public", "node_modules/htmx.org/dist"))
+  installApiRoutes(app)
   app.addRoute("/app.css", redirectTo("public/app.css"), HttpGet)
   app.addRoute("/app.js", redirectTo("public/app.js"), HttpGet)
   app.addRoute("/workflow_canvas.js", redirectTo("public/workflow_canvas.js"), HttpGet)
@@ -1047,6 +1106,13 @@ proc newDashboardApp*(cfg: AppConfig; installShutdownHook = true): Prologue =
   app.addRoute("/config", saveConfig, HttpPost, middlewares = [requireRole(admin)])
   app.addRoute("/jobs/{id}/delete", confirmDeletion, HttpGet, middlewares = [requireRole(admin)])
   app.addRoute("/jobs/{id}/delete", removeJob, HttpPost, middlewares = [requireRole(admin)])
+  app.addRoute("/tokens", tokensView, HttpGet, middlewares = [requireRole(admin)])
+  app.addRoute("/tokens", createToken, HttpPost, middlewares = [requireRole(admin)])
+  app.addRoute("/tokens/{id}/revoke", revokeToken, HttpPost, middlewares = [requireRole(admin)])
+  app.addRoute("/audit", auditView, HttpGet, middlewares = [requireRole(admin)])
+  app.addRoute("/import", transferView, HttpGet, middlewares = [requireRole(admin)])
+  app.addRoute("/import", transferImport, HttpPost, middlewares = [requireRole(admin)])
+  app.addRoute("/export", transferExport, HttpGet, middlewares = [requireRole(admin)])
   app.addRoute("/terminal", terminal, HttpPost)
   app.addRoute("/{path}$", notFound, HttpGet)
   result = app

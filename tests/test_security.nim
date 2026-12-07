@@ -1,4 +1,4 @@
-import std/[asyncdispatch, net, options, os, sequtils, strtabs,
+import std/[asyncdispatch, json, net, options, os, sequtils, strtabs,
   strutils, tempfiles, times, unittest, uri, xmltree]
 import pkg/htmlparser
 import prologue
@@ -16,7 +16,7 @@ const
     "/notifications/test/delete", "/maintenance", "/maintenance/test/delete",
     "/secrets", "/secrets/token/delete", "/jobs/bulk?tag=ops&action=pause",
     "/workflows", "/workflows/validate", "/workflows/test", "/workflows/test/hooks",
-    "/workflows/test/trigger", "/workflows/test/runs/1/cancel", "/workflows/test/runs/1/replay"]
+    "/workflows/test/trigger", "/workflows/test/runs/1/cancel", "/workflows/test/runs/1/replay", "/tokens", "/tokens/test/revoke", "/import"]
   ReaderPass = "reader-correct-horse-1"
   RunnerPass = "runner-correct-horse-2"
   ManagerPass = "manager-correct-horse-3"
@@ -84,6 +84,54 @@ suite "Dashboard CSRF policy on production routes":
   teardown:
     waitFor stopRuntime()
     removeDatabase()
+
+  test "Bearer authentication is scoped, hashed, revocable and cannot replace browser CSRF":
+    let issued = issueApiToken("reader-token", viewer, "manager")
+    let headers = [("Authorization", "Bearer " & issued.plaintext)]
+    check issued.plaintext.len == 67
+    check issued.metadata.tokenHash.len == 0
+    check getApiToken(issued.metadata.id).get.tokenHash != issued.plaintext
+    check app.request(HttpGet, "/api/v1/jobs").response.code == Http401
+    check app.request(HttpGet, "/api/v1/jobs", session.cookie).response.code == Http401
+    check app.request(HttpGet, "/api/v1/jobs", headers = headers).response.code == Http200
+    check getApiToken(issued.metadata.id).get.lastUsedAt.len > 0
+    check app.request(HttpPost, "/api/v1/jobs/tick/trigger", headers = headers).response.code == Http403
+    check app.request(HttpPost, "/jobs/tick/action?action=pause", headers = headers).response.code == Http403
+    check app.request(HttpPost, "/api/v1/jobs/tick/trigger", session.cookie, session.token).response.code == Http401
+    let corrupt = [("Authorization", "Bearer " & issued.plaintext[0..^2] & "z")]
+    check app.request(HttpGet, "/api/v1/jobs", headers = corrupt).response.code == Http401
+    let duplicates = [("Authorization", "Bearer " & issued.plaintext), ("Authorization", "Bearer " & issued.plaintext)]
+    check app.request(HttpGet, "/api/v1/jobs", headers = duplicates).response.code == Http401
+    check revokeApiToken(issued.metadata.id)
+    check app.request(HttpGet, "/api/v1/jobs", headers = headers).response.code == Http401
+
+  test "Bearer failures have a bounded rate limit independent of password sessions":
+    let rateApp = newDashboardApp()
+    rateApp.middlewares.insert(mockingMiddleware(), 0)
+    for _ in 1..30:
+      check rateApp.request(HttpGet, "/api/v1/jobs", headers = [("Authorization", "Bearer invalid")]).response.code == Http401
+    let limited = rateApp.request(HttpGet, "/api/v1/jobs")
+    check limited.response.code == Http429
+    check limited.response.headers["retry-after"] == @["60"]
+    check rateApp.request(HttpGet, "/new").response.code == Http200
+
+  test "API tokens retain role limits with remote TLS and cannot authenticate browser pages":
+    let secured = securedApp()
+    let issued = issueApiToken("remote-operator", operator, "manager")
+    let headers = [("Host", "scheduler.example"), ("X-Forwarded-Proto", "https"),
+      ("Authorization", "Bearer " & issued.plaintext)]
+    check secured.request(HttpGet, "/api/v1/jobs", headers = headers).response.code == Http200
+    check secured.request(HttpGet, "/metrics", headers = headers).response.code == Http200
+    check secured.request(HttpGet, "/tokens", headers = headers).response.code == Http303
+    check app.request(HttpGet, "/api/v1/jobs", headers = headers).response.code == Http403
+    for role in [viewer, operator]:
+      let username = if role == viewer: "reader" else: "runner"
+      let password = if role == viewer: ReaderPass else: RunnerPass
+      let signed = secured.signIn(username, password)
+      for path in ["/tokens", "/audit", "/import", "/export"]:
+        check secured.request(HttpGet, path, signed.cookie).response.code == Http403
+      check secured.request(HttpPost, "/tokens", signed.cookie, signed.token,
+        fields = [("name", "escalate"), ("role", "admin")]).response.code == Http403
 
   test "log polling returns only scoped entries and the unused dashboard route is gone":
     addLog("tick", "info", "Tick-only polling marker")

@@ -387,7 +387,7 @@ suite "Workflow persistence and migration v5":
     check workflowHookState("pipeline", "alerts").consecutiveFailures == 1
     check getHookState("tick", "alerts").consecutiveFailures == 2
     check workflowNotifications("pipeline")[0].failureThreshold == 3
-    check db.value("SELECT MAX(version) FROM schema_migrations").get.fromDb(int) == 5
+    check db.value("SELECT MAX(version) FROM schema_migrations").get.fromDb(int) == 6
     saveMaintenanceWindow(MaintenanceWindow(id: "quiet", name: "Quiet", scope: msWorkflow,
       target: "pipeline", startsAt: "2030-01-01T00:00:00", endsAt: "2030-01-02T00:00:00"))
     addNotificationDelivery(NotificationDelivery(channelId: "alerts", targetKey: "workflow:pipeline",

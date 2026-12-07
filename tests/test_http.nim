@@ -8,7 +8,7 @@ import nim_sqlite
 import prologue
 import prologue/mocking
 
-import ../src/[config, database, metronome_web, models, notifications, playground, runtime, security, secrets, ui, workflow_models, workflow_runtime]
+import ../src/[access, config, database, exchange, metronome_web, models, notifications, playground, runtime, security, secrets, ui, workflow_models, workflow_runtime]
 import http_helpers
 
 const JobFields = [("name", "http-job"), ("scheduler_type", "interval"),
@@ -50,6 +50,146 @@ suite "Production HTTP routes and handlers":
     closeDatabase()
     if hadDb: putEnv("METRONOME_DB", previousDb)
     else: delEnv("METRONOME_DB")
+
+  test "REST job CRUD and trigger share validation, runtime and redacted history":
+    let issued = issueApiToken("ci", admin, "manager")
+    let headers = [("Authorization", "Bearer " & issued.plaintext), ("Content-Type", "application/json")]
+    let definition = ConfiguredJob(job: Job(id: "rest-job", kind: jkInterval,
+      intervalSeconds: 3600, expression: "every 3600 seconds", state: jsPaused,
+      executionCommand: "printf api-output"), organization: JobOrganization(tags: @["api"]))
+    let created = app.request(HttpPost, "/api/v1/jobs", headers = headers, body = $jobToJson(definition))
+    check created.response.code == Http201
+    check parseJson(created.response.body)["id"].getStr == "rest-job"
+    check app.request(HttpPost, "/api/v1/jobs", headers = headers, body = $jobToJson(definition)).response.code == Http409
+    check app.request(HttpGet, "/api/v1/jobs?tag=api", headers = headers).response.body.contains("rest-job")
+    check app.request(HttpGet, "/api/v1/jobs/rest-job", headers = headers).response.code == Http200
+    check app.request(HttpPost, "/api/v1/jobs/rest-job/trigger", headers = headers).response.code == Http202
+    check waitFor waitForRun("rest-job")
+    let runs = app.request(HttpGet, "/api/v1/jobs/rest-job/runs?pageSize=1", headers = headers)
+    check parseJson(runs.response.body)["runs"][0]["stdout"].getStr == "api-output"
+    check app.request(HttpPut, "/api/v1/jobs/rest-job", headers = headers, body = $jobToJson(definition)).response.code == Http200
+    var invalid = jobToJson(definition)
+    invalid["kind"] = %"unknown"
+    check app.request(HttpPut, "/api/v1/jobs/rest-job", headers = headers, body = $invalid).response.code == Http400
+    invalid = jobToJson(definition)
+    invalid["id"] = %"different"
+    check app.request(HttpPut, "/api/v1/jobs/rest-job", headers = headers, body = $invalid).response.code == Http400
+    check app.request(HttpPost, "/api/v1/jobs", headers = headers, body = "{").response.code == Http400
+    check app.request(HttpGet, "/api/v1/jobs/missing", headers = headers).response.code == Http404
+    check app.request(HttpGet, "/api/v1/missing", headers = headers).response.code == Http404
+    check app.request(HttpDelete, "/api/v1/jobs/rest-job", headers = headers).response.code == Http200
+    check not jobExists("rest-job")
+    check auditEntries(AuditFilter(actor: "token:ci", targetId: "rest-job")).len == 4
+
+  test "REST workflow creation, active deletion guard and run ownership are enforced":
+    let issued = issueApiToken("workflow-ci", admin, "manager")
+    let headers = [("Authorization", "Bearer " & issued.plaintext), ("Content-Type", "application/json")]
+    let graph = Workflow(id: "rest-flow", name: "REST workflow", nodes: @[
+      WorkflowNode(id: "wait", label: "Wait", kind: wnDelay, delayMs: 40)])
+    check app.request(HttpPost, "/api/v1/workflows", headers = headers, body = $workflowToJson(graph)).response.code == Http201
+    check app.request(HttpGet, "/api/v1/workflows", headers = headers).response.body.contains("rest-flow")
+    check app.request(HttpPut, "/api/v1/workflows/rest-flow", headers = headers, body = $workflowToJson(graph)).response.code == Http200
+    let triggered = app.request(HttpPost, "/api/v1/workflows/rest-flow/trigger", headers = headers)
+    check triggered.response.code == Http202
+    let runId = parseJson(triggered.response.body)["runId"].getInt
+    check app.request(HttpDelete, "/api/v1/workflows/rest-flow", headers = headers).response.code == Http409
+    check app.request(HttpGet, "/api/v1/workflows/rest-flow/runs/" & $runId, headers = headers).response.code == Http200
+    check app.request(HttpGet, "/api/v1/workflows/other/runs/" & $runId, headers = headers).response.code == Http404
+    waitFor sleepAsync(80)
+    check app.request(HttpDelete, "/api/v1/workflows/rest-flow", headers = headers).response.code == Http200
+    check getWorkflow(graph.id).isNone
+
+  test "JSON import dry run and failed batches never write partial definitions":
+    let issued = issueApiToken("import-ci", admin, "manager")
+    let headers = [("Authorization", "Bearer " & issued.plaintext), ("Content-Type", "application/json")]
+    let definition = ConfiguredJob(job: Job(id: "import-job", kind: jkInterval,
+      intervalSeconds: 3600, state: jsPaused, executionCommand: "true"))
+    let graph = Workflow(id: "import-flow", name: "Imported", nodes: @[
+      WorkflowNode(id: "linked", label: "Linked", kind: wnJob, jobId: "import-job")])
+    let bundle = DefinitionBundle(jobs: @[definition], workflows: @[graph])
+    let raw = $bundleToJson(bundle)
+    check app.request(HttpPost, "/api/v1/import", headers = headers, body = raw).response.code == Http200
+    check not jobExists("import-job")
+    check getWorkflow("import-flow").isNone
+    var broken = bundleToJson(bundle)
+    broken["workflows"][0]["nodes"][0]["jobId"] = %"absent"
+    check app.request(HttpPost, "/api/v1/import?dryRun=false", headers = headers, body = $broken).response.code == Http400
+    check not jobExists("import-job")
+    check app.request(HttpPost, "/api/v1/import?dryRun=false", headers = headers, body = raw).response.code == Http200
+    check jobExists("import-job")
+    check getWorkflow("import-flow").isSome
+    check app.request(HttpDelete, "/api/v1/jobs/import-job", headers = headers).response.code == Http409
+    check app.request(HttpPost, "/api/v1/import?dryRun=false", headers = headers, body = raw).response.code == Http400
+    let exported = app.request(HttpGet, "/api/v1/export?type=jobs&id=import-job", headers = headers)
+    check exported.response.code == Http200
+    check exported.response.headers["content-disposition"] == @["attachment; filename=\"metronome-definitions.json\""]
+    check parseJson(exported.response.body)["jobs"][0]["id"].getStr == "import-job"
+
+  test "DSL bundles preserve policies and workflows and reject arbitrary source":
+    let bundle = DefinitionBundle(jobs: @[ConfiguredJob(job: Job(id: "dsl-job", kind: jkInterval,
+      intervalSeconds: 3600, state: jsPaused, executionCommand: "printf 'hello'", maxRetries: 2),
+      organization: JobOrganization(tags: @["demo"], environment: @[EnvBinding(key: "NAME", value: "value")]))],
+      workflows: @[Workflow(id: "dsl-flow", name: "DSL flow", nodes: @[
+        WorkflowNode(id: "root", label: "Root", kind: wnDelay, delayMs: 1)])])
+    let source = bundleToDsl(bundle)
+    check bundleToJson(parseDefinitions(source, "dsl")) == bundleToJson(bundle)
+    expect ValueError: discard parseDefinitions(source & "discard execShellCmd(\"false\")", "dsl")
+    expect ValueError: discard parseDefinitions("discard execShellCmd(\"false\")", "dsl")
+    expect ValueError: discard parseDefinitions("[]", "json")
+    expect ValueError: discard parseDefinitions("{", "json")
+    expect ValueError: discard parseDefinitions(repeat(' ', MaxDefinitionBytes + 1), "json")
+    check parseDefinitions(PlaygroundCode, "dsl").jobs.len == 2
+
+  test "browser transfer validates then imports the same DSL selection with CSRF":
+    let bundle = DefinitionBundle(jobs: @[ConfiguredJob(job: Job(id: "browser-import", kind: jkInterval,
+      intervalSeconds: 3600, state: jsPaused, executionCommand: "true"))])
+    let source = bundleToDsl(bundle)
+    let fields = [("document", source), ("format", "dsl"), ("mode", "validate")]
+    check app.request(HttpPost, "/import", session.cookie, fields = fields).response.code == Http403
+    let validated = app.request(HttpPost, "/import", session.cookie, session.token, fields = fields)
+    check validated.response.code == Http200
+    check validated.response.body.contains("Validated without saving")
+    let choices = parseHtml(validated.response.body).findAll("option")
+    check choices.anyIt(it.attr("value") == "dsl" and it.attrs.hasKey("selected"))
+    check not jobExists("browser-import")
+    check app.request(HttpPost, "/import", session.cookie, session.token,
+      fields = [("document", source), ("format", "dsl"), ("mode", "import")]).response.code == Http200
+    check jobExists("browser-import")
+    let exported = app.request(HttpGet, "/export?type=jobs&id=browser-import&format=dsl", session.cookie)
+    check exported.response.code == Http200
+    check parseDefinitions(exported.response.body, "dsl").jobs[0].job.id == "browser-import"
+
+  test "token management is show-once and audit never records credentials or commands":
+    let response = app.request(HttpPost, "/tokens", session.cookie, session.token,
+      fields = [("name", "ui-token"), ("role", "operator")])
+    check response.response.code == Http201
+    let tokenStart = response.response.body.find("mt_")
+    require tokenStart >= 0
+    let plaintext = response.response.body[tokenStart..<tokenStart + 67]
+    check not app.request(HttpGet, "/tokens", session.cookie).response.body.contains(plaintext)
+    let metadata = listApiTokens()[0]
+    check app.request(HttpPost, "/tokens/" & metadata.id & "/revoke", session.cookie, session.token).response.code == Http303
+    check app.request(HttpGet, "/audit?actor=local-admin", session.cookie).response.body.contains("tokens")
+    check app.request(HttpGet, "/audit?limit=invalid", session.cookie).response.code == Http400
+    check app.request(HttpPost, "/terminal", session.cookie, session.token,
+      fields = [("command", "pause tick")]).response.code == Http200
+    check auditEntries(AuditFilter(action: "job.pause", targetId: "tick")).len == 1
+    for entry in auditEntries(AuditFilter()):
+      check not ($entry).contains(plaintext)
+      check not ($entry).contains("printf")
+    check app.request(HttpGet, "/import", session.cookie).response.body.contains("Validate dry run")
+
+  test "health reports database availability and metrics contain only numeric scheduler telemetry":
+    check app.request(HttpGet, "/healthz").response.code == Http200
+    let metrics = app.request(HttpGet, "/metrics", session.cookie)
+    check metrics.response.code == Http200
+    check metrics.response.headers["content-type"] == @["text/plain; version=0.0.4; charset=utf-8"]
+    check metrics.response.body.contains("# TYPE metronome_execution_slots_used gauge")
+    check metrics.response.body.contains("metronome_jobs 9")
+    check not metrics.response.body.contains("printf")
+    closeDatabase()
+    check app.request(HttpGet, "/healthz").response.code == Http503
+    initDatabase()
 
   test "workflow editor validates atomically and round-trips the versioned document":
     var graph = Workflow(id: "http-flow", name: "<Workflow>", nodes: @[
@@ -781,7 +921,8 @@ scheduler schedules:
     check not homePage.response.body.contains("fonts.gstatic.com")
 
     let binary = "build/tests/metronome_web_sigterm"
-    let compile = execCmdEx("nim c --out:" & binary & " src/metronome_web.nim")
+    let compile = execCmdEx("nim c --nimcache:build/tests/server_nimcache --out:" & binary & " src/metronome_web.nim")
+    if compile.exitCode != 0: checkpoint(compile.output)
     require compile.exitCode == 0
     let probe = newSocket()
     probe.bindAddr(Port(0), "127.0.0.1")

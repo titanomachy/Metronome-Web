@@ -338,7 +338,7 @@ connection. The database module confines a Nim GC-effect workaround for
 
 ## Request security
 
-All state-changing requests require a CSRF token bound to an HMAC-SHA256 signed
+All browser state-changing requests require a CSRF token bound to an HMAC-SHA256 signed
 browser-session cookie. The dashboard supplies hidden `csrf_token` fields for
 forms and `X-CSRF-Token` headers for HTMX job controls, including refreshed
 controls. Cookies are host-only, `HttpOnly`, `SameSite=Strict`, and `Secure` when
@@ -347,7 +347,8 @@ invalidates their sessions.
 
 Requests with a conflicting `Origin`, fallback `Referer`, or `Sec-Fetch-Site`
 are rejected with HTTP 403 before a job can be changed or executed. Clients
-without these browser headers still need the cookie and token. Tokens are
+without these browser headers still need the cookie and token on browser routes.
+Verified Bearer requests on `/api/v1/*` use API authentication instead. Tokens are
 excluded from GET preview parameters; dynamic responses use `Cache-Control:
 no-store` (static assets use `private, max-age=3600`) and `Referrer-Policy:
 same-origin`. This follows the token and origin
@@ -729,7 +730,119 @@ outcomes; upstream failures remain failures. Pruning a source during replay
 clears provenance without interrupting execution. Historical definitions and
 automatic crash replay are deliberately outside this category.
 
+## Programmatic API, transfers, and audit
+
+Create a role-scoped credential in **Tokens** (`/tokens`, admin only). The
+256-bit plaintext appears once; storage contains its SHA-256 digest and prefix.
+Revocation is immediate. API authentication failures are limited to 30 per
+minute per server instance, then return HTTP 429 with `Retry-After: 60`.
+Every `/api/v1/*` request requires `Authorization: Bearer <token>`; cookies alone
+cannot authenticate these routes. Browser mutations still require signed CSRF.
+Remote API access uses the same named-account/TLS proxy policy as the dashboard.
+
+| Method and path | Minimum role | Behavior |
+| --- | --- | --- |
+| `GET /api/v1/jobs[/{id}]` | viewer | Job settings; list accepts literal `q` and exact `tag` |
+| `POST /api/v1/jobs`, `PUT /api/v1/jobs/{id}` | admin | Create or fully replace settings |
+| `DELETE /api/v1/jobs/{id}` | admin | Delete; linked workflows return 409 |
+| `POST /api/v1/jobs/{id}/trigger` | operator | Webhook/script admission, 202 accepted or 409 busy/stopped |
+| `GET /api/v1/jobs/{id}/runs` | viewer | Redacted output, UTC times, `page`/`pageSize` (max 100) |
+| `GET /api/v1/workflows[/{id}]` | viewer | Workflow JSON v1 documents |
+| `POST /api/v1/workflows`, `PUT /api/v1/workflows/{id}` | admin | Validate and save graph/schedule |
+| `DELETE /api/v1/workflows/{id}` | admin | Delete an inactive workflow |
+| `POST /api/v1/workflows/{id}/trigger` | operator | Start a run; return 202 and `runId` |
+| `GET /api/v1/workflows/{id}/runs/{runId}` | viewer | Parent/node status and redacted streams; verifies ownership |
+| `GET /api/v1/export?format=json\|dsl&type=all\|jobs\|workflows` | admin | Download definitions; optional exact `id` |
+| `POST /api/v1/import?format=json\|dsl&dryRun=true\|false` | admin | Validate by default; `dryRun=false` commits the whole bundle |
+| `GET /healthz` | public | Minimal database readiness: 200 or 503, no configuration details |
+| `GET /metrics` | viewer | Prometheus text 0.0.4; browser session or Bearer credential |
+
+JSON writes use `Content-Type: application/json`. IDs in replacement documents
+must match their URL. Validation errors return 400, unknown definitions 404,
+conflicting creates/admission 409, and unavailable persistence 503. Successful
+job create/update responses contain the saved object. Lists use `jobs` or
+`workflows` arrays; run pages include `runs`, `total`, `page`, and `pageSize`.
+A PUT replaces optional job metadata/hook attachments too, so fetch first when
+preserving existing settings.
+
+```bash
+# Read the credential without echoing it or putting it in shell history.
+read -rs METRONOME_API_TOKEN
+curl -H "Authorization: Bearer $METRONOME_API_TOKEN" \
+  http://127.0.0.1:8080/api/v1/jobs
+curl -X POST -H "Authorization: Bearer $METRONOME_API_TOKEN" \
+  http://127.0.0.1:8080/api/v1/jobs/tick/trigger
+```
+
+**Import / Export** (`/import`, admin only) provides downloads, a text input and
+separate dry-run/import controls. JSON bundles are `{ "schemaVersion": 1,
+"jobs": [...], "workflows": [...] }`; use an export as a field-complete template.
+A minimal job is `{ "id": "example-job", "kind": "interval",
+"intervalSeconds": 3600, "executionCommand": "printf hello" }`.
+Job documents also carry resilience settings, tags, ordinary environment values,
+secret *names*, and hook attachments to existing channels. Workflow documents
+follow the existing JSON v1 graph schema. Secrets, API credentials, notification
+channel definitions, workflow hook attachments, and execution history are
+excluded. Referenced secrets/channels must exist on the destination.
+
+Imports accept up to 8 MiB and 1000 definitions per kind, reject existing or
+duplicate IDs, resolve workflow links against existing and incoming jobs, and
+save everything in one synchronous transaction before registering schedules.
+Rename IDs before importing into the source database. Dry runs change neither
+definitions nor runtime schedules.
+
+Metronome's native DSL covers job schedules. Exported `.nim` files add a
+`# metronome-bundle-v1` JSON metadata line to preserve dashboard-only policies,
+and express workflows as inert `workflowFromJson` values. This is a documented
+interchange adaptation: Metronome has no native workflow DSL. Keep exported
+metadata and declarations together; edit through JSON or import ordinary
+Playground job DSL. Imports parse data and never execute uploaded Nim.
+
+**Audit** (`/audit`, admin only) records successful unsafe UI/API requests and
+terminal commands as actor, role, action, target, response status and UTC time.
+Actors are account names, `local-admin`, or `token:<name>`. Exact filters are
+`actor`, `action`, `targetType`, `targetId`, inclusive UTC `since`, and `limit`
+(1–1000, default 100). Request bodies, command text and credentials are omitted.
+Audit rows share configured history age/row limits; revoked token metadata ages
+out with history retention, while active credentials survive restarts.
+
+Prometheus exposes database/scheduler availability, configured job/workflow
+counts, slot and queue occupancy/capacity, and per-job attempt/failure counters.
+Counters use persistent aggregates and include retries; deleting a job removes
+its series. Metrics never parse command output. Host memory/disk telemetry and
+PWA support remain in Category 10.
+
 ## Examples
+
+[`examples/programmatic_api.nim`](examples/programmatic_api.nim) exercises
+Bearer authentication, atomic imports, webhook triggers, output history,
+JSON/DSL transfers, health, metrics, audit and revocation without a listener or
+disk database. It never prints a credential.
+
+```bash
+nim c --out:build/examples/programmatic_api examples/programmatic_api.nim
+./build/examples/programmatic_api
+```
+
+![Programmatic API example](assets/programmatic-api.gif)
+
+[Source recording](docs/recordings/programmatic-api.cast). Recorded at 88 × 13
+with JetBrainsMono Nerd Font Mono, 18 px, line height 1.4 and Agg's Swash renderer.
+The 972 × 353 animation has 11 frames; its selected interval removes the initial
+blank and cursor restoration. Rebuild the example, copy its binary to `/tmp/metronome-programmatic-api`, then:
+
+```bash
+asciinema record --headless --quiet --return --window-size 88x13 \
+  --title 'Metronome Web programmatic API' --capture-env '' \
+  --command "sh -c 'tput civis; /tmp/metronome-programmatic-api; result=\$?; tput cnorm; exit \$result'" \
+  docs/recordings/programmatic-api.cast
+agg --text-font-family 'JetBrainsMono Nerd Font Mono' --font-size 18 \
+  --line-height 1.4 --renderer swash --theme github-dark --idle-time-limit 1 \
+  --last-frame-duration 2 --select '0.045..4.467' \
+  docs/recordings/programmatic-api.cast assets/programmatic-api.gif
+```
+
+Recompute `--select` from output-event timestamps after making a new recording.
 
 [`examples/http_routes.nim`](examples/http_routes.nim) exercises the production
 handlers with an in-memory database and no HTTP listener. It creates and edits
@@ -1000,13 +1113,13 @@ These paths are ignored by Git; tests do not compile executables into `tests/`.
 | [`test_secrets.nim`](tests/test_secrets.nim) | AEAD authentication, nonce freshness, key permissions, missing/wrong keys, and overlapping redaction |
 | [`test_organization.nim`](tests/test_organization.nim) | v4 migration rollback, tag filtering, atomic editor metadata, references and cascades |
 | [`test_notifications.nim`](tests/test_notifications.nim) | Threshold/recovery edges, blackouts, URL/address protection, bounded mock dispatch and local HTTP/command transports |
-| [`test_database.nim`](tests/test_database.nim) | SQLite upgrades, rollup backfill/retention, pagination, filtered logs, streams, integrity, and rollback |
+| [`test_database.nim`](tests/test_database.nim) | SQLite upgrades including v6 token/audit rollback and retention, atomic imports, rollups, pagination, filtered logs, streams and integrity |
 | [`test_runtime.nim`](tests/test_runtime.nim) | Scheduling, queue limits, overlap, retries/jitter, streams, cancellation, and lifecycle |
 | [`test_ui.nim`](tests/test_ui.nim) | Rendered status, timestamps, navigation, and form markup |
-| [`test_dsl.nim`](tests/test_dsl.nim) | Compilation of copied DSL and Playground snippets |
-| [`test_security.nim`](tests/test_security.nim) | CSRF, job/workflow role checks, port configuration, editor validation, and inventory redirects |
+| [`test_dsl.nim`](tests/test_dsl.nim) | Compilation of copied DSL, Playground snippets and exported job/workflow bundles |
+| [`test_security.nim`](tests/test_security.nim) | CSRF, Bearer hashing/revocation/rate limits, API/browser role isolation, port configuration and editor validation |
 | [`test_config.nim`](tests/test_config.nim) | Configuration precedence, validation, file updates, and editor permissions |
-| [`test_http.nim`](tests/test_http.nim) | Workflow JSON/forms, run ownership/replay, hooks, production pages/actions, history expansion, trend JSON, filtered exports over handlers and sockets, Playground, and 404s |
+| [`test_http.nim`](tests/test_http.nim) | REST CRUD/triggers, JSON/DSL dry-run transfers, show-once tokens, audit, health/metrics, workflow ownership/replay, hooks, history, exports, real sockets and shutdown |
 
 The HTTP and security suites share request/session helpers in
 [`tests/http_helpers.nim`](tests/http_helpers.nim). They keep production routing
@@ -1128,6 +1241,14 @@ nimble c -r --out:build/tests/test_workflow tests/test_workflow.nim
 nim doc --outdir:build/docs src/workflow_models.nim
 nim doc --outdir:build/docs src/workflow_runtime.nim
 nim doc --outdir:build/docs src/database.nim
+```
+
+Generate API/interchange and access documentation with:
+
+```bash
+nim doc --outdir:build/docs src/api.nim
+nim doc --outdir:build/docs src/exchange.nim
+nim doc --outdir:build/docs src/access.nim
 ```
 
 ## Attribution and license

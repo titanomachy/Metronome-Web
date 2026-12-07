@@ -1,7 +1,7 @@
 import std/[options, os, sequtils, strutils, typedthreads, unittest]
 import nim_sqlite
 
-import ../src/[database, models]
+import ../src/[database, models, workflow_models]
 
 const TestDb = "/tmp/metronome-web-test.db"
 
@@ -19,6 +19,67 @@ suite "Metronome dashboard persistence":
 
   teardown:
     removeTestDatabase()
+
+  test "v6 upgrades existing data atomically and persists token revocation":
+    let db = openDatabase(TestDb)
+    defer: db.close()
+    for table in ["api_tokens", "audit_log"]: db.exec("DROP TABLE IF EXISTS " & table)
+    db.exec("DELETE FROM schema_migrations WHERE version=6")
+    db.exec("""CREATE TRIGGER reject_v6 BEFORE INSERT ON schema_migrations WHEN NEW.version=6
+      BEGIN SELECT RAISE(ABORT, 'v6 rejected'); END""")
+    expect SqliteError: initDatabase()
+    check db.value("SELECT COUNT(*) FROM sqlite_master WHERE name='api_tokens'").get.fromDb(int) == 0
+    check db.value("SELECT COUNT(*) FROM jobs").get.fromDb(int) == 9
+    db.exec("DROP TRIGGER reject_v6")
+    initDatabase()
+    insertApiToken(ApiToken(id: "token-id", name: "CI", role: "operator", tokenPrefix: "mt_test",
+      tokenHash: repeat('a', 64), createdBy: "manager"))
+    touchApiToken("token-id")
+    check getApiToken("token-id").get.lastUsedAt.len > 0
+    check revokeApiToken("token-id")
+    check not revokeApiToken("token-id")
+    initDatabase()
+    check getApiToken("token-id").get.revokedAt.len > 0
+    check listApiTokens().len == 1
+    check databaseIntegrityCheck().len == 0
+    insertApiToken(ApiToken(id: "active-id", name: "Active", role: "viewer", tokenPrefix: "mt_active",
+      tokenHash: repeat('b', 64), createdBy: "manager"))
+    db.exec("UPDATE api_tokens SET revoked_at='2000-01-01T00:00:00' WHERE id='token-id'")
+    pruneHistory()
+    check getApiToken("token-id").isNone
+    check getApiToken("active-id").isSome
+
+  test "audit filters combine literal values and prune by configured bounds":
+    initDatabase(historyRows = 2)
+    for id in ["one", "two", "three"]:
+      addAuditEntry(AuditEntry(actor: "manager", role: "admin", action: "job.save",
+        targetType: "job", targetId: id))
+    check auditEntries(AuditFilter()).mapIt(it.targetId) == @["three", "two"]
+    check auditEntries(AuditFilter(actor: "manager", action: "job.save", targetId: "two")).len == 1
+    check auditEntries(AuditFilter(actor: "%")).len == 0
+    addAuditEntry(AuditEntry(actor: "expired", role: "admin", action: "test",
+      createdAt: "2000-01-01T00:00:00"))
+    check auditEntries(AuditFilter()).len == 2
+    check auditEntries(AuditFilter(actor: "expired")).len == 0
+
+  test "definition import rolls back jobs and organization when a later insert fails":
+    let db = openDatabase(TestDb)
+    defer: db.close()
+    db.exec("""CREATE TRIGGER reject_import BEFORE INSERT ON jobs WHEN NEW.id='second-import'
+      BEGIN SELECT RAISE(ABORT, 'import rejected'); END""")
+    let definitions = @[
+      ConfiguredJob(job: Job(id: "first-import", kind: jkInterval, intervalSeconds: 3600,
+        executionCommand: "true"), organization: JobOrganization(tags: @["imported"])),
+      ConfiguredJob(job: Job(id: "second-import", kind: jkInterval, intervalSeconds: 3600, executionCommand: "true"))]
+    expect SqliteError: importDefinitions(definitions, @[])
+    check not jobExists("first-import")
+    check jobOrganization("first-import").tags.len == 0
+    db.exec("DROP TRIGGER reject_import")
+    let graph = Workflow(id: "imported-flow", name: "Imported", nodes: @[
+      WorkflowNode(id: "linked", label: "Linked", kind: wnJob, jobId: "first-import")])
+    importDefinitions(definitions, @[graph])
+    check getWorkflow(graph.id).get.nodes[0].jobId == "first-import"
+    check jobOrganization("first-import").tags == @["imported"]
 
   test "v3 migrates atomically and preserves lifecycle configuration across restart":
     let db = openDatabase(TestDb)
@@ -39,7 +100,7 @@ suite "Metronome dashboard persistence":
     initDatabase()
     check getHookState("tick", "alerts").consecutiveFailures == 2
     check jobNotifications("tick")[0].failureThreshold == 3
-    check db.value("SELECT COUNT(*) FROM schema_migrations").get.fromDb(int) == 5
+    check db.value("SELECT COUNT(*) FROM schema_migrations").get.fromDb(int) == 6
     check databaseIntegrityCheck().len == 0
 
   test "notification delivery pruning and job/channel cascades are complete":
@@ -197,7 +258,7 @@ suite "Metronome dashboard persistence":
     let applied = db.value("SELECT applied_at FROM schema_migrations WHERE version = 2").get.fromDb(string)
     initDatabase()
     check db.value("SELECT applied_at FROM schema_migrations WHERE version = 2").get.fromDb(string) == applied
-    check db.value("SELECT COUNT(*) FROM schema_migrations").get.fromDb(int) == 5
+    check db.value("SELECT COUNT(*) FROM schema_migrations").get.fromDb(int) == 6
 
   test "failed v2 migration rolls back columns and can retry safely":
     let db = openDatabase(TestDb)
@@ -687,7 +748,7 @@ suite "Metronome dashboard persistence":
     check name == "nim_sqlite baseline"
     check appliedAt.len == 19 and appliedAt[10] == 'T'
     initDatabase()
-    check db.value("SELECT COUNT(*) FROM schema_migrations").get.fromDb(int) == 5
+    check db.value("SELECT COUNT(*) FROM schema_migrations").get.fromDb(int) == 6
     check db.one("SELECT version, name, applied_at FROM schema_migrations WHERE version = 1").get.unpack(
       (int, string, string)) == (version, name, appliedAt)
 
@@ -762,18 +823,18 @@ suite "Metronome dashboard persistence":
     check db.value("SELECT COUNT(*) FROM sqlite_master WHERE name = 'schema_migrations'").get.fromDb(int) == 0
     db.exec("DROP TRIGGER reject_baseline_prune")
     initDatabase()
-    check db.value("SELECT COUNT(*) FROM schema_migrations").get.fromDb(int) == 5
+    check db.value("SELECT COUNT(*) FROM schema_migrations").get.fromDb(int) == 6
     check jobStats().total == 9
     check runTotals("tick").total == 1
 
   test "a newer schema is rejected without modifying stored records":
     let db = openDatabase(TestDb)
     defer: db.close()
-    db.exec("INSERT INTO schema_migrations VALUES (6, 'future migration', ?)", timestamp())
+    db.exec("INSERT INTO schema_migrations VALUES (7, 'future migration', ?)", timestamp())
     expect ValueError:
       initDatabase()
     check databaseStatus().readLatency.isNone
-    check db.value("SELECT COUNT(*) FROM schema_migrations").get.fromDb(int) == 6
+    check db.value("SELECT COUNT(*) FROM schema_migrations").get.fromDb(int) == 7
     check db.value("SELECT COUNT(*) FROM jobs").get.fromDb(int) == 9
 
   test "a pre-created empty SQLite file receives the baseline and demos once":

@@ -130,6 +130,15 @@ proc pruneRunRollups(db: DbConn; asOf: string) =
 
 proc pruneNotificationDeliveries(db: DbConn; asOf: string)
 proc pruneWorkflowRuns(db: DbConn; asOf: string)
+proc pruneApiTokens(db: DbConn; asOf: string) =
+  db.exec("DELETE FROM api_tokens WHERE revoked_at < strftime('%Y-%m-%dT%H:%M:%S', ?, ?)",
+    asOf, "-" & $effectiveRetentionDays() & " days")
+
+proc pruneAuditLog(db: DbConn; asOf: string) =
+  db.exec("DELETE FROM audit_log WHERE created_at < strftime('%Y-%m-%dT%H:%M:%S', ?, ?)",
+    asOf, "-" & $effectiveRetentionDays() & " days")
+  db.exec("DELETE FROM audit_log WHERE id <= (SELECT id FROM audit_log ORDER BY id DESC LIMIT 1 OFFSET ?)",
+    effectiveRetentionRows())
 
 proc pruneHistory*(asOf = "now") {.gcsafe.} =
   ## Apply the configured age and row limits to each history table.
@@ -144,6 +153,8 @@ proc pruneHistory*(asOf = "now") {.gcsafe.} =
       pruneRunRollups(db, asOf)
       pruneNotificationDeliveries(db, asOf)
       pruneWorkflowRuns(db, asOf)
+      pruneAuditLog(db, asOf)
+      pruneApiTokens(db, asOf)
 
 proc initializeSchema(db: DbConn) =
   db.exec("""
@@ -436,6 +447,23 @@ proc pruneWorkflowRuns(db: DbConn; asOf: string) =
     SELECT id FROM workflow_runs WHERE completed_at IS NOT NULL
     ORDER BY id DESC LIMIT 1 OFFSET ?)""", effectiveRetentionRows())
 
+proc initializeApiSchema(db: DbConn) =
+  db.exec("""CREATE TABLE IF NOT EXISTS api_tokens (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('viewer','operator','admin')),
+    token_prefix TEXT NOT NULL, token_hash TEXT NOT NULL, created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL, last_used_at TEXT, revoked_at TEXT)""")
+  db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_api_token_hash ON api_tokens(token_hash)")
+  db.exec("CREATE INDEX IF NOT EXISTS idx_api_token_created ON api_tokens(created_at DESC)")
+  db.exec("CREATE INDEX IF NOT EXISTS idx_api_token_revoked ON api_tokens(revoked_at)")
+  db.exec("""CREATE TABLE IF NOT EXISTS audit_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, actor TEXT NOT NULL, role TEXT NOT NULL,
+    action TEXT NOT NULL, target_type TEXT NOT NULL, target_id TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL)""")
+  db.exec("CREATE INDEX IF NOT EXISTS idx_audit_time ON audit_log(created_at, id)")
+  db.exec("CREATE INDEX IF NOT EXISTS idx_audit_actor ON audit_log(actor, id DESC)")
+  db.exec("CREATE INDEX IF NOT EXISTS idx_audit_target ON audit_log(target_type, target_id, id DESC)")
+  db.exec("CREATE INDEX IF NOT EXISTS idx_audit_action ON audit_log(action, id DESC)")
+
 proc migrateSchema(db: DbConn) =
   db.exec("""
     CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -445,7 +473,7 @@ proc migrateSchema(db: DbConn) =
     )
   """)
   let version = db.value("SELECT COALESCE(MAX(version), 0) FROM schema_migrations").get.fromDb(int)
-  if version > 5:
+  if version > 6:
     raise newException(ValueError, "Database schema is newer than this application supports")
   if version < 1:
     initializeSchema(db)
@@ -484,6 +512,10 @@ proc migrateSchema(db: DbConn) =
     db.exec("INSERT INTO schema_migrations(version, name, applied_at) VALUES (5, ?, ?)",
       "Workflow DAGs and run history", timestamp())
   initializeWorkflowHooks(db)
+  if version < 6:
+    initializeApiSchema(db)
+    db.exec("INSERT INTO schema_migrations(version, name, applied_at) VALUES (6, ?, ?)",
+      "API tokens and audit history", timestamp())
 
 proc seedDemoData(db: DbConn) =
   let current = timestamp()
@@ -577,6 +609,8 @@ proc initDatabase*(path = ""; historyDays = 0; historyRows = 0) {.gcsafe.} =
         pruneRunRollups(db, "now")
         pruneNotificationDeliveries(db, "now")
         pruneWorkflowRuns(db, "now")
+        pruneAuditLog(db, "now")
+        pruneApiTokens(db, "now")
     except:
       closeDatabase()
       raise
@@ -1441,3 +1475,106 @@ proc updateWorkflowNodeRun*(run: WorkflowNodeRun) {.gcsafe.} =
       run.id, run.workflowRunId, run.nodeId)
     if db.changes() == 0:
       raise newException(ValueError, "Unknown workflow run node")
+
+proc rowToApiToken(row: ResultRow): ApiToken =
+  let (id, name, role, prefix, hash, creator, created, used, revoked) = row.unpack(
+    (string, string, string, string, string, string, string, Option[string], Option[string]))
+  ApiToken(id: id, name: name, role: role, tokenPrefix: prefix, tokenHash: hash,
+    createdBy: creator, createdAt: created, lastUsedAt: used.get(""), revokedAt: revoked.get(""))
+
+proc insertApiToken*(token: ApiToken) {.gcsafe.} =
+  ## Persist only the SHA-256 digest; plaintext is owned by the creation response.
+  {.cast(gcsafe).}:
+    if token.name.len notin 1..64 or token.name.contains({'\x00'..'\x1f', '\x7f'}) or
+        token.role notin ["viewer", "operator", "admin"] or token.tokenHash.len != 64:
+      raise newException(ValueError, "Token requires a name of 1..64 printable characters and a valid role/digest")
+    databaseConnection().exec("""INSERT INTO api_tokens
+      (id,name,role,token_prefix,token_hash,created_by,created_at) VALUES (?,?,?,?,?,?,?)""",
+      token.id, token.name, token.role, token.tokenPrefix, token.tokenHash, token.createdBy, timestamp())
+
+proc getApiToken*(id: string): Option[ApiToken] {.gcsafe.} =
+  {.cast(gcsafe).}:
+    let row = databaseConnection().one("SELECT * FROM api_tokens WHERE id=?", id)
+    if row.isSome: result = some(rowToApiToken(row.get))
+
+proc apiTokenByHash*(hash: string): Option[ApiToken] {.gcsafe.} =
+  {.cast(gcsafe).}:
+    let row = databaseConnection().one("SELECT * FROM api_tokens WHERE token_hash=? AND revoked_at IS NULL", hash)
+    if row.isSome: result = some(rowToApiToken(row.get))
+
+proc listApiTokens*(): seq[ApiToken] {.gcsafe.} =
+  ## Management metadata deliberately omits credential digests.
+  {.cast(gcsafe).}:
+    for row in databaseConnection().iterate("SELECT * FROM api_tokens ORDER BY created_at DESC, id LIMIT 1000"):
+      var token = rowToApiToken(row)
+      token.tokenHash = ""
+      result.add(token)
+
+proc touchApiToken*(id: string) {.gcsafe.} =
+  {.cast(gcsafe).}:
+    databaseConnection().exec("UPDATE api_tokens SET last_used_at=? WHERE id=? AND revoked_at IS NULL", timestamp(), id)
+
+proc revokeApiToken*(id: string): bool {.gcsafe.} =
+  {.cast(gcsafe).}:
+    let db = databaseConnection()
+    db.transaction(TransactionMode.immediate):
+      db.exec("UPDATE api_tokens SET revoked_at=? WHERE id=? AND revoked_at IS NULL", timestamp(), id)
+      result = db.changes > 0
+      pruneApiTokens(db, "now")
+
+proc addAuditEntry*(entry: AuditEntry) {.gcsafe.} =
+  ## Callers supply event names and identifiers, never request bodies, commands,
+  ## credentials or arbitrary exception messages. Audit survives target deletion.
+  {.cast(gcsafe).}:
+    let db = databaseConnection()
+    db.transaction(TransactionMode.immediate):
+      db.exec("""INSERT INTO audit_log(actor,role,action,target_type,target_id,detail,created_at)
+        VALUES (?,?,?,?,?,?,?)""", entry.actor, entry.role, entry.action, entry.targetType,
+        entry.targetId, entry.detail, if entry.createdAt.len > 0: entry.createdAt else: timestamp())
+      pruneAuditLog(db, "now")
+
+proc auditEntries*(filter: AuditFilter): seq[AuditEntry] {.gcsafe.} =
+  ## Exact, combinable filters and inclusive canonical UTC lower bound.
+  {.cast(gcsafe).}:
+    if filter.limit notin 1..1000:
+      raise newException(ValueError, "Audit limit must be between 1 and 1000")
+    if filter.since.len > 0: validateUtcInstant(filter.since)
+    for row in databaseConnection().iterate("""SELECT id,actor,role,action,target_type,target_id,detail,created_at
+      FROM audit_log WHERE (?='' OR actor=?) AND (?='' OR action=?)
+      AND (?='' OR target_type=?) AND (?='' OR target_id=?) AND (?='' OR created_at>=?)
+      ORDER BY id DESC LIMIT ?""", filter.actor, filter.actor, filter.action, filter.action,
+      filter.targetType, filter.targetType, filter.targetId, filter.targetId,
+      filter.since, filter.since, filter.limit):
+      let (id, actor, role, action, kind, target, detail, created) = row.unpack(
+        (int, string, string, string, string, string, string, string))
+      result.add AuditEntry(id: id, actor: actor, role: role, action: action,
+        targetType: kind, targetId: target, detail: detail, createdAt: created)
+
+proc validateDefinitions*(jobs: seq[ConfiguredJob]; workflows: seq[Workflow]) {.gcsafe.} =
+  ## New-only import: validate the whole selection before any persistence/runtime
+  ## changes. Incoming graphs may reference incoming jobs in the same bundle.
+  {.cast(gcsafe).}:
+    var jobIds, workflowIds: seq[string]
+    for existing in listJobs(): jobIds.add(existing.id)
+    for definition in jobs:
+      let id = definition.job.id
+      if id in jobIds: raise newException(ValueError, "Import contains an existing or duplicate job ID")
+      jobIds.add(id)
+      validateJobOrganization(definition.organization)
+      validateJobNotifications(definition.hooks)
+    for graph in workflows:
+      if graph.id in workflowIds or getWorkflow(graph.id).isSome:
+        raise newException(ValueError, "Import contains an existing or duplicate workflow ID")
+      workflowIds.add(graph.id)
+      validateWorkflowReferences(graph, jobIds)
+
+proc importDefinitions*(jobs: seq[ConfiguredJob]; workflows: seq[Workflow]) {.gcsafe.} =
+  ## All-or-nothing insertion using synchronous nested savepoints. Register live
+  ## beaters only after this transaction commits.
+  {.cast(gcsafe).}:
+    let db = databaseConnection()
+    db.transaction(TransactionMode.immediate):
+      validateDefinitions(jobs, workflows)
+      for definition in jobs:
+        insertConfiguredJob(definition.job, definition.hooks, definition.organization)
+      for graph in workflows: saveWorkflowGraph(graph)

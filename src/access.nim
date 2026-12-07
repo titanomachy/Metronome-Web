@@ -1,10 +1,10 @@
 ## Password-based session authentication with salted scrypt hashes and role checks.
-import std/[base64, monotimes, options, os, parsecfg, streams, strtabs,
+import std/[base64, json, monotimes, options, os, parsecfg, sequtils, streams, strtabs,
   strutils, sysrand, tables, times, uri]
-import nimcrypto/scrypt
+import nimcrypto/[scrypt, sha2]
 import prologue
 
-import security
+import security, database, models
 
 type
   Role* = enum
@@ -35,6 +35,7 @@ type
     sessions: Table[string, AuthSession]
     userFailures: Table[string, seq[MonoTime]]
     globalFailures: seq[MonoTime]
+    apiFailures: seq[MonoTime]
     dummyHash: ScryptHash
 
 const
@@ -202,6 +203,18 @@ proc requestRole*(ctx: Context): Role =
 proc requestUser*(ctx: Context): string =
   ctx.ctxData.getOrDefault(UserKey)
 
+proc identifyActor*(ctx: Context; user: string; role: Role) =
+  ## Set the verified identity, including on the successful login audit entry.
+  ctx.ctxData[UserKey] = user
+  ctx.ctxData[RoleKey] = $role
+
+proc recordAudit*(ctx: Context; entry: AuditEntry) =
+  ## Stamp the authenticated identity on a domain event with non-secret metadata.
+  var attributed = entry
+  attributed.actor = if ctx.requestUser().len > 0: ctx.requestUser() else: "local-admin"
+  attributed.role = $ctx.requestRole()
+  addAuditEntry(attributed)
+
 proc authEnabled*(ctx: Context): bool =
   ctx.ctxData.getOrDefault(AuthEnabledKey) == "1"
 
@@ -211,7 +224,10 @@ proc authEnabled*(mgr: AuthManager): bool =
 proc requireRole*(minimum: Role): HandlerAsync =
   result = proc(ctx: Context) {.async.} =
     if ctx.requestRole() < minimum:
-      resp htmlResponse("<p>Your role does not allow this action.</p>", Http403)
+      if ctx.request.path.startsWith("/api/v1/"):
+        resp jsonResponse(%*{"error": "Your role does not allow this action"}, Http403)
+      else:
+        resp htmlResponse("<p>Your role does not allow this action.</p>", Http403)
     else:
       await switch(ctx)
 
@@ -441,11 +457,94 @@ proc newAuthManager*(address: string; authFile = none(string)): AuthManager =
     dummyHash: parseScryptHash(DummyScryptEncoded)
   )
 
+proc issueApiToken*(name: string; role: Role; actor: string): tuple[metadata: ApiToken; plaintext: string] =
+  ## 256 random bits, shown only in the creation response. The database receives
+  ## a SHA-256 digest; it never receives the bearer credential.
+  let credential = "mt_" & newCsrfToken()
+  let metadata = ApiToken(id: newCsrfToken(), name: name.strip(), role: $role,
+    tokenPrefix: credential[0..10], tokenHash: ($sha256.digest(credential)).toLowerAscii(),
+    createdBy: actor)
+  insertApiToken(metadata)
+  result = (metadata, credential)
+  result.metadata.tokenHash = ""
+
+proc authenticateBearer(mgr: AuthManager; ctx: Context): bool =
+  let now = getMonoTime()
+  pruneFailures(mgr.apiFailures, now)
+  if mgr.apiFailures.len >= MaxGlobalFailures:
+    ctx.response = jsonResponse(%*{"error": "Too many authentication failures"}, Http429)
+    ctx.response.setHeader("Retry-After", $RateLimitRetryAfter)
+    return false
+  let headers = ctx.request.getHeaderOrDefault("Authorization")
+  var matched = none(ApiToken)
+  var digest = repeat('0', 64)
+  if headers.len == 1 and headers[0].startsWith("Bearer mt_") and headers[0].len == 74:
+    let credential = headers[0][7..^1]
+    if credential[3..^1].allCharsInSet({'a'..'f', '0'..'9'}):
+      digest = ($sha256.digest(credential)).toLowerAscii()
+      matched = apiTokenByHash(digest)
+  let expected = if matched.isSome: matched.get.tokenHash else: repeat('0', 64)
+  let verified = tokensMatch(digest, expected)
+  if not verified or matched.isNone:
+    mgr.apiFailures.add(now)
+    ctx.response = jsonResponse(%*{"error": "A valid Bearer token is required"}, Http401)
+    ctx.response.setHeader("WWW-Authenticate", "Bearer")
+    return false
+  let token = matched.get
+  ctx.ctxData[RoleKey] = $parseRole(token.role)
+  ctx.ctxData[UserKey] = "token:" & token.name
+  ctx.ctxData[BearerAuthenticatedKey] = "1"
+  touchApiToken(token.id)
+  true
+
+proc auditMutation*(): HandlerAsync =
+  ## Record successful unsafe requests without serializing bodies or query text.
+  ## This covers UI/HTMX, terminal, and REST through one shared boundary.
+  result = proc(ctx: Context) {.async.} =
+    await switch(ctx)
+    if ctx.request.reqMethod in {HttpGet, HttpHead, HttpOptions} or
+        int(ctx.response.code) notin 200..399:
+      return
+    var parts = ctx.request.path.split('/').filterIt(it.len > 0)
+    if parts.len >= 2 and parts[0..1] == @["api", "v1"]: parts = parts[2..^1]
+    if parts.len == 0: return
+    var kind = parts[0]
+    var action = if ctx.request.reqMethod == HttpDelete: "delete"
+      elif parts.len >= 3: parts[^1] else: "save"
+    var target = ctx.getPathParams("id", ctx.getPathParams("name"))
+    if target.len == 0 and kind in ["jobs", "secrets"]: target = ctx.getFormParams("name").strip()
+    if target.len == 0 and kind in ["notifications", "maintenance"]: target = ctx.getFormParams("id").strip()
+    if kind == "jobs" and action == "action":
+      let requested = ctx.request.queryParams.getOrDefault("action")
+      if requested in ["pause", "resume", "stop", "trigger"]: action = requested
+    if kind == "terminal":
+      var words = ctx.getFormParams("command").splitWhitespace()
+      if words.len > 0 and words[0] == "metronome-ctl": words.delete(0)
+      if words.len > 0: action = words[0]
+      if words.len == 2: target = words[1]
+      kind = "job"
+    # JSON handlers may supply validated identities without reparsing any body.
+    target = ctx.ctxData.getOrDefault("metronome.audit_target", target)
+    ctx.recordAudit(AuditEntry(action: kind & "." & action, targetType: kind,
+      targetId: target, detail: "HTTP " & $int(ctx.response.code)))
+
 proc middleware*(mgr: AuthManager): HandlerAsync =
   result = proc(ctx: Context) {.async.} =
     var local = false
     let validHost = ctx.hasValidHost(local)
     let forwarded = ctx.request.getHeaderOrDefault("X-Forwarded-Proto", @[])
+    let apiRequest = ctx.request.path.startsWith("/api/v1/")
+    let metricsBearer = ctx.request.path == "/metrics" and
+      ctx.request.getHeaderOrDefault("Authorization").anyIt(it.len > 0)
+    if apiRequest or metricsBearer:
+      if not validHost or not ((local and forwarded.len == 0) or
+          (mgr.accounts.len > 0 and forwarded == @["https"])):
+        resp jsonResponse(%*{"error": "Remote API access requires accounts and a TLS reverse proxy"}, Http403)
+      elif mgr.authenticateBearer(ctx):
+        await switch(ctx)
+      ctx.response.setHeader("Cache-Control", "no-store")
+      ctx.response.setHeader("Referrer-Policy", "same-origin")
+      return
     if validHost and mgr.accounts.len == 0 and local and forwarded.len == 0:
       ctx.ctxData[RoleKey] = $admin
       ctx.ctxData[UserKey] = ""
@@ -458,7 +557,8 @@ proc middleware*(mgr: AuthManager): HandlerAsync =
         isStaticAssetPath(ctx.request.path)
       let isLoginRoute = ctx.request.path == "/login" and
         ctx.request.reqMethod in {HttpGet, HttpPost}
-      if not authenticated and not isPublicAsset and not isLoginRoute:
+      let healthCheck = ctx.request.path == "/healthz" and ctx.request.reqMethod in {HttpGet, HttpHead}
+      if not authenticated and not isPublicAsset and not isLoginRoute and not healthCheck:
         if ctx.request.getHeaderOrDefault("HX-Request") == @["true"]:
           resp htmlResponse("<p>Sign in to continue.</p>", Http401)
           ctx.response.setHeader("HX-Redirect", "/login")

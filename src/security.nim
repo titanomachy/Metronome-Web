@@ -10,6 +10,7 @@ const
   CsrfFieldName* = "csrf_token"
   CsrfHeaderName* = "X-CSRF-Token"
   CsrfRotateKey = "metronome.csrf_rotate"
+  BearerAuthenticatedKey* = "metronome.bearer_authenticated"
 
 proc newCsrfToken*(): string =
   ## Generate 256 bits of OS entropy, failing closed if entropy is unavailable.
@@ -123,6 +124,10 @@ proc csrfProtection*(): HandlerAsync =
         ctx.ctxData[CsrfFieldName] = newCsrfToken()
         issueCookie = true
     else:
+      if ctx.request.path.startsWith("/api/v1/") and
+          ctx.ctxData.getOrDefault(BearerAuthenticatedKey) == "1":
+        await switch(ctx)
+        return
       let headerToken = ctx.singleHeader(CsrfHeaderName)
       let submitted = if headerToken.len > 0: headerToken
         else: ctx.getFormParams(CsrfFieldName)

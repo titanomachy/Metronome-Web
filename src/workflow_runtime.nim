@@ -46,12 +46,18 @@ proc workflowSchedule(workflow: Workflow): Job =
   of wsTimer: result.kind = jkTimer
   of wsOneShot: result.kind = jkOneShot
 
-proc validateWorkflowSchedule*(workflow: Workflow) =
-  ## Evaluate schedules without registering beaters or launching commands.
-  ## Call before saving new/edited graphs; startup can load elapsed one-shots.
-  validateWorkflowReferences(workflow, listJobs().mapIt(it.id))
+proc validateWorkflowTiming*(workflow: Workflow) =
+  ## Validate structure/timing independently of storage so imports can resolve
+  ## links against both existing and incoming jobs before committing the batch.
+  validateWorkflow(workflow)
   if workflow.scheduleKind != wsManual:
     validateJob(workflowSchedule(workflow))
+
+proc validateWorkflowSchedule*(workflow: Workflow) =
+  ## Evaluate schedules and existing references without starting commands.
+  ## Call before saving new/edited graphs; startup can load elapsed one-shots.
+  validateWorkflowReferences(workflow, listJobs().mapIt(it.id))
+  validateWorkflowTiming(workflow)
 
 proc settled(status: WorkflowStatus): bool =
   status notin {wrPending, wrRunning}
@@ -344,6 +350,18 @@ proc registerWorkflow*(workflow: Workflow) {.gcsafe.} =
 proc nextWorkflowRun*(id: string): Option[DateTime] =
   ## Live scheduler forecast; manual/unregistered workflows return none.
   if beaters.hasKey(id): result = beaters[id].nextRun
+
+proc workflowIsActive*(id: string): bool =
+  ## Deletion must wait for active snapshots to finish their persistence.
+  active.anyIt(it.graph.id == id)
+
+proc detachWorkflow*(id: string) =
+  ## Call after deleting an inactive graph; stop schedules before its ID is reused.
+  if workflowIsActive(id): raise newException(ValueError, "Workflow is still active")
+  if beaters.hasKey(id):
+    beaters[id].stop()
+    beaters.del(id)
+  cancelWorkflowHooks(id)
 
 proc stopWorkflowRuntime(): Future[void] {.async.} =
   stopping = true
