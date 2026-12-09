@@ -149,8 +149,11 @@ suite "Metronome dashboard UI":
     let copy = editor.findAll("button").filterIt(it.attr("data-copy-target") == "dsl-preview")
     require copy.len == 1
     check copy[0].findAll("span").anyIt(it.innerText == "content_copy")
-    check copy[0].findAll("span").anyIt(it.attrs.hasKey("data-copy-label") and
-      it.attr("aria-live") == "polite" and it.innerText == "Copy DSL Snippet")
+    check copy[0].findAll("span").anyIt(it.attrs != nil and it.attrs.hasKey("data-copy-label") and
+      not it.attrs.hasKey("role") and not it.attrs.hasKey("aria-live") and
+      it.innerText == "Copy DSL Snippet")
+    check editor.findAll("span").anyIt(it.attrs != nil and it.attrs.hasKey("data-copy-status") and
+      it.attr("role") == "status" and not it.attrs.hasKey("aria-live"))
     check editor.findAll("div").anyIt(it.attr("aria-label") == "Timer schedule presets")
 
   test "the footer displays a database filename and handles closed storage without opening it":
@@ -492,3 +495,12 @@ suite "Metronome dashboard UI":
         it.attr("sizes") == "32x32" and it.attr("href") == "/favicon-32x32.png")
       check links.anyIt(it.attr("rel") == "apple-touch-icon" and
         it.attr("sizes") == "180x180" and it.attr("href") == "/apple-touch-icon.png")
+
+  test "tokens page copy button exposes a data-copy-label target and external live status for app.js":
+    let page = parseHtml(tokensPage(plaintext = "mt_0123456789abcdef"))
+    let copyButton = page.findAll("button").filterIt(it.attr("data-copy-target") == "new-api-token")
+    check copyButton.len == 1
+    check copyButton[0].findAll("span").anyIt(it.attrs != nil and it.attrs.hasKey("data-copy-label") and
+      not it.attrs.hasKey("role") and not it.attrs.hasKey("aria-live"))
+    check page.findAll("span").anyIt(it.attrs != nil and it.attrs.hasKey("data-copy-status") and
+      it.attr("role") == "status" and not it.attrs.hasKey("aria-live"))

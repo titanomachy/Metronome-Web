@@ -408,3 +408,15 @@ suite "Workflow execution on the shared dispatcher":
     check getWorkflowRun(source).isNone
     check (waitFor settle(replay)).status == wrSuccess
     check getWorkflowRun(replay).get.replayedFromRunId.isNone
+
+  test "elapsed bounded OnCalendar timer stops cleanly on startup instead of failing init":
+    waitFor stopRuntime()
+    let elapsed = Workflow(id: "elapsed-timer", name: "Elapsed timer",
+      scheduleKind: wsTimer, expression: "2020-01-01 09:00:00 UTC",
+      state: jsRunning, nodes: @[command("run", "true")])
+    saveWorkflowGraph(elapsed)
+    initRuntime()
+    for job in listJobs(): discard pauseJob(job.id)
+    initWorkflowRuntime()
+    check getWorkflow("elapsed-timer").get.state == jsStopped
+    check nextWorkflowRun("elapsed-timer").isNone

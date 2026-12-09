@@ -162,13 +162,14 @@ proc parseDefinitions*(source, format: string): DefinitionBundle =
     case format
     of "json": result = bundleFromJson(parseJson(source))
     of "dsl":
-      if source.startsWith(DslMetadata):
-        let endLine = source.find('\n')
+      let normalized = source.replace("\r\n", "\n")
+      if normalized.startsWith(DslMetadata):
+        let endLine = normalized.find('\n')
         if endLine < 0: raise newException(ValueError, "Missing DSL declarations")
-        result = bundleFromJson(parseJson(source[DslMetadata.len..<endLine]))
-        if source != bundleToDsl(result): raise newException(ValueError, "DSL differs from its metadata; use JSON or plain job DSL to edit")
+        result = bundleFromJson(parseJson(normalized[DslMetadata.len..<endLine]))
+        if normalized != bundleToDsl(result): raise newException(ValueError, "DSL differs from its metadata; use JSON or plain job DSL to edit")
       else:
-        for job in parsePlayground(source): result.jobs.add ConfiguredJob(job: job)
+        for job in parsePlayground(normalized): result.jobs.add ConfiguredJob(job: job)
     else: raise newException(ValueError, "Format must be json or dsl")
   except JsonParsingError, KeyError, JsonKindError:
     raise newException(ValueError, "Malformed configuration document")

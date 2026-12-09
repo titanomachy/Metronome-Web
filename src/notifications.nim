@@ -142,6 +142,14 @@ proc exchangeWebhook(socket: AsyncSocket; url: Uri; payload: JsonNode): Future[H
   # memory independently of Content-Length/chunked encoding or server behavior.
   return HookResult(status: (if code in 200..299: "success" else: "failed"), detail: "HTTP " & $code)
 
+when defined(ssl):
+  var sharedWebhookSslContext {.threadvar.}: SslContext
+
+  proc webhookSslContext(): SslContext =
+    if sharedWebhookSslContext == nil:
+      sharedWebhookSslContext = newContext(verifyMode = CVerifyPeer)
+    sharedWebhookSslContext
+
 proc sendWebhook(channel: NotificationChannel; payload: JsonNode; task: HookTask): Future[HookResult] {.async.} =
   let url = validateWebhookUrl(channel.target, activeAppConfig().notificationAllowedHosts)
   let address = await resolveWebhookAddress(url, task.control)
@@ -156,8 +164,7 @@ proc sendWebhook(channel: NotificationChannel; payload: JsonNode; task: HookTask
     await socket.connect(address, port)
     if url.scheme == "https":
       when defined(ssl):
-        let context = newContext(verifyMode = CVerifyPeer)
-        context.wrapConnectedSocket(socket, handshakeAsClient, url.hostname)
+        webhookSslContext().wrapConnectedSocket(socket, handshakeAsClient, url.hostname)
       else:
         raise newException(ValueError, "HTTPS hooks require an SSL-enabled build")
     return await exchangeWebhook(socket, url, payload)

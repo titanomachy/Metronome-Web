@@ -68,3 +68,11 @@ suite "Authenticated secrets":
     check redactSecrets("private a", @["private", "a"]) == "[REDACTED] [REDACTED]"
     check redactTruncatedSecrets("abc", @["abc", "bcdef"]) == "[REDACTED]"
     check redactTruncatedSecrets("prefix private", @["private-token"]) == "prefix [REDACTED]"
+
+  test "redaction stays linear on worst-case repetitive max-length secrets":
+    let secret = repeat("a", MaxSecretBytes)
+    let stream = repeat("a", MaxCapturedOutput)
+    check redactSecrets(stream, @[secret]) == SecretRedaction
+    check redactSecrets(stream[0 ..< MaxCapturedOutput - 1] & "b", @[secret]) == SecretRedaction & "b"
+    check redactTruncatedSecrets("b" & repeat("a", MaxSecretBytes - 1), @[secret]) == "b" & SecretRedaction
+    check redactTruncatedSecrets("ok-" & secret & "-aa", @[secret]) == "ok-" & SecretRedaction & "-" & SecretRedaction

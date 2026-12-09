@@ -147,9 +147,10 @@ proc executeAttempt(job: Job; control: CommandControl;
   elif job.executionCommand.strip.len == 0:
     captured.launchError = "No execution command is configured for this job"
   else:
+    var environment: StringTableRef
     try:
       let organization = jobOrganization(job.id)
-      let environment = childEnvironment()
+      environment = childEnvironment()
       for binding in organization.environment: environment[binding.key] = binding.value
       for reference in organization.secretRefs:
         let encrypted = getEncryptedSecret(reference.secretName)
@@ -158,12 +159,16 @@ proc executeAttempt(job: Job; control: CommandControl;
         values.add(value)
         environment[reference.envKey] = value
       for binding in context: environment[binding.key] = binding.value
-      captured = await spawnAndMonitorCommand(CommandSpec(command: job.executionCommand,
-        workingDirectory: job.workingDirectory, timeoutMs: job.executionTimeoutMs,
-        environment: environment), control)
     except CatchableError:
       # Do not expose key material or decrypted values through error diagnostics.
       captured.launchError = "Cannot resolve job environment or decrypt referenced secrets"
+    if captured.launchError.len == 0:
+      try:
+        captured = await spawnAndMonitorCommand(CommandSpec(command: job.executionCommand,
+          workingDirectory: job.workingDirectory, timeoutMs: job.executionTimeoutMs,
+          environment: environment), control)
+      except CatchableError as exc:
+        captured.launchError = exc.msg
   captured.stdout = if captured.stdoutTruncated: redactTruncatedSecrets(captured.stdout, values)
     else: redactSecrets(captured.stdout, values)
   captured.stderr = if captured.stderrTruncated: redactTruncatedSecrets(captured.stderr, values)
@@ -179,48 +184,57 @@ proc executeAttempt(job: Job; control: CommandControl;
   result.run.message = redactSecrets(result.run.message, values)
   result.launchFailed = captured.launchError.len > 0
 
+proc logRuntimeFailure(jobId, message: string) =
+  try:
+    addLog(jobId, "error", message)
+  except CatchableError:
+    stderr.writeLine(message)
+
 proc runExecution(job: Job; execution: CommandExecution; jitterMs: int): Future[void] {.async.} =
   defer:
     executions.keepItIf(it != execution)
     reserveAvailableSlots()
-  while not execution.reserved and not execution.control.cancelled:
-    await sleepAsync(ProcessPollMs)
-  await waitCancellable(execution, jitterMs)
-  for attempt in 1 .. job.maxRetries + 1:
-    await waitCancellable(execution, max(0, job.throttleMs))
-    if execution.source == esScheduled and not execution.control.cancelled and
-        maintenancePolicy(job.id).suppressRuns:
-      addLog(job.id, "info", "Scheduled execution suppressed by maintenance")
-      emitJobEvent(job.id, heSkipped)
-      return
-    let started = timestamp()
-    let startedAt = getMonoTime()
-    let attemptResult = await executeAttempt(job, execution.control)
-    if execution.deleted: return
-    var run = attemptResult.run
-    run.startedAt = started
-    run.durationMs = int((getMonoTime() - startedAt).inMilliseconds)
-    run.attempt = attempt
-    addRun(run)
-    let level = case run.status
-      of "success": "info"
-      of "failed": "error"
-      else: "warn"
-    addLog(job.id, level,
-      "Job '" & job.id & "' attempt " & $attempt & " " & run.status & ": " & logOutput(run.message))
-    if run.status in ["success", "cancelled"] or execution.control.cancelled or attempt > job.maxRetries:
-      if not execution.control.cancelled and run.status != "cancelled":
-        let event = if attemptResult.launchFailed: heLaunchError
-          elif run.status == "timeout": heTimeout
-          elif run.status == "success": heSuccess else: heFailed
-        emitJobEvent(job.id, event)
-      return
-    # Retain this reservation across retries: both queue memory and per-job
-    # overlap stay bounded even when every pending-queue position is occupied.
-    let delayMs = retryWaitMs(job, attempt)
-    addLog(job.id, "info", "Retrying after " & $delayMs & "ms.")
-    await waitCancellable(execution, delayMs)
-    if execution.control.cancelled: return
+  try:
+    while not execution.reserved and not execution.control.cancelled:
+      await sleepAsync(ProcessPollMs)
+    await waitCancellable(execution, jitterMs)
+    for attempt in 1 .. job.maxRetries + 1:
+      await waitCancellable(execution, max(0, job.throttleMs))
+      if execution.source == esScheduled and not execution.control.cancelled and
+          maintenancePolicy(job.id).suppressRuns:
+        addLog(job.id, "info", "Scheduled execution suppressed by maintenance")
+        emitJobEvent(job.id, heSkipped)
+        return
+      let started = timestamp()
+      let startedAt = getMonoTime()
+      let attemptResult = await executeAttempt(job, execution.control)
+      if execution.deleted: return
+      var run = attemptResult.run
+      run.startedAt = started
+      run.durationMs = int((getMonoTime() - startedAt).inMilliseconds)
+      run.attempt = attempt
+      addRun(run)
+      let level = case run.status
+        of "success": "info"
+        of "failed": "error"
+        else: "warn"
+      addLog(job.id, level,
+        "Job '" & job.id & "' attempt " & $attempt & " " & run.status & ": " & logOutput(run.message))
+      if run.status in ["success", "cancelled"] or execution.control.cancelled or attempt > job.maxRetries:
+        if not execution.control.cancelled and run.status != "cancelled":
+          let event = if attemptResult.launchFailed: heLaunchError
+            elif run.status == "timeout": heTimeout
+            elif run.status == "success": heSuccess else: heFailed
+          emitJobEvent(job.id, event)
+        return
+      # Retain this reservation across retries: both queue memory and per-job
+      # overlap stay bounded even when every pending-queue position is occupied.
+      let delayMs = retryWaitMs(job, attempt)
+      addLog(job.id, "info", "Retrying after " & $delayMs & "ms.")
+      await waitCancellable(execution, delayMs)
+      if execution.control.cancelled: return
+  except CatchableError as exc:
+    logRuntimeFailure(job.id, "Job '" & job.id & "' execution failed: " & exc.msg)
 
 proc enqueueOrLaunch(job: Job): Option[CommandExecution] =
   if runtimeStopping or job.state == jsStopped: return
@@ -410,7 +424,7 @@ proc validateJob*(job: Job) {.gcsafe.} =
 
 proc handleRuntimeError(fut: Future[void]) {.gcsafe.} =
   let message = if fut.failed: fut.readError().msg else: "Unknown scheduler error"
-  addLog("", "error", message)
+  logRuntimeFailure("", message)
 
 proc startBeater(beater: Beater) =
   liveBeaters.keepItIf(not it.loop.finished or it.beater.runningCount > 0)

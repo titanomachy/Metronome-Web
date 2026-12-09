@@ -303,6 +303,8 @@
     }
   };
 
+  let lastCopyAnnouncement = '';
+
   const refreshFormUi = () => {
     const form = document.querySelector('#job-form');
     if (form) {
@@ -359,28 +361,43 @@
       if (button.dataset.copyReady) return;
       const label = button.querySelector('[data-copy-label]');
       if (!label) return;
+      const status = button.nextElementSibling?.matches('[data-copy-status]')
+        ? button.nextElementSibling : null;
       button.dataset.copyReady = 'true';
       const originalLabel = label.textContent;
       let resetTimer;
       let latestRequest = 0;
+      const announce = (message) => {
+        if (!status) return;
+        let next = message;
+        if (next === lastCopyAnnouncement) next += '\u00A0';
+        lastCopyAnnouncement = next;
+        status.textContent = '';
+        status.textContent = next;
+      };
       button.addEventListener('click', async () => {
         const target = document.getElementById(button.dataset.copyTarget);
         if (!target) return;
         const request = ++latestRequest;
         window.clearTimeout(resetTimer);
+        let feedback;
         try {
           if (!navigator.clipboard?.writeText) throw new Error('Clipboard unavailable');
           await navigator.clipboard.writeText(target.textContent || '');
           if (request !== latestRequest) return;
-          label.textContent = 'Copied to clipboard';
+          feedback = 'Copied to clipboard';
         } catch {
           if (request !== latestRequest) return;
-          label.textContent = 'Copy failed; try again';
+          feedback = 'Copy failed; try again';
         }
+        label.textContent = feedback;
+        announce(feedback);
         // Only the latest click may update or restore feedback. Keep the
         // original label and icon nodes intact across overlapping promises.
         resetTimer = window.setTimeout(() => {
-          if (request === latestRequest) label.textContent = originalLabel;
+          if (request !== latestRequest) return;
+          label.textContent = originalLabel;
+          if (status) status.textContent = '';
         }, 1400);
       });
     });

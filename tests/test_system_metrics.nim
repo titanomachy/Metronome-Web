@@ -1,4 +1,4 @@
-import std/[math, options, unittest]
+import std/[math, options, os, unittest]
 import ../src/[database, models, system_metrics]
 
 suite "Host metrics":
@@ -72,3 +72,18 @@ suite "Host metrics":
         addSystemLoadSample(SystemLoadSample(sampledAt: timestamp(), cpuCount: 1,
           memUsedPct: some(value)))
     check recentSystemLoad().len == 0
+
+  test "metrics initialization tolerates unavailable database writes":
+    let hadDbEnv = existsEnv("METRONOME_DB")
+    let previousDb = getEnv("METRONOME_DB")
+    closeDatabase()
+    putEnv("METRONOME_DB", "/nonexistent-metronome-dir/cannot-open.db")
+    defer:
+      stopSystemMetrics()
+      if hadDbEnv:
+        putEnv("METRONOME_DB", previousDb)
+      else:
+        delEnv("METRONOME_DB")
+      initDatabase(":memory:")
+    initSystemMetrics()
+    stopSystemMetrics()

@@ -1693,8 +1693,9 @@ proc jobEditorPage(job: Job; isEditing: bool; error = ""; csrf = "";
           text "READY TO COMPILE"
       button(class = "copy-button", `type` = "button", `data-copy-target` = "dsl-preview"):
         icon("content_copy")
-        span(`data-copy-label` = "", role = "status", `aria-live` = "polite"):
+        span(`data-copy-label` = ""):
           text "Copy DSL Snippet"
+      span(class = "visually-hidden", `data-copy-status` = "", role = "status")
   disableInactiveScheduleControls(body)
   document(pageTitle, "jobs", body, false, csrf = csrf, user = user)
 
@@ -2013,8 +2014,9 @@ proc configPage*(activeCfg, formCfg: AppConfig; targetPath: string;
           text (if fileExistsOnDisk: "SAVED ON DISK" else: "NOT YET CREATED")
       button(class = "copy-button", `type` = "button", `data-copy-target` = "config-preview"):
         icon("content_copy")
-        span(`data-copy-label` = "", role = "status", `aria-live` = "polite"):
+        span(`data-copy-label` = ""):
           text "Copy Config File"
+      span(class = "visually-hidden", `data-copy-status` = "", role = "status")
   document("Configuration", "configuration", body, showSearch = false, role = role, csrf = csrf, user = user)
 
 proc hookTextField(name, caption, value: string): VNode =
@@ -2307,7 +2309,9 @@ proc tokensPage*(csrf = ""; user = ""; plaintext = ""; error = ""): string =
     if plaintext.len > 0:
       pre(id = "new-api-token", class = "dsl-code"): text plaintext
       button(`type` = "button", class = "ghost-button", `data-copy-target` = "new-api-token"):
-        text "Copy token"
+        span(`data-copy-label` = ""):
+          text "Copy token"
+      span(class = "visually-hidden", `data-copy-status` = "", role = "status")
     form(`method` = "post", action = "/tokens", class = "hook-card"):
       csrfField(csrf)
       label(class = "field-label"):

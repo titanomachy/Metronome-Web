@@ -1,4 +1,5 @@
 import std/[asyncdispatch, json, options, os, random, sequtils, strutils, times, unittest]
+import posix
 import metronome
 import nim_sqlite
 
@@ -628,8 +629,21 @@ suite "Metronome dashboard runtime":
     var job = commandJob("bad-directory", "printf unused")
     job.workingDirectory = "/does-not-exist-metronome-test"
     updateJob(job)
-    waitFor executeJob(job.id)
-    check recentRuns(1, job.id)[0].status == "failed"
+    let cwdBefore = getCurrentDir()
+    let checkFds = dirExists("/proc/self/fd")
+    var fdsBefore = 0
+    if checkFds:
+      for _ in walkDir("/proc/self/fd"): inc fdsBefore
+    for _ in 0 ..< 12:
+      waitFor executeJob(job.id)
+    if checkFds:
+      var fdsAfter = 0
+      for _ in walkDir("/proc/self/fd"): inc fdsAfter
+      check fdsAfter <= fdsBefore + 2
+    check getCurrentDir() == cwdBefore
+    let failedRun = recentRuns(1, job.id)[0]
+    check failedRun.status == "failed"
+    check not failedRun.message.contains("decrypt referenced secrets")
     waitFor executeJob("tick")
     check recentRuns(1, "tick")[0].status == "success"
 
@@ -779,6 +793,25 @@ suite "Metronome dashboard runtime":
     check runs[0].status == "failed"
     check runs[0].message.contains("status 7")
     check runs[0].message.contains("report failed")
+
+  test "timeout still SIGKILLs TERM-ignoring descendants after shell exits":
+    var job = commandJob("term-ignoring-grandchild",
+      "(trap '' TERM; sleep 30) & echo $!; wait", timeoutMs = 150)
+    updateJob(job)
+    waitFor executeJob(job.id)
+    let runs = recentRuns(1, job.id)
+    require runs.len == 1
+    check runs[0].status == "timeout"
+    let grandchildPid = Pid(runs[0].stdout.strip().parseInt())
+    defer:
+      discard posix.kill(grandchildPid, SIGKILL)
+    var alive = true
+    for _ in 0 ..< 50:
+      if posix.kill(grandchildPid, 0) != 0 and errno == ESRCH:
+        alive = false
+        break
+      waitFor sleepAsync(10)
+    check not alive
 
   test "system metrics stop and restart cleanly without errors":
     initSystemMetrics()

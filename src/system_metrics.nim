@@ -79,6 +79,12 @@ proc collectSystemLoad*(): SystemLoadSample =
   result = readSystemLoad()
   addSystemLoadSample(result)
 
+proc logSamplingWarning(message: string) =
+  try:
+    addLog("", "warn", message)
+  except CatchableError:
+    stderr.writeLine(message)
+
 proc samplingLoop(generation: uint64) {.async.} =
   while samplingActive and samplingGeneration == generation:
     await sleepAsync(SampleIntervalMs)
@@ -87,14 +93,14 @@ proc samplingLoop(generation: uint64) {.async.} =
     try:
       discard collectSystemLoad()
     except CatchableError as exc:
-      addLog("", "warn", "System load sampling failed: " & exc.msg)
+      logSamplingWarning("System load sampling failed: " & exc.msg)
 
 proc initSystemMetrics*() =
   ## Sample immediately and every minute; a failed sample never stops retries.
   try:
     discard collectSystemLoad()
   except CatchableError as exc:
-    addLog("", "warn", "System load monitoring unavailable: " & exc.msg)
+    logSamplingWarning("System load monitoring unavailable: " & exc.msg)
   inc samplingGeneration
   samplingActive = true
   asyncCheck samplingLoop(samplingGeneration)

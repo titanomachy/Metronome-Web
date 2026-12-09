@@ -63,3 +63,14 @@ suite "Copyable Metronome DSL":
 
   test "playground sample compiles against the installed Metronome API":
     check compileSnippet("playground", PlaygroundCode)
+
+  test "CRLF-normalized exported DSL bundles parse identically for browser textarea imports":
+    let bundle = DefinitionBundle(
+      jobs: @[ConfiguredJob(job: Job(id: "crlf-job", kind: jkInterval, intervalSeconds: 60,
+        expression: "every 60 seconds", executionCommand: "printf ok"))],
+      workflows: @[Workflow(id: "crlf-flow", name: "CRLF Flow",
+        nodes: @[WorkflowNode(id: "step", label: "Step", kind: wnJob, jobId: "crlf-job")])])
+    let crlfSource = bundleToDsl(bundle).replace("\n", "\r\n")
+    let parsed = parseDefinitions(crlfSource, "dsl")
+    check parsed.jobs.len == 1 and parsed.jobs[0].job.id == "crlf-job"
+    check parsed.workflows.len == 1 and parsed.workflows[0].id == "crlf-flow"

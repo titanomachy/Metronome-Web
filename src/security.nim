@@ -53,9 +53,13 @@ proc parseHostAuthority*(value: string): tuple[host: string; port: int] =
   (parts.host, parts.port)
 
 proc isStaticAssetPath*(path: string): bool =
-  path in ["/app.css", "/app.js", "/workflow_canvas.js", "/htmx.min.js", "/echarts.min.js",
-    "/favicon.svg", "/favicon-32x32.png", "/apple-touch-icon.png", "/manifest.json", "/sw.js"] or
-    path.startsWith("/fonts/") or path.startsWith("/icons/") or path.startsWith("/public/")
+  path in [
+    "/app.css", "/app.js", "/workflow_canvas.js", "/htmx.min.js", "/echarts.min.js",
+    "/favicon.svg", "/favicon-32x32.png", "/apple-touch-icon.png",
+    "/icons/icon-192.png", "/icons/icon-512.png",
+    "/fonts/inter.woff2", "/fonts/jetbrains-mono.woff2", "/fonts/material-symbols-outlined.woff2",
+    "/manifest.json", "/sw.js",
+  ]
 
 proc browserOriginAllowed(ctx: Context): bool =
   let site = ctx.singleHeader("Sec-Fetch-Site")
@@ -97,7 +101,7 @@ proc csrfProtection*(): HandlerAsync =
     var issueCookie = false
     if staticAsset:
       # staticFileResponse writes to the socket directly before defer runs.
-      ctx.response.setHeader("Cache-Control", if ctx.request.path in ["/sw.js", "/public/sw.js"]:
+      ctx.response.setHeader("Cache-Control", if ctx.request.path == "/sw.js":
         "no-store" else: "private, max-age=3600")
       ctx.response.setHeader("Referrer-Policy", "same-origin")
     # Rendering replaces the response, so stamp headers and newly issued cookies

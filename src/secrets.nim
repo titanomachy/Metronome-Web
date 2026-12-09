@@ -80,14 +80,42 @@ proc decryptSecret*(secret: EncryptedSecret): string =
     raise newException(ValueError, "Secret authentication failed; check the encryption key")
   for value in plaintext: result.add(char(value))
 
-proc secretMatches(text: string; values: openArray[string]): seq[bool] =
+proc buildKmpTable(pattern: string): seq[int] =
+  result = newSeq[int](pattern.len)
+  var length = 0
+  for index in 1 ..< pattern.len:
+    while length > 0 and pattern[index] != pattern[length]:
+      length = result[length - 1]
+    if pattern[index] == pattern[length]:
+      inc length
+      result[index] = length
+
+proc markMatches(text: string; values: openArray[string]; maskTrailingPrefix: bool): seq[bool] =
   result = newSeq[bool](text.len)
+  if text.len == 0: return
+  var diff = newSeq[int](text.len + 1)
   for value in values:
     if value.len == 0: continue
-    var offset = text.find(value)
-    while offset >= 0:
-      for index in offset ..< offset + value.len: result[index] = true
-      offset = text.find(value, offset + 1)
+    let lps = buildKmpTable(value)
+    var matched = 0
+    for index, character in text:
+      while matched > 0 and character != value[matched]:
+        matched = lps[matched - 1]
+      if character == value[matched]:
+        inc matched
+        if matched == value.len:
+          inc diff[index - value.len + 1]
+          dec diff[index + 1]
+          matched = lps[matched - 1]
+    # After scanning text, `matched` (< value.len) is the exact length of the
+    # longest proper prefix of `value` that matches a suffix of `text`.
+    if maskTrailingPrefix and matched > 0:
+      inc diff[text.len - matched]
+      dec diff[text.len]
+  var depth = 0
+  for index in 0 ..< text.len:
+    depth += diff[index]
+    result[index] = depth > 0
 
 proc replaceHidden(text: string; hidden: seq[bool]): string =
   var inside = false
@@ -99,15 +127,9 @@ proc replaceHidden(text: string; hidden: seq[bool]): string =
 
 proc redactSecrets*(text: string; values: openArray[string]): string =
   ## Mark overlapping matches before replacement so no replacement is rescanned.
-  replaceHidden(text, secretMatches(text, values))
+  replaceHidden(text, markMatches(text, values, false))
 
 proc redactTruncatedSecrets*(text: string; values: openArray[string]): string =
   ## A capture cap can split a secret. Also mask any possible secret prefix at
   ## the end of a truncated stream, retaining complete overlapping matches.
-  var hidden = secretMatches(text, values)
-  for value in values:
-    for size in countdown(min(value.len - 1, text.len), 1):
-      if text.endsWith(value[0..<size]):
-        for index in text.len - size ..< text.len: hidden[index] = true
-        break
-  replaceHidden(text, hidden)
+  replaceHidden(text, markMatches(text, values, true))

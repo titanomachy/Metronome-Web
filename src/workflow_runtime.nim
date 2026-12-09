@@ -303,8 +303,14 @@ proc replayWorkflowRun*(runId: int; startNodeId: string): int =
   beginRun(graph, WorkflowRun(workflowId: graph.id, triggerSource: wtReplay,
     replayedFromRunId: some(runId)), seeds, startNodeId)
 
+proc logWorkflowError(message: string) {.gcsafe.} =
+  try:
+    addLog("", "error", message)
+  except CatchableError:
+    stderr.writeLine(message)
+
 proc handleWorkflowError(future: Future[void]) {.gcsafe.} =
-  addLog("", "error", "Workflow scheduler callback failed")
+  logWorkflowError("Workflow scheduler callback failed")
 
 proc registerWorkflow*(workflow: Workflow) {.gcsafe.} =
   ## Register/replace a persisted schedule without cancelling graph snapshots.
@@ -331,10 +337,16 @@ proc registerWorkflow*(workflow: Workflow) {.gcsafe.} =
       try:
         let candidate = owner.fireTime(none(DateTime), now())
         if candidate.isNone:
-          raise newException(ValueError, "Workflow schedule has no evaluable fire time")
-        if workflow.scheduleKind == wsOneShot and candidate.get.toTime <= now().toTime:
+          if workflow.scheduleKind in {wsTimer, wsOneShot}:
+            owner.stop()
+            if workflow.state != jsStopped:
+              updateWorkflowState(workflow.id, jsStopped)
+          else:
+            raise newException(ValueError, "Workflow schedule has no evaluable fire time")
+        elif workflow.scheduleKind == wsOneShot and candidate.get.toTime <= now().toTime:
           owner.stop()
-          updateWorkflowState(workflow.id, jsStopped)
+          if workflow.state != jsStopped:
+            updateWorkflowState(workflow.id, jsStopped)
       except UnpackDefect, DivByZeroDefect, OverflowDefect:
         raise newException(ValueError, "Workflow schedule contains a token Metronome cannot evaluate")
     if beaters.hasKey(workflow.id):

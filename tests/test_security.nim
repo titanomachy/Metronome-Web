@@ -765,3 +765,20 @@ suite "Dashboard CSRF policy on production routes":
     restarted.middlewares.insert(mockingMiddleware(), 0)
     check restarted.request(HttpPost, Mutations[2], session.cookie,
       session.token).response.code == Http403
+
+  test "static asset allowlist blocks prefix traversal and unauthenticated 404 metadata leaks":
+    check isStaticAssetPath("/app.css")
+    check isStaticAssetPath("/fonts/inter.woff2")
+    check isStaticAssetPath("/icons/icon-192.png")
+    check isStaticAssetPath("/sw.js")
+    for blocked in ["/public/app.js", "/public/asset-version.txt",
+        "/public/%2e%2e/public_backup/secret", "/fonts/nonexistent", "/icons/nonexistent"]:
+      check not isStaticAssetPath(blocked)
+    let secured = securedApp()
+    for path in ["/fonts/nonexistent", "/icons/nonexistent",
+        "/public/asset-version.txt", "/public/%2e%2e/public_backup/secret"]:
+      let denied = secured.request(HttpGet, path)
+      check denied.response.code == Http303
+      check denied.response.headers["location"].len == 1
+      check denied.response.headers["location"][0].startsWith("/login")
+      check not denied.response.body.contains("Server PID")

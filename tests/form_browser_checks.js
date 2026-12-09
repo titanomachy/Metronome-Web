@@ -118,8 +118,14 @@ document.addEventListener('DOMContentLoaded', async () => {
 
       const copy = document.querySelector('[data-copy-target]');
       const label = copy.querySelector('[data-copy-label]');
+      const status = copy.nextElementSibling;
       const icon = copy.querySelector('.material-symbols-outlined');
       const originalLabel = label.textContent;
+      check(status && status.hasAttribute('data-copy-status') &&
+        status.getAttribute('role') === 'status' && status.textContent === '',
+        'External live status region missing or non-empty at rest');
+      check(!label.hasAttribute('role') && !label.hasAttribute('aria-live'),
+        'Live region attributes must not be nested inside the copy button');
       const pending = [];
       const unhandled = [];
       window.addEventListener('unhandledrejection', (event) => unhandled.push(event.reason));
@@ -136,14 +142,17 @@ document.addEventListener('DOMContentLoaded', async () => {
       pending[1].resolve();
       await Promise.resolve();
       check(label.textContent === 'Copied to clipboard', 'Copy success feedback missing');
+      check(status.textContent.trim() === 'Copied to clipboard', 'Live status announcement missing');
       pending[0].reject(new Error('older click denied'));
       await Promise.resolve();
       check(label.textContent === 'Copied to clipboard', 'Older promise overwrote latest feedback');
       await new Promise((resolve) => setTimeout(resolve, 1500));
       check(label.textContent === originalLabel, 'Repeated clicks corrupted the original label');
+      check(status.textContent === '', 'Live status region did not clear after timeout');
       Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined });
       copy.click();
       check(label.textContent === 'Copy failed; try again', 'Unavailable clipboard was not handled');
+      check(status.textContent.trim() === 'Copy failed; try again', 'Failure live status missing');
       Object.defineProperty(navigator, 'clipboard', { configurable: true, value: {
         writeText: () => { throw new Error('clipboard denied'); },
       } });
@@ -157,6 +166,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       check(label.textContent === 'Copy failed; try again', 'Clipboard rejection was not handled');
       await new Promise((resolve) => setTimeout(resolve, 1500));
       check(label.textContent === originalLabel, 'Failure feedback did not reset');
+      check(status.textContent === '', 'Failure live status did not clear after timeout');
       check(copy.querySelector('.material-symbols-outlined') === icon &&
         icon.textContent === 'content_copy', 'Copy destroyed the icon');
       check(copy.querySelector('[data-copy-label]') === label, 'Copy replaced the label node');

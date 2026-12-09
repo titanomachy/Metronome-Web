@@ -1058,7 +1058,6 @@ proc newDashboardApp*(cfg: AppConfig; installShutdownHook = true): Prologue =
   var app = newApp(settings = settings, shutdown = shutdown)
   let shutdownGate: HandlerAsync = acceptWhileRunning
   app.use(shutdownGate, auth, csrfProtection(), auditMutation())
-  app.use(staticFileMiddleware("public", "node_modules/htmx.org/dist"))
   installApiRoutes(app)
   app.addRoute("/manifest.json", redirectTo("public/manifest.json",
     mimetype = "application/manifest+json", charset = ""), HttpGet)
