@@ -2,8 +2,6 @@
 
 ![Metronome Web dashboard](./assets/screenshot-metronome-dashboard.png)
 
-![Metronome Web jobs inventory](./assets/screenshot-metronome-jobs.png)
-
 A web scheduler dashboard for [Metronome](https://github.com/titanomachy/Metronome).
 
 Jobs can run a program or shell command on their scheduled fire time or through
@@ -26,6 +24,24 @@ The application uses:
 - Tailwind CSS v4 for the compiled design system
 - nim_sqlite 0.5.1 or newer for jobs, executions, and runtime logs
 - Apache ECharts for the graphs
+
+## Screenshots
+
+| Jobs Inventory | Job Detail & Execution Trends |
+| --- | --- |
+| ![Metronome Web jobs inventory](./assets/screenshot-metronome-jobs.png) | ![Metronome Web job detail and execution trends](./assets/screenshot-metronome-job-detail.png) |
+
+| Job Editor & Live Nim DSL Preview | Workflow Canvas |
+| --- | --- |
+| ![Metronome Web job editor](./assets/screenshot-metronome-job-editor.png) | ![Metronome Web workflow canvas](./assets/workflow-canvas.png) |
+
+| Workflow Run Viewer | Runtime Logs & Terminal |
+| --- | --- |
+| ![Metronome Web workflow run viewer](./assets/screenshot-metronome-workflow-run.png) | ![Metronome Web runtime logs](./assets/screenshot-metronome-logs.png) |
+
+| Scheduler Playground | Server Configuration |
+| --- | --- |
+| ![Metronome Web scheduler playground](./assets/screenshot-metronome-playground.png) | ![Metronome Web server configuration](./assets/screenshot-metronome-config.png) |
 
 ## Platform support
 
