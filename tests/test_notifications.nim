@@ -1,5 +1,6 @@
 ## Offline lifecycle, persistence and delivery-boundary regressions.
-import std/[asyncdispatch, asyncnet, json, net, options, sequtils, strutils, unittest]
+import std/[asyncdispatch, asyncnet, json, net, options, os, sequtils, strformat,
+  strutils, tempfiles, unittest]
 import ../src/[config, database, models, notifications]
 
 var dispatched: seq[JsonNode]
@@ -11,6 +12,13 @@ proc waitingDispatcher(released: Future[void]): HookDispatcher =
   result = proc(channel: NotificationChannel; payload: JsonNode): Future[HookResult] {.async, gcsafe.} =
     await released
     return HookResult(status: "success", detail: "released")
+
+proc triggerWebhookAndAccept(server: AsyncSocket): Future[AsyncSocket] {.async.} =
+  let accepted = server.accept()
+  testNotificationChannel("alerts")
+  if not await accepted.withTimeout(HookTimeoutMs + 1000):
+    raise newException(IOError, "Webhook fixture did not receive a connection")
+  return await accepted
 
 suite "Lifecycle hooks and blackout windows":
   setup:
@@ -162,8 +170,23 @@ suite "Lifecycle hooks and blackout windows":
 
   test "literal and DNS loopback HTTP dispatch uses JSON and refuses redirects":
     resetHookDispatcher()
+    const FixtureHostname = "metronome-webhook.test"
+    let resolverDir = createTempDir("metronome-webhook-test-", "")
+    defer: removeDir(resolverDir)
+    let resolver = resolverDir / "getent"
+    writeFile(resolver, fmt"""#!/bin/sh
+[ "$#" -eq 2 ] && [ "$1" = ahosts ] && [ "$2" = "{FixtureHostname}" ] || exit 1
+printf '127.0.0.1 STREAM %s\n' "$2"
+""")
+    inclFilePermissions(resolver, {fpUserExec})
+    let originalPath = getEnv("PATH")
+    let hadPath = existsEnv("PATH")
+    putEnv("PATH", resolverDir & PathSep & originalPath)
+    defer:
+      if hadPath: putEnv("PATH", originalPath)
+      else: delEnv("PATH")
     var cfg = defaultAppConfig()
-    cfg.notificationAllowedHosts = @["127.0.0.1", "localhost"]
+    cfg.notificationAllowedHosts = @["127.0.0.1", FixtureHostname]
     setActiveConfig(cfg)
     proc exercise(host: string; status: int): Future[void] {.async.} =
       let server = newAsyncSocket()
@@ -176,15 +199,15 @@ suite "Lifecycle hooks and blackout windows":
       channel.kind = ckWebhook
       channel.target = "http://" & host & ":" & $port & "/hook?token=private"
       saveNotificationChannel(channel)
-      let accepted = server.accept()
-      testNotificationChannel("alerts")
-      let client = await accepted
+      let client = await triggerWebhookAndAccept(server)
       defer: client.close()
       check (await client.recvLine()).contains("POST /hook?token=private HTTP/1.1")
       var length = 0
       while true:
         let line = await client.recvLine()
         if line == "\r\n": break
+        if line.len == 0:
+          raise newException(IOError, "Webhook closed before sending its headers")
         if line.toLowerAscii.startsWith("content-length:"): length = line.split(':')[1].strip.parseInt
       let payload = parseJson(await client.recv(length))
       check payload["event"].getStr == "test"
@@ -196,7 +219,7 @@ suite "Lifecycle hooks and blackout windows":
       check delivery.detail == "HTTP " & $status
       check not delivery.detail.contains("private")
     waitFor exercise("127.0.0.1", 204)
-    waitFor exercise("localhost", 302)
+    waitFor exercise(FixtureHostname, 302)
 
   test "webhook deadlines and oversized response headers are bounded":
     resetHookDispatcher()
@@ -212,9 +235,7 @@ suite "Lifecycle hooks and blackout windows":
       channel.kind = ckWebhook
       channel.target = "http://127.0.0.1:" & $server.getLocalAddr()[1] & "/hook"
       saveNotificationChannel(channel)
-      let accepted = server.accept()
-      testNotificationChannel("alerts")
-      let client = await accepted
+      let client = await triggerWebhookAndAccept(server)
       defer: client.close()
       if response.len > 0: await client.send(response)
       let drained = drainNotifications()
