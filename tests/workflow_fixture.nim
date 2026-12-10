@@ -10,6 +10,7 @@ proc main() =
   putEnv("METRONOME_DB", ":memory:")
   initDatabase()
   defer: closeDatabase()
+  renameJob("tick", "heartbeat")
   let graph = Workflow(id: "browser-flow", name: "Release pipeline", nodes: @[
     WorkflowNode(id: "build", label: "Build artifacts", kind: wnCommand,
       command: "printf '<built>\\n'", x: 64, y: 128),

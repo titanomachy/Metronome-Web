@@ -339,7 +339,7 @@ suite "Metronome dashboard UI":
     check detail.contains("100ms")
     check not detail.contains("Worker thread")
     job.state = jsStopped
-    check editJobPage(job).contains("SAVE AND RESTART")
+    check editJobPage(job).contains("Schedule or execution changes restart this stopped job.")
     check jobPage(job).contains("Edit and save to restart")
 
   test "cancelled commands retain their result label after configuration replacement":

@@ -162,6 +162,8 @@ Starting in Category 01, `src/database.nim` tracks applied integer versions in `
   - Category 09 implements tokens and audit; Category 10 extends v6 idempotently with host metrics inside the startup transaction. Active API tokens persist; revoked metadata and audit history follow configured history retention.
   - `system_load_samples`: add `mem_used_pct REAL`, `disk_used_pct REAL`; add `host_metric_rollups(bucket_hour TEXT PRIMARY KEY, load_1_avg REAL, load_1_max REAL, mem_pct_avg REAL, disk_pct_max REAL, samples INTEGER NOT NULL)` retained up to 30 days.
 
+- **v7 (Editable job names)** adds a unique `jobs.name` and backfills it from `jobs.id` inside the startup transaction. Browser creation and REST creation without an explicit ID allocate a canonical lowercase UUIDv4. Job routes, scheduler entries, and persisted references use the immutable ID. Name-only updates write job metadata without replacing the scheduler entry.
+
 ### Category 10 telemetry and static asset contracts
 
 - Extend v6 inside the existing startup transaction with nullable capacity fields

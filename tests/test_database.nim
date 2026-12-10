@@ -41,14 +41,14 @@ suite "Metronome dashboard persistence":
     db.exec("DELETE FROM system_load_samples")
     initDatabase()
     check hostMetricRollups()[0].samples == 1
-    check db.value("SELECT MAX(version) FROM schema_migrations").get.fromDb(int) == 6
+    check db.value("SELECT MAX(version) FROM schema_migrations").get.fromDb(int) == 7
     check jobExists("tick")
 
   test "v6 upgrades existing data atomically and persists token revocation":
     let db = openDatabase(TestDb)
     defer: db.close()
     for table in ["api_tokens", "audit_log"]: db.exec("DROP TABLE IF EXISTS " & table)
-    db.exec("DELETE FROM schema_migrations WHERE version=6")
+    db.exec("DELETE FROM schema_migrations WHERE version >= 6")
     db.exec("""CREATE TRIGGER reject_v6 BEFORE INSERT ON schema_migrations WHEN NEW.version=6
       BEGIN SELECT RAISE(ABORT, 'v6 rejected'); END""")
     expect SqliteError: initDatabase()
@@ -124,7 +124,7 @@ suite "Metronome dashboard persistence":
     initDatabase()
     check getHookState("tick", "alerts").consecutiveFailures == 2
     check jobNotifications("tick")[0].failureThreshold == 3
-    check db.value("SELECT COUNT(*) FROM schema_migrations").get.fromDb(int) == 6
+    check db.value("SELECT COUNT(*) FROM schema_migrations").get.fromDb(int) == 7
     check databaseIntegrityCheck().len == 0
 
   test "notification delivery pruning and job/channel cascades are complete":
@@ -282,7 +282,7 @@ suite "Metronome dashboard persistence":
     let applied = db.value("SELECT applied_at FROM schema_migrations WHERE version = 2").get.fromDb(string)
     initDatabase()
     check db.value("SELECT applied_at FROM schema_migrations WHERE version = 2").get.fromDb(string) == applied
-    check db.value("SELECT COUNT(*) FROM schema_migrations").get.fromDb(int) == 6
+    check db.value("SELECT COUNT(*) FROM schema_migrations").get.fromDb(int) == 7
 
   test "failed v2 migration rolls back columns and can retry safely":
     let db = openDatabase(TestDb)
@@ -772,7 +772,7 @@ suite "Metronome dashboard persistence":
     check name == "nim_sqlite baseline"
     check appliedAt.len == 19 and appliedAt[10] == 'T'
     initDatabase()
-    check db.value("SELECT COUNT(*) FROM schema_migrations").get.fromDb(int) == 6
+    check db.value("SELECT COUNT(*) FROM schema_migrations").get.fromDb(int) == 7
     check db.one("SELECT version, name, applied_at FROM schema_migrations WHERE version = 1").get.unpack(
       (int, string, string)) == (version, name, appliedAt)
 
@@ -847,18 +847,46 @@ suite "Metronome dashboard persistence":
     check db.value("SELECT COUNT(*) FROM sqlite_master WHERE name = 'schema_migrations'").get.fromDb(int) == 0
     db.exec("DROP TRIGGER reject_baseline_prune")
     initDatabase()
-    check db.value("SELECT COUNT(*) FROM schema_migrations").get.fromDb(int) == 6
+    check db.value("SELECT COUNT(*) FROM schema_migrations").get.fromDb(int) == 7
     check jobStats().total == 9
     check runTotals("tick").total == 1
+
+  test "v7 backfills names while preserving legacy IDs, history and workflow references":
+    let graph = Workflow(id: "legacy-flow", name: "Legacy workflow", nodes: @[
+      WorkflowNode(id: "task", label: "Task", kind: wnJob, jobId: "tick")])
+    saveWorkflowGraph(graph)
+    let history = recentRuns(10, "tick")
+    let db = openDatabase(TestDb)
+    defer: db.close()
+    db.exec("DROP INDEX idx_jobs_name")
+    db.exec("ALTER TABLE jobs DROP COLUMN name")
+    db.exec("DELETE FROM schema_migrations WHERE version = 7")
+    db.exec("""CREATE TRIGGER reject_v7 BEFORE INSERT ON schema_migrations WHEN NEW.version = 7
+      BEGIN SELECT RAISE(ABORT, 'v7 rejected'); END""")
+    expect SqliteError: initDatabase()
+    check db.all("PRAGMA table_info(jobs)").allIt(it[1].fromDb(string) != "name")
+    db.exec("DROP TRIGGER reject_v7")
+    initDatabase()
+    check getJob("tick").name == "tick"
+    renameJob("tick", "renamed-tick")
+    initDatabase()
+    check getJob("tick").name == "renamed-tick"
+    check recentRuns(10, "tick") == history
+    check getWorkflow(graph.id).get.nodes[0].jobId == "tick"
+    expect ValueError:
+      renameJob("missing-job", "other-name")
+    deleteWorkflow(graph.id)
+    check deleteJobData("tick")
+    check recentLogs(5).anyIt(it.message == "Job 'renamed-tick' deleted.")
 
   test "a newer schema is rejected without modifying stored records":
     let db = openDatabase(TestDb)
     defer: db.close()
-    db.exec("INSERT INTO schema_migrations VALUES (7, 'future migration', ?)", timestamp())
+    db.exec("INSERT INTO schema_migrations VALUES (8, 'future migration', ?)", timestamp())
     expect ValueError:
       initDatabase()
     check databaseStatus().readLatency.isNone
-    check db.value("SELECT COUNT(*) FROM schema_migrations").get.fromDb(int) == 7
+    check db.value("SELECT COUNT(*) FROM schema_migrations").get.fromDb(int) == 8
     check db.value("SELECT COUNT(*) FROM jobs").get.fromDb(int) == 9
 
   test "a pre-created empty SQLite file receives the baseline and demos once":

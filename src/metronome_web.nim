@@ -180,7 +180,7 @@ proc jobsOverview(ctx: Context) {.async, gcsafe.} =
 proc jobDetail(ctx: Context) {.async, gcsafe.} =
   let id = ctx.getPathParams("id", "")
   if not jobExists(id):
-    resp htmlResponse(notFoundPage("No job named '" & id & "' is registered.",
+    resp htmlResponse(notFoundPage("No job with ID '" & id & "' is registered.",
       ctx.requestRole(), ctx.csrfToken(), ctx.requestUser()), Http404)
   else:
     resp htmlResponse(jobPage(getJob(id), ctx.csrfToken(), ctx.requestRole(), ctx.requestUser(),
@@ -204,7 +204,7 @@ proc intervalFromForm(ctx: Context): tuple[value, unit: string; seconds: int] =
 
 proc submittedEditorFields(ctx: Context): Table[string, string] =
   # Raw editor values are presentation state only, never persisted or trusted.
-  for name in ["minute", "hour", "dom", "month", "dow", "interval_value",
+  for name in ["name", "minute", "hour", "dom", "month", "dow", "interval_value",
       "interval_unit", "run_at", "run_date", "run_time", "run_at_timezone",
       "time_notation", "overlap_policy", "max_retries", "retry_delay_ms",
       "retry_backoff", "jitter_ms", "organization_present", "tags", "environment", "secret_refs"]:
@@ -241,18 +241,20 @@ proc submittedOrganization(ctx: Context; jobId: string): JobOrganization =
     ctx.getFormParams("secret_refs"))
   validateJobOrganization(result)
 
-proc jobFromForm(ctx: Context; id: string; state: JobState; description: string;
-    error: var string): Job =
+proc jobFromForm(ctx: Context; existing: Job; error: var string): Job =
   let
+    name = ctx.getFormParams("name", existing.name).strip()
     schedulerType = ctx.getFormParams("scheduler_type", "cron")
     kind = parseJobKind(schedulerType)
+  error = jobNameError(name)
   result = Job(
-    id: id,
+    id: existing.id,
+    name: name,
     kind: kind,
     asyncEnabled: ctx.getFormParams("async_enabled", "") == "true",
     throttleMs: max(0, ctx.getFormParams("throttle_ms", "0").parseIntOr()),
-    state: state,
-    description: description,
+    state: existing.state,
+    description: existing.description,
     executionCommand: ctx.getFormParams("execution_command", "").strip(),
     workingDirectory: ctx.getFormParams("working_directory", "").strip(),
     executionTimeoutMs: ctx.getFormParams("execution_timeout_ms",
@@ -293,74 +295,98 @@ proc jobFromForm(ctx: Context; id: string; state: JobState; description: string;
     result.expression = runAt & " " & timezone
 
 proc createJob(ctx: Context) {.async, gcsafe.} =
-  let id = ctx.getFormParams("name", "").strip()
-  var error = jobIdentityError(id)
-  if error.len == 0 and jobExists(id):
-    error = "A job with this identity already exists."
-
-  let job = jobFromForm(
-    ctx, id, jsRunning, "Created from the Metronome Precision dashboard", error)
-
+  var error = ""
+  let job = jobFromForm(ctx, Job(description: "Created from the Metronome Precision dashboard"), error)
   if error.len == 0:
     error = executionConfigurationError(job)
 
+  var hooks: seq[JobNotification]
+  var organization: JobOrganization
   if error.len == 0:
     try:
       validateJob(job)
-      discard ctx.submittedJobHooks(job.id)
-      discard ctx.submittedOrganization(job.id)
+      hooks = ctx.submittedJobHooks(job.id)
+      organization = ctx.submittedOrganization(job.id)
     except CatchableError as exc:
       error = "Metronome rejected this schedule: " & exc.msg
 
-  if error.len > 0:
-    resp htmlResponse(newJobPage(job, error, ctx.csrfToken(),
-      ctx.submittedEditorFields(), ctx.requestUser()), Http400)
-  else:
-    insertConfiguredJob(job, ctx.submittedJobHooks(job.id), ctx.submittedOrganization(job.id))
-    registerJob(job, startImmediately = true)
-    addLog(id, "info", "Job '" & id & "' deployed from the dashboard.")
-    resp redirect("/jobs/" & id, Http303)
+  if error.len == 0:
+    try:
+      let saved = insertConfiguredJob(job, hooks, organization)
+      registerJob(saved, startImmediately = true)
+      addLog(saved.id, "info", "Job '" & saved.name & "' deployed from the dashboard.")
+      ctx.ctxData["metronome.audit_target"] = saved.id
+      resp redirect("/jobs/" & saved.id, Http303)
+      return
+    except JobConflictError as exc:
+      error = exc.msg
+  resp htmlResponse(newJobPage(job, error, ctx.csrfToken(),
+    ctx.submittedEditorFields(), ctx.requestUser()), Http400)
 
 proc editJob(ctx: Context) {.async, gcsafe.} =
   let id = ctx.getPathParams("id", "")
   if not jobExists(id):
-    resp htmlResponse(notFoundPage("No job named '" & id & "' is registered.",
+    resp htmlResponse(notFoundPage("No job with ID '" & id & "' is registered.",
       ctx.requestRole(), ctx.csrfToken(), ctx.requestUser()), Http404)
   else:
     resp htmlResponse(editJobPage(getJob(id), csrf = ctx.csrfToken(), user = ctx.requestUser()))
 
+proc saveJobName(existing: Job; name: string) =
+  if name != existing.name:
+    renameJob(existing.id, name)
+    addLog(existing.id, "info", "Job renamed from '" & existing.name & "' to '" & name & "'.")
+
 proc saveJobChanges(ctx: Context) {.async, gcsafe.} =
   let id = ctx.getPathParams("id", "")
-  if not jobExists(id):
-    resp htmlResponse(notFoundPage("No job named '" & id & "' is registered.",
+  var existing = getJob(id)
+  if existing.id.len == 0:
+    resp htmlResponse(notFoundPage("No job with ID '" & id & "' is registered.",
       ctx.requestRole(), ctx.csrfToken(), ctx.requestUser()), Http404)
     return
 
-  let existing = getJob(id)
+  existing.state = runtimeState(existing)
   var error = ""
-  var job = jobFromForm(ctx, id, runtimeState(existing), existing.description, error)
-  if error.len == 0:
-    error = executionConfigurationError(job)
+  var job = jobFromForm(ctx, existing, error)
+  # The editor may display the same interval using a different unit.
+  if job.kind == jkInterval and existing.kind == jkInterval and
+      job.intervalSeconds == existing.intervalSeconds:
+    job.expression = existing.expression
+
+  var hooks: seq[JobNotification]
+  var organization: JobOrganization
   if error.len == 0:
     try:
-      validateJob(job)
-      discard ctx.submittedJobHooks(job.id)
-      discard ctx.submittedOrganization(job.id)
+      hooks = ctx.submittedJobHooks(id)
+      organization = ctx.submittedOrganization(id)
     except CatchableError as exc:
-      error = "Metronome rejected this schedule: " & exc.msg
+      error = exc.msg
 
-  if error.len > 0:
-    resp htmlResponse(editJobPage(job, error, ctx.csrfToken(),
-      ctx.submittedEditorFields(), ctx.requestUser()), Http400)
-  else:
-    # Stopping is permanent for a beater, so saving explicitly creates a new
-    # running revision. One-shots must pass the future-date check above first.
-    if job.state == jsStopped:
-      job.state = jsRunning
-    updateConfiguredJob(job, ctx.submittedJobHooks(job.id), ctx.submittedOrganization(job.id))
-    replaceJob(job)
-    addLog(id, "info", "Job '" & id & "' configuration updated.")
-    resp redirect("/jobs/" & id, Http303)
+  let renameOnly = error.len == 0 and isJobRename(existing, job) and
+    hooks == jobNotifications(id) and organization == jobOrganization(id)
+  if error.len == 0 and not renameOnly:
+    error = executionConfigurationError(job)
+    if error.len == 0:
+      try:
+        validateJob(job)
+      except CatchableError as exc:
+        error = "Metronome rejected this schedule: " & exc.msg
+
+  if error.len == 0:
+    try:
+      if renameOnly:
+        saveJobName(existing, job.name)
+      else:
+        if job.state == jsStopped:
+          job.state = jsRunning
+        updateConfiguredJob(job, hooks, organization)
+        replaceJob(job)
+        addLog(id, "info", "Job '" & job.name & "' configuration updated.")
+      resp redirect("/jobs/" & id, Http303)
+      return
+    except JobConflictError as exc:
+      error = exc.msg
+  resp htmlResponse(editJobPage(job, error, ctx.csrfToken(),
+    ctx.submittedEditorFields(), ctx.requestUser()), Http400)
 
 proc applyJobAction(action, id: string): bool =
   case action
@@ -434,12 +460,13 @@ proc schedulerRuntimePartial(ctx: Context) {.async, gcsafe.} =
   resp htmlResponse($schedulerRuntimeCard())
 
 proc previewPartial(ctx: Context) {.async, gcsafe.} =
-  let name = ctx.queryParam("name", "")
+  let jobId = ctx.queryParam("job_id")
+  let id = if jobId.len > 0: jobId else: ctx.queryParam("name", "")
   let schedulerType = ctx.queryParam("scheduler_type", "cron")
   let asyncEnabled = ctx.queryParam("async_enabled", "") == "true"
   let throttle = ctx.queryParam("throttle_ms", "0").parseIntOr()
   resp htmlResponse($jobPreview(
-    name,
+    id,
     schedulerType,
     ctx.queryParam("minute", "*"),
     ctx.queryParam("hour", "*"),
@@ -581,10 +608,11 @@ proc deployPlayground(ctx: Context) {.async, gcsafe.} =
 
 proc confirmDeletion(ctx: Context) {.async, gcsafe.} =
   let id = ctx.getPathParams("id")
-  if jobExists(id):
-    resp htmlResponse(deleteJobPage(id, ctx.csrfToken(), ctx.requestUser()))
+  let job = getJob(id)
+  if job.id.len > 0:
+    resp htmlResponse(deleteJobPage(id, ctx.csrfToken(), ctx.requestUser(), job.name))
   else:
-    resp htmlResponse(notFoundPage("No job named '" & id & "' is registered.",
+    resp htmlResponse(notFoundPage("No job with ID '" & id & "' is registered.",
       ctx.requestRole(), ctx.csrfToken(), ctx.requestUser()), Http404)
 
 proc removeJob(ctx: Context) {.async, gcsafe.} =
@@ -596,7 +624,7 @@ proc removeJob(ctx: Context) {.async, gcsafe.} =
       if deleteJob(id):
         resp redirect("/jobs", Http303)
       else:
-        resp htmlResponse(notFoundPage("No job named '" & id & "' is registered.",
+        resp htmlResponse(notFoundPage("No job with ID '" & id & "' is registered.",
           ctx.requestRole(), ctx.csrfToken(), ctx.requestUser()), Http404)
     except ValueError:
       resp htmlResponse("<p>Remove this job from its workflows before deleting it.</p>", Http409)
@@ -615,15 +643,16 @@ proc terminalCommand(ctx: Context): tuple[output: string; status: HttpCode] =
   case action
   of "help":
     if id.len == 0:
-      var help = "help · list · status <job> · logs [job]"
+      var help = "help · list · status <job-id> · logs [job-id]"
       if ctx.requestRole() >= operator:
-        help.add(" · pause <job> · resume <job> · stop <job> · trigger <job>")
+        help.add(" · pause <job-id> · resume <job-id> · stop <job-id> · trigger <job-id>")
       return (help, Http200)
   of "list":
     if id.len == 0:
       var lines: seq[string]
       for job in listJobs():
-        lines.add(job.id & "  " & $runtimeState(job))
+        let label = if job.name == job.id: job.id else: job.name & " (" & job.id & ")"
+        lines.add(label & "  " & $runtimeState(job))
       return ((if lines.len == 0: "No jobs registered." else: lines.join("\n")), Http200)
   of "logs":
     if id.len > 0 and not jobExists(id):
@@ -636,7 +665,7 @@ proc terminalCommand(ctx: Context): tuple[output: string; status: HttpCode] =
     if action != "status" and ctx.requestRole() < operator:
       return ("Your role does not allow this command.", Http403)
     if id.len == 0:
-      return ("Usage: " & action & " <job>", Http400)
+      return ("Usage: " & action & " <job-id>", Http400)
     if not jobExists(id):
       return ("Unknown job: " & id, Http404)
     if action == "status":

@@ -4,10 +4,12 @@
 ## nim_sqlite 0.5.1's forward declarations lose GC-safety inference. The public
 ## I/O boundary asserts that effect locally: all handles, cached statements, and
 ## transaction bodies belong to this thread; no GC-managed data crosses threads.
-import std/[math, monotimes, options, os, sequtils, strutils, times]
+import std/[math, monotimes, options, os, sequtils, strutils, sysrand, times]
 import nim_sqlite
 
 import models, organization, workflow_models
+
+type JobConflictError* = object of ValueError
 
 const
   DefaultDbPath = "metronome.db"
@@ -525,7 +527,7 @@ proc migrateSchema(db: DbConn) =
     )
   """)
   let version = db.value("SELECT COALESCE(MAX(version), 0) FROM schema_migrations").get.fromDb(int)
-  if version > 6:
+  if version > 7:
     raise newException(ValueError, "Database schema is newer than this application supports")
   if version < 1:
     initializeSchema(db)
@@ -569,6 +571,13 @@ proc migrateSchema(db: DbConn) =
     db.exec("INSERT INTO schema_migrations(version, name, applied_at) VALUES (6, ?, ?)",
       "API tokens and audit history", timestamp())
   initializeHostMetrics(db)
+  if version < 7:
+    if db.all("PRAGMA table_info(jobs)").allIt(it[1].fromDb(string) != "name"):
+      db.exec("ALTER TABLE jobs ADD COLUMN name TEXT NOT NULL DEFAULT ''")
+    db.exec("UPDATE jobs SET name = id WHERE name = ''")
+    db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_name ON jobs(name)")
+    db.exec("INSERT INTO schema_migrations(version, name, applied_at) VALUES (7, ?, ?)",
+      "Separate job names from immutable IDs", timestamp())
 
 proc seedDemoData(db: DbConn) =
   let current = timestamp()
@@ -595,10 +604,10 @@ proc seedDemoData(db: DbConn) =
   for (id, kind, expression, intervalSeconds, description, executionCommand) in jobs:
     db.exec("""
       INSERT INTO jobs
-        (id, job_type, expression, interval_seconds, async_enabled, throttle_ms,
+        (id, name, job_type, expression, interval_seconds, async_enabled, throttle_ms,
          state, description, execution_command, created_at, updated_at)
-      VALUES (?, ?, ?, ?, 1, 0, ?, ?, ?, ?, ?)
-    """, id, kind, expression, intervalSeconds,
+      VALUES (?, ?, ?, ?, ?, 1, 0, ?, ?, ?, ?, ?)
+    """, id, id, kind, expression, intervalSeconds,
       (if id == "index-sweep": "paused" else: "running"), description,
       executionCommand, current, current)
 
@@ -670,13 +679,13 @@ proc initDatabase*(path = ""; historyDays = 0; historyRows = 0) {.gcsafe.} =
       raise
 
 proc rowToJob(row: ResultRow): Job =
-  let (id, kind, expression, intervalSeconds, asyncEnabled, throttleMs, state,
+  let (id, name, kind, expression, intervalSeconds, asyncEnabled, throttleMs, state,
        description, executionCommand, workingDirectory, createdAt, updatedAt,
        executionTimeoutMs, overlapPolicy, maxRetries, retryDelayMs,
-       retryBackoff, jitterMs) = row.unpack((string, string, string, int, bool,
+       retryBackoff, jitterMs) = row.unpack((string, string, string, string, int, bool,
          int, string, string, string, string, string, string, int, string,
          int, int, string, int))
-  Job(id: id, kind: parseJobKind(kind), expression: expression,
+  Job(id: id, name: name, kind: parseJobKind(kind), expression: expression,
     intervalSeconds: intervalSeconds, asyncEnabled: asyncEnabled,
     throttleMs: throttleMs, state: parseJobState(state), description: description,
     executionCommand: executionCommand, workingDirectory: workingDirectory,
@@ -689,22 +698,22 @@ proc listJobs*(query = ""; tag = ""): seq[Job] {.gcsafe.} =
     let db = databaseConnection()
     let pattern = "%" & query.multiReplace(("!", "!!"), ("%", "!%"), ("_", "!_")) & "%"
     for row in db.iterate("""
-      SELECT id, job_type, expression, interval_seconds, async_enabled,
+      SELECT id, name, job_type, expression, interval_seconds, async_enabled,
              throttle_ms, state, description, execution_command,
              working_directory, created_at, updated_at, execution_timeout_ms,
              overlap_policy, max_retries, retry_delay_ms, retry_backoff, jitter_ms
       FROM jobs
-      WHERE (? = '' OR id LIKE ? ESCAPE '!' OR description LIKE ? ESCAPE '!')
+      WHERE (? = '' OR name LIKE ? ESCAPE '!' OR id LIKE ? ESCAPE '!' OR description LIKE ? ESCAPE '!')
         AND (? = '' OR EXISTS (SELECT 1 FROM job_tags WHERE job_id = jobs.id AND tag = ?))
-      ORDER BY CASE state WHEN 'running' THEN 0 WHEN 'paused' THEN 1 ELSE 2 END, id
-    """, query, pattern, pattern, tag, tag):
+      ORDER BY CASE state WHEN 'running' THEN 0 WHEN 'paused' THEN 1 ELSE 2 END, name, id
+    """, query, pattern, pattern, pattern, tag, tag):
       result.add rowToJob(row)
 
 proc getJob*(id: string): Job {.gcsafe.} =
   {.cast(gcsafe).}:
     let db = databaseConnection()
     let row = db.one("""
-      SELECT id, job_type, expression, interval_seconds, async_enabled,
+      SELECT id, name, job_type, expression, interval_seconds, async_enabled,
              throttle_ms, state, description, execution_command,
              working_directory, created_at, updated_at, execution_timeout_ms,
              overlap_policy, max_retries, retry_delay_ms, retry_backoff, jitter_ms
@@ -718,22 +727,48 @@ proc jobExists*(id: string): bool {.gcsafe.} =
     let db = databaseConnection()
     db.value("SELECT COUNT(*) FROM jobs WHERE id = ?", id).get.fromDb(int) > 0
 
+proc requireAvailableJobName(db: DbConn; name, id: string) =
+  if db.value("SELECT 1 FROM jobs WHERE name = ? AND id != ?", name, id).isSome:
+    raise newException(JobConflictError, "A job with this name already exists.")
+
+proc formatUuidV4(bytes: array[16, byte]): string =
+  result = newStringOfCap(36)
+  for index, value in bytes:
+    if index in {4, 6, 8, 10}:
+      result.add('-')
+    result.add(toHex(value, 2).toLowerAscii())
+
+proc newJobId(db: DbConn): string =
+  var bytes: array[16, byte]
+  while true:
+    if not urandom(bytes):
+      raise newException(IOError, "Unable to generate a job ID")
+    bytes[6] = (bytes[6] and 0x0f'u8) or 0x40'u8
+    bytes[8] = (bytes[8] and 0x3f'u8) or 0x80'u8
+    result = formatUuidV4(bytes)
+    if db.value("SELECT 1 FROM jobs WHERE id = ?", result).isNone:
+      return
+
 proc insertJob(db: DbConn; job: Job) =
   let current = timestamp()
+  let name = job.displayName
+  db.requireAvailableJobName(name, job.id)
   db.exec("""
     INSERT INTO jobs
-      (id, job_type, expression, interval_seconds, async_enabled, throttle_ms,
+      (id, name, job_type, expression, interval_seconds, async_enabled, throttle_ms,
        state, description, execution_command, working_directory, created_at,
        updated_at, execution_timeout_ms, overlap_policy, max_retries, retry_delay_ms, retry_backoff, jitter_ms)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  """, job.id, $job.kind, job.expression, job.intervalSeconds,
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  """, job.id, name, $job.kind, job.expression, job.intervalSeconds,
     int(job.asyncEnabled), job.throttleMs, $job.state, job.description,
     job.executionCommand, job.workingDirectory, current, current, job.executionTimeoutMs,
     $job.overlapPolicy, job.maxRetries, job.retryDelayMs, $job.retryBackoff, job.jitterMs)
 
 proc insertJob*(job: Job) {.gcsafe.} =
   {.cast(gcsafe).}:
-    databaseConnection().insertJob(job)
+    let db = databaseConnection()
+    db.transaction(TransactionMode.immediate):
+      db.insertJob(job)
 
 proc insertLog(db: DbConn; jobId, level, message: string) =
   db.exec("INSERT INTO logs(job_id, level, message, created_at) VALUES (?, ?, ?, ?)",
@@ -745,8 +780,8 @@ proc deployJobs*(jobs: openArray[Job]): string {.gcsafe.} =
     let db = databaseConnection()
     db.transaction(TransactionMode.immediate):
       for job in jobs:
-        if db.value("SELECT id FROM jobs WHERE id = ?", job.id).isSome:
-          result = job.id
+        if db.value("SELECT 1 FROM jobs WHERE id = ? OR name = ?", job.id, job.displayName).isSome:
+          result = job.displayName
           break
       if result.len == 0:
         for job in jobs:
@@ -762,27 +797,46 @@ proc deleteJobData*(id: string): bool {.gcsafe.} =
     db.transaction(TransactionMode.immediate):
       if db.value("SELECT 1 FROM workflow_nodes WHERE job_id=? LIMIT 1", id).isSome:
         raise newException(ValueError, "Remove this job from its workflows before deleting it.")
+      let existingName = db.value("SELECT name FROM jobs WHERE id = ?", id)
+      let label = if existingName.isSome and existingName.get.fromDb(string).len > 0:
+          existingName.get.fromDb(string)
+        else: id
       db.exec("DELETE FROM jobs WHERE id = ?", id)
       result = db.changes() > 0
       if result:
         db.exec("DELETE FROM logs WHERE job_id = ?", id)
-        db.insertLog("", "warn", "Job '" & id & "' deleted.")
+        db.insertLog("", "warn", "Job '" & label & "' deleted.")
         pruneLogs(db, "now")
 
 proc updateJob*(job: Job) {.gcsafe.} =
   {.cast(gcsafe).}:
     let db = databaseConnection()
-    db.exec("""
-      UPDATE jobs
-      SET job_type = ?, expression = ?, interval_seconds = ?, async_enabled = ?,
-          throttle_ms = ?, state = ?, description = ?, execution_command = ?,
-          working_directory = ?, updated_at = ?, execution_timeout_ms = ?,
-          overlap_policy = ?, max_retries = ?, retry_delay_ms = ?, retry_backoff = ?, jitter_ms = ?
-      WHERE id = ?
-    """, $job.kind, job.expression, job.intervalSeconds, int(job.asyncEnabled),
-      job.throttleMs, $job.state, job.description, job.executionCommand,
-      job.workingDirectory, timestamp(), job.executionTimeoutMs, $job.overlapPolicy,
-      job.maxRetries, job.retryDelayMs, $job.retryBackoff, job.jitterMs, job.id)
+    db.transaction(TransactionMode.immediate):
+      if job.name.len > 0:
+        db.requireAvailableJobName(job.name, job.id)
+      db.exec("""
+        UPDATE jobs
+        SET name = COALESCE(NULLIF(?, ''), name),
+            job_type = ?, expression = ?, interval_seconds = ?, async_enabled = ?,
+            throttle_ms = ?, state = ?, description = ?, execution_command = ?,
+            working_directory = ?, updated_at = ?, execution_timeout_ms = ?,
+            overlap_policy = ?, max_retries = ?, retry_delay_ms = ?, retry_backoff = ?, jitter_ms = ?
+        WHERE id = ?
+      """, job.name, $job.kind, job.expression, job.intervalSeconds, int(job.asyncEnabled),
+        job.throttleMs, $job.state, job.description, job.executionCommand,
+        job.workingDirectory, timestamp(), job.executionTimeoutMs, $job.overlapPolicy,
+        job.maxRetries, job.retryDelayMs, $job.retryBackoff, job.jitterMs, job.id)
+
+proc renameJob*(id, name: string) {.gcsafe.} =
+  let error = jobNameError(name)
+  if error.len > 0: raise newException(ValueError, error)
+  {.cast(gcsafe).}:
+    let db = databaseConnection()
+    db.transaction(TransactionMode.immediate):
+      db.requireAvailableJobName(name, id)
+      db.exec("UPDATE jobs SET name = ?, updated_at = ? WHERE id = ?", name, timestamp(), id)
+      if db.changes() == 0:
+        raise newException(ValueError, "Job not found.")
 
 proc updateJobState*(id: string; state: JobState) {.gcsafe.} =
   {.cast(gcsafe).}:
@@ -1269,13 +1323,19 @@ proc replaceJobOrganization*(jobId: string; organization: JobOrganization) {.gcs
       for reference in organization.secretRefs:
         db.exec("INSERT INTO job_secret_refs VALUES (?, ?, ?)", jobId, reference.envKey, reference.secretName)
 
-proc insertConfiguredJob*(job: Job; hooks: seq[JobNotification]; organization: JobOrganization) {.gcsafe.} =
+proc insertConfiguredJob*(job: Job; hooks: seq[JobNotification]; organization: JobOrganization): Job {.gcsafe, discardable.} =
   ## Commit job, hooks and organization in one synchronous transaction.
   {.cast(gcsafe).}:
     let db = databaseConnection()
     db.transaction(TransactionMode.immediate):
-      insertJobWithNotifications(job, hooks)
-      replaceJobOrganization(job.id, organization)
+      result = job
+      if result.id.len == 0:
+        result.id = db.newJobId()
+      elif jobExists(result.id):
+        raise newException(JobConflictError, "Job already exists.")
+      result.name = result.displayName
+      insertJobWithNotifications(result, hooks)
+      replaceJobOrganization(result.id, organization)
 
 proc updateConfiguredJob*(job: Job; hooks: seq[JobNotification]; organization: JobOrganization) {.gcsafe.} =
   {.cast(gcsafe).}:
@@ -1645,12 +1705,17 @@ proc validateDefinitions*(jobs: seq[ConfiguredJob]; workflows: seq[Workflow]) {.
   ## New-only import: validate the whole selection before any persistence/runtime
   ## changes. Incoming graphs may reference incoming jobs in the same bundle.
   {.cast(gcsafe).}:
-    var jobIds, workflowIds: seq[string]
-    for existing in listJobs(): jobIds.add(existing.id)
+    var jobIds, jobNames, workflowIds: seq[string]
+    for existing in listJobs():
+      jobIds.add(existing.id)
+      jobNames.add(existing.name)
     for definition in jobs:
       let id = definition.job.id
       if id in jobIds: raise newException(ValueError, "Import contains an existing or duplicate job ID")
       jobIds.add(id)
+      let name = definition.job.displayName
+      if name in jobNames: raise newException(ValueError, "Import contains an existing or duplicate job name")
+      jobNames.add(name)
       validateJobOrganization(definition.organization)
       validateJobNotifications(definition.hooks)
     for graph in workflows:

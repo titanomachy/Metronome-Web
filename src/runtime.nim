@@ -219,7 +219,7 @@ proc runExecution(job: Job; execution: CommandExecution; jitterMs: int): Future[
         of "failed": "error"
         else: "warn"
       addLog(job.id, level,
-        "Job '" & job.id & "' attempt " & $attempt & " " & run.status & ": " & logOutput(run.message))
+        "Job '" & job.displayName & "' attempt " & $attempt & " " & run.status & ": " & logOutput(run.message))
       if run.status in ["success", "cancelled"] or execution.control.cancelled or attempt > job.maxRetries:
         if not execution.control.cancelled and run.status != "cancelled":
           let event = if attemptResult.launchFailed: heLaunchError
@@ -234,7 +234,7 @@ proc runExecution(job: Job; execution: CommandExecution; jitterMs: int): Future[
       await waitCancellable(execution, delayMs)
       if execution.control.cancelled: return
   except CatchableError as exc:
-    logRuntimeFailure(job.id, "Job '" & job.id & "' execution failed: " & exc.msg)
+    logRuntimeFailure(job.id, "Job '" & job.displayName & "' execution failed: " & exc.msg)
 
 proc enqueueOrLaunch(job: Job): Option[CommandExecution] =
   if runtimeStopping or job.state == jsStopped: return
@@ -529,6 +529,10 @@ proc predictedRuns*(job: Job; count = 5): seq[DateTime] {.gcsafe.} =
       # evaluation cursor just beyond it so recurring previews cannot repeat.
       cursor = fireAt + initDuration(nanoseconds = 1)
 
+proc jobLogLabel(id: string): string =
+  let job = getJob(id)
+  if job.id.len > 0: job.displayName else: id
+
 proc pauseJob*(id: string): bool =
   ## Pause future launches without cancelling an active command. A stopped
   ## beater cannot be paused; return false without changing storage or logs.
@@ -537,7 +541,7 @@ proc pauseJob*(id: string): bool =
     beaters[id].pause()
   if result:
     updateJobState(id, jsPaused)
-    addLog(id, "warn", "Job '" & id & "' paused.")
+    addLog(id, "warn", "Job '" & jobLogLabel(id) & "' paused.")
 
 proc resumeJob*(id: string): bool =
   ## Resume a paused beater. Stopped beaters require a saved replacement.
@@ -546,7 +550,7 @@ proc resumeJob*(id: string): bool =
     beaters[id].resume()
   if result:
     updateJobState(id, jsRunning)
-    addLog(id, "info", "Job '" & id & "' resumed.")
+    addLog(id, "info", "Job '" & jobLogLabel(id) & "' resumed.")
 
 proc stopJob*(id: string): bool =
   ## Persist stopped state and request cancellation of commands and delays.
@@ -557,7 +561,7 @@ proc stopJob*(id: string): bool =
     cancelCommands(id)
   if result:
     updateJobState(id, jsStopped)
-    addLog(id, "warn", "Job '" & id & "' stopped.")
+    addLog(id, "warn", "Job '" & jobLogLabel(id) & "' stopped.")
 
 proc deleteJob*(id: string): bool =
   ## Commit the cascade before changing runtime state. No dispatcher suspension

@@ -36,7 +36,7 @@ proc boolValue(node: JsonNode; name: string; fallback = false): bool =
 
 proc jobToJson*(definition: ConfiguredJob): JsonNode =
   let job = definition.job
-  result = %*{"id": job.id, "kind": $job.kind, "expression": job.expression,
+  result = %*{"id": job.id, "name": job.displayName, "kind": $job.kind, "expression": job.expression,
     "intervalSeconds": job.intervalSeconds, "asyncEnabled": job.asyncEnabled,
     "throttleMs": job.throttleMs, "state": $job.state, "description": job.description,
     "executionCommand": job.executionCommand, "workingDirectory": job.workingDirectory,
@@ -55,7 +55,8 @@ proc jobToJson*(definition: ConfiguredJob): JsonNode =
 
 proc validateDefinition*(definition: ConfiguredJob) =
   let job = definition.job
-  for error in [jobIdentityError(job.id), executionConfigurationError(job)]:
+  let identityError = if job.id.len > 0: jobIdentityError(job.id) else: ""
+  for error in [identityError, jobNameError(job.displayName), executionConfigurationError(job)]:
     if error.len > 0: raise newException(ValueError, error)
   if job.throttleMs notin 0..MaxCommandTimeoutMs:
     raise newException(ValueError, "Pre-run delay must be between 0 and 86400000 milliseconds")
@@ -64,10 +65,16 @@ proc validateDefinition*(definition: ConfiguredJob) =
   validateOrganization(definition.organization)
   validateJob(job)
 
-proc jobFromJson*(node: JsonNode): ConfiguredJob =
-  discard objectField(node, "id", JString)
+proc parseJobDefinition*(node: JsonNode; existing = Job()): ConfiguredJob =
   discard objectField(node, "executionCommand", JString)
-  result.job = Job(id: stringValue(node, "id"),
+  let id = stringValue(node, "id", existing.id)
+  if node.hasKey("id") or id.len > 0:
+    let error = jobIdentityError(id)
+    if error.len > 0: raise newException(ValueError, error)
+  let name = stringValue(node, "name", if existing.id.len > 0: existing.displayName else: id).strip
+  let error = jobNameError(name)
+  if error.len > 0: raise newException(ValueError, error)
+  result.job = Job(id: id, name: name,
     kind: parseEnum[JobKind](stringValue(node, "kind", "interval")),
     expression: stringValue(node, "expression"), intervalSeconds: intValue(node, "intervalSeconds"),
     asyncEnabled: boolValue(node, "asyncEnabled"), throttleMs: intValue(node, "throttleMs"),
@@ -97,6 +104,10 @@ proc jobFromJson*(node: JsonNode): ConfiguredJob =
           onFailure: boolValue(value, "onFailure", true), onTimeout: boolValue(value, "onTimeout", true),
           onSkip: boolValue(value, "onSkip"), onRecovery: boolValue(value, "onRecovery", true),
           failureThreshold: intValue(value, "failureThreshold", 1))
+
+proc jobFromJson*(node: JsonNode): ConfiguredJob =
+  discard objectField(node, "id", JString)
+  result = parseJobDefinition(node)
   validateDefinition(result)
 
 proc bundleToJson*(bundle: DefinitionBundle): JsonNode =
@@ -140,11 +151,8 @@ proc jobDsl(job: Job): string =
   result = "  " & result & ", id=" & job.id.escape() & ", async=" & $job.asyncEnabled & "):\n" &
     "    discard execCmdEx(" & job.executionCommand.escape() & ", workingDir=" & job.workingDirectory.escape() & ")\n"
 
-proc bundleToDsl*(bundle: DefinitionBundle): string =
-  ## Native job declarations plus workflow JSON values; no scheduler is started.
-  ## The metadata line preserves dashboard policies absent from Metronome's DSL.
-  result = DslMetadata & $bundleToJson(bundle) & "\n" &
-    "import metronome, metronome/timers, metronome/timezones, osproc, asyncdispatch, options, times\n"
+proc dslBundleBody(bundle: DefinitionBundle): string =
+  result = "import metronome, metronome/timers, metronome/timezones, osproc, asyncdispatch, options, times\n"
   if bundle.jobs.len > 0:
     result.add("\nscheduler exportedJobs:\n")
     for definition in bundle.jobs: result.add(jobDsl(definition.job))
@@ -153,6 +161,10 @@ proc bundleToDsl*(bundle: DefinitionBundle): string =
     for graph in bundle.workflows:
       result.add("  workflowFromJson(parseJson(" & ($workflowToJson(graph)).escape() & ")),\n")
     result.add("]\n")
+
+proc bundleToDsl*(bundle: DefinitionBundle): string =
+  ## The metadata line preserves dashboard policies absent from Metronome's DSL.
+  DslMetadata & $bundleToJson(bundle) & "\n" & dslBundleBody(bundle)
 
 proc parseDefinitions*(source, format: string): DefinitionBundle =
   ## Read JSON v1, a canonical exported DSL bundle, or the restricted Playground
@@ -167,7 +179,8 @@ proc parseDefinitions*(source, format: string): DefinitionBundle =
         let endLine = normalized.find('\n')
         if endLine < 0: raise newException(ValueError, "Missing DSL declarations")
         result = bundleFromJson(parseJson(normalized[DslMetadata.len..<endLine]))
-        if normalized != bundleToDsl(result): raise newException(ValueError, "DSL differs from its metadata; use JSON or plain job DSL to edit")
+        if normalized[endLine + 1..^1] != dslBundleBody(result):
+          raise newException(ValueError, "DSL differs from its metadata; use JSON or plain job DSL to edit")
       else:
         for job in parsePlayground(normalized): result.jobs.add ConfiguredJob(job: job)
     else: raise newException(ValueError, "Format must be json or dsl")

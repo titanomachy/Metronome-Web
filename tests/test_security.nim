@@ -222,16 +222,18 @@ suite "Dashboard CSRF policy on production routes":
         ("interval_value", "1"), ("interval_unit", "hours"),
         ("execution_command", "printf 'created'")],
       headers = [("Origin", Origin), ("Sec-Fetch-Site", "same-origin")])
-    check created.response.code == Http303
-    check jobExists("csrf-valid")
-    let edited = app.request(HttpPost, "/jobs/csrf-valid", session.cookie, session.token,
+    require created.response.code == Http303
+    let path = created.response.headers["location"][0]
+    let id = path.split('/')[^1]
+    check getJob(id).name == "csrf-valid"
+    let edited = app.request(HttpPost, path, session.cookie, session.token,
       fields = [("scheduler_type", "interval"), ("interval_value", "2"),
         ("interval_unit", "hours"), ("execution_command", "printf 'edited'")],
       headers = [("Origin", Origin)])
     check edited.response.code == Http303
-    check getJob("csrf-valid").intervalSeconds == 7200
-    check getJob("csrf-valid").executionCommand == "printf 'edited'"
-    discard stopJob("csrf-valid")
+    check getJob(id).intervalSeconds == 7200
+    check getJob(id).executionCommand == "printf 'edited'"
+    discard stopJob(id)
 
   test "validation error pages retain tokens for corrected submissions":
     for path in ["/jobs", "/jobs/tick"]:
@@ -281,8 +283,9 @@ suite "Dashboard CSRF policy on production routes":
       fields = [("name", "valid-cron"), ("scheduler_type", "cron"),
         ("minute", " 15 "), ("hour", " 8 "), ("dom", "1,15"),
         ("month", "JAN"), ("dow", "MON-FRI"), ("execution_command", "printf test")])
-    check response.response.code == Http303
-    check getJob("valid-cron").expression == "15 8 1,15 JAN MON-FRI"
+    require response.response.code == Http303
+    let id = response.response.headers["location"][0].split('/')[^1]
+    check getJob(id).expression == "15 8 1,15 JAN MON-FRI"
 
   test "invalid intervals return HTTP 400 instead of silently coercing or clamping":
     let original = getJob("tick")
@@ -307,8 +310,9 @@ suite "Dashboard CSRF policy on production routes":
     let response = app.request(HttpPost, "/jobs", session.cookie, session.token,
       fields = [("name", "legacy-interval"), ("scheduler_type", "interval"),
         ("interval_seconds", "3600"), ("execution_command", "printf test")])
-    check response.response.code == Http303
-    check getJob("legacy-interval").intervalSeconds == 3600
+    require response.response.code == Http303
+    let id = response.response.headers["location"][0].split('/')[^1]
+    check getJob(id).intervalSeconds == 3600
 
   test "one-shot errors retain date time notation and unknown or blank timezones":
     let original = getJob("tick")
@@ -349,11 +353,11 @@ suite "Dashboard CSRF policy on production routes":
   test "saving stopped jobs explicitly restarts them while invalid saves stay stopped":
     check stopJob("tick")
     let editor = app.request(HttpGet, "/jobs/tick/edit", session.cookie)
-    check editor.response.body.contains("SAVE AND RESTART")
+    check editor.response.body.contains("Schedule or execution changes restart this stopped job.")
     let invalid = app.request(HttpPost, "/jobs/tick", session.cookie, session.token,
       fields = [("scheduler_type", "interval"), ("execution_command", "")])
     check invalid.response.code == Http400
-    check invalid.response.body.contains("SAVE AND RESTART")
+    check invalid.response.body.contains("Schedule or execution changes restart this stopped job.")
     check runtimeState(getJob("tick")) == jsStopped
     let saved = app.request(HttpPost, "/jobs/tick", session.cookie, session.token,
       fields = [("scheduler_type", "interval"), ("interval_value", "1"),

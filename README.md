@@ -186,8 +186,16 @@ Pause leaves active commands running. Stop, configuration replacement, and
 graceful shutdown cancel active commands, queued work, and pending delays.
 Cancelled commands and unstarted queue entries record `cancelled`; cancelling a
 retry wait preserves the last completed attempt and launches no further attempts. Stopped jobs reject pause/resume and manual triggers. Open the
-editor and choose **Save and restart** to create a running revision; one-shots
-require a future date and time. Saving a paused job keeps it paused.
+editor and choose **Save Changes** to restart a stopped job. One-shots require a
+future date and time. Saving a paused job keeps it paused.
+
+Edit **Job Name** and choose **Save Changes**. Renaming without schedule or
+execution changes preserves its schedule, active work, run history, and
+workflow links. The job detail page shows its stable ID for scripts and
+webhooks. New jobs created in the editor receive a UUIDv4 ID. On upgrade,
+existing jobs use their original ID as their initial name and keep their
+original URL. Job names are unique and accept 2–64 letters, digits, hyphens, or
+underscores.
 
 Ctrl+C (SIGINT) and SIGTERM use the same shutdown path in the server binary.
 They stop scheduling, cancel and reap commands, and close SQLite after final
@@ -196,11 +204,11 @@ services or changing the database.
 
 Admins can choose **Delete** on a job's detail page and confirm the deletion.
 This removes the job, runs, counters, and associated logs atomically, cancels
-active work, and releases the job ID for reuse.
+active work, and releases the name for reuse.
 
 The dashboard and Logs page provide a `metronome-ctl` input. Enter `help`,
-`list`, `status <job>`, or `logs [job]`. Operators and admins can also enter
-`pause <job>`, `resume <job>`, `stop <job>`, or `trigger <job>`.
+`list`, `status <job-id>`, or `logs [job-id]`. Operators and admins can also enter
+`pause <job-id>`, `resume <job-id>`, `stop <job-id>`, or `trigger <job-id>`.
 
 ## Run history and log inspection
 
@@ -823,8 +831,11 @@ Remote API access uses the same named-account/TLS proxy policy as the dashboard.
 | `GET /healthz` | public | Minimal database readiness: 200 or 503, no configuration details |
 | `GET /metrics` | viewer | Prometheus text 0.0.4; browser session or Bearer credential |
 
-JSON writes use `Content-Type: application/json`. IDs in replacement documents
-must match their URL. Validation errors return 400, unknown definitions 404,
+JSON writes use `Content-Type: application/json`. To create a job with a generated
+ID, send a `name` and omit `id`. An explicit ID is supported for existing API
+clients, and the name defaults to that ID on creation. Update a job's name with
+`PUT /api/v1/jobs/{id}` and the job settings. Omit the name to preserve it. Any
+job ID in the body must match the URL. Validation errors return 400, unknown definitions 404,
 conflicting creates/admission 409, and unavailable persistence 503. Successful
 job create/update responses contain the saved object. Lists use `jobs` or
 `workflows` arrays; run pages include `runs`, `total`, `page`, and `pageSize`.
@@ -843,7 +854,7 @@ curl -X POST -H "Authorization: Bearer $METRONOME_API_TOKEN" \
 **Import / Export** (`/import`, admin only) provides downloads, a text input and
 separate dry-run/import controls. JSON bundles are `{ "schemaVersion": 1,
 "jobs": [...], "workflows": [...] }`; use an export as a field-complete template.
-A minimal job is `{ "id": "example-job", "kind": "interval",
+A minimal imported job is `{ "id": "example-job", "name": "example-job", "kind": "interval",
 "intervalSeconds": 3600, "executionCommand": "printf hello" }`.
 Job documents also carry resilience settings, tags, ordinary environment values,
 secret *names*, and hook attachments to existing channels. Workflow documents
@@ -852,10 +863,11 @@ channel definitions, workflow hook attachments, and execution history are
 excluded. Referenced secrets/channels must exist on the destination.
 
 Imports accept up to 8 MiB and 1000 definitions per kind, reject existing or
-duplicate IDs, resolve workflow links against existing and incoming jobs, and
-save everything in one synchronous transaction before registering schedules.
-Rename IDs before importing into the source database. Dry runs change neither
-definitions nor runtime schedules.
+duplicate IDs and job names, resolve workflow links against existing and incoming jobs,
+and save everything in one synchronous transaction before registering schedules.
+When copying jobs into the source database, assign unused IDs and names and
+update the copied workflow references. Older bundles derive missing names from
+job IDs. Dry runs change neither definitions nor runtime schedules.
 
 Metronome's native DSL covers job schedules. Exported `.nim` files add a
 `# metronome-bundle-v1` JSON metadata line to preserve dashboard-only policies,

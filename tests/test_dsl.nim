@@ -1,5 +1,5 @@
 ## Compile the actual text copied from rendered previews; never execute it.
-import std/[os, osproc, strutils, unittest, xmltree]
+import std/[json, os, osproc, strutils, unittest, xmltree]
 import pkg/htmlparser
 import karax/vdom
 import ../src/ui
@@ -74,3 +74,17 @@ suite "Copyable Metronome DSL":
     let parsed = parseDefinitions(crlfSource, "dsl")
     check parsed.jobs.len == 1 and parsed.jobs[0].job.id == "crlf-job"
     check parsed.workflows.len == 1 and parsed.workflows[0].id == "crlf-flow"
+
+  test "DSL import accepts bundles exported before display names were added":
+    let bundle = DefinitionBundle(jobs: @[ConfiguredJob(job: Job(id: "legacy-job",
+      kind: jkInterval, intervalSeconds: 60, executionCommand: "printf ok"))])
+    let source = bundleToDsl(bundle)
+    let header = "# metronome-bundle-v1 "
+    let metadata = bundleToJson(bundle)
+    metadata["jobs"][0].delete("name")
+    let oldSource = header & $metadata & source[source.find('\n')..^1]
+    let parsed = parseDefinitions(oldSource, "dsl")
+    check parsed.jobs[0].job.id == "legacy-job"
+    check parsed.jobs[0].job.name == "legacy-job"
+    expect ValueError:
+      discard parseDefinitions(oldSource.replace("id=\"legacy-job\"", "id=\"different-job\""), "dsl")

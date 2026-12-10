@@ -143,7 +143,8 @@ proc checkedArgument(args: Table[string, JsonNode]; name: string;
       else: "whole number"))
 
 proc scheduleJob(schedule: string; args: Table[string, JsonNode]): Job =
-  result = Job(id: args.checkedArgument("id", JString).getStr(), state: jsRunning,
+  let id = args.checkedArgument("id", JString).getStr()
+  result = Job(id: id, name: id, state: jsRunning,
     asyncEnabled: args.checkedArgument("async", JBool, %false).getBool(),
     description: "Deployed from the Scheduler Playground")
   var allowed = @["id", "async"]

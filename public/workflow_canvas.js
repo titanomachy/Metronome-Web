@@ -213,6 +213,11 @@
       this.updateHistoryButtons();
     }
 
+    nodeSummary(node) {
+      const job = node.jobId && this.jobs.find(job => job.id === node.jobId);
+      return job?.name || node.jobId || node.command || `${node.delayMs || 0} ms`;
+    }
+
     nodeCard(node) {
       const card = element('div', undefined, 'workflow-node');
       card.dataset.nodeId = node.id;
@@ -224,7 +229,7 @@
       card.classList.toggle('selected', this.selection?.kind === 'node' && this.selection.id === node.id);
       card.dataset.status = this.run ? this.run.nodes.find(run => run.nodeId === node.id)?.status || 'not_in_run' : '';
       card.append(element('strong', node.label), element('small', node.kind));
-      card.append(element('span', this.run ? card.dataset.status : node.jobId || node.command || `${node.delayMs} ms`));
+      card.append(element('span', this.run ? card.dataset.status : this.nodeSummary(node)));
       if (this.editable) {
         for (const direction of ['input', 'output']) {
           const port = element('button', '', `workflow-port ${direction}`);
@@ -403,8 +408,9 @@
       if (options.choices) {
         input = element('select');
         for (const choice of options.choices) {
-          const option = element('option', choice);
-          option.value = choice;
+          const value = typeof choice === 'string' ? choice : choice.id;
+          const option = element('option', choice.name || value);
+          option.value = value;
           input.append(option);
         }
       } else input = element(options.multiline ? 'textarea' : 'input');
@@ -463,7 +469,7 @@
       if (this.editable) this.nodeSettings(node);
       else {
         this.inspector.append(element('h3', node.label));
-        this.inspector.append(element('p', node.jobId || node.command || `${node.delayMs || 0} ms`));
+        this.inspector.append(element('p', this.nodeSummary(node)));
         if (this.run) this.runInspector(node.id);
       }
     }
@@ -512,7 +518,7 @@
       this.field(form, 'id', 'Node ID', node.id, { readOnly: true });
       this.field(form, 'label', 'Label', node.label, { required: true, maxLength: 256 });
       const kind = this.field(form, 'kind', 'Kind', node.kind, { choices: ['job', 'command', 'delay'] });
-      const job = this.field(form, 'jobId', 'Existing job', node.jobId, { choices: this.jobs.map(job => job.id), required: true });
+      const job = this.field(form, 'jobId', 'Existing job', node.jobId, { choices: this.jobs, required: true });
       const command = this.field(form, 'command', 'Shell command', node.command, { multiline: true, required: true, maxLength: 4096 });
       const directory = this.field(form, 'workingDirectory', 'Working directory', node.workingDirectory, { maxLength: 1024 });
       const timeout = this.field(form, 'timeoutMs', 'Timeout (ms)', node.timeoutMs, { type: 'number', min: 1, max: 86400000, required: true });

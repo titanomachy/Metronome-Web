@@ -198,6 +198,18 @@
         canvas.addNode(kind);
         equal(canvas.document.nodes.at(-1).kind, kind, `Add ${kind}`);
         check(canvas.document.nodes.at(-1).x % 16 === 0, 'New nodes snap to grid');
+        if (kind === 'job') {
+          const form = canvas.inspector.querySelector('form');
+          const job = form.elements.jobId;
+          check([...job.options].some(option => option.value === 'tick' && option.textContent === 'heartbeat'),
+            'Job picker must pair the display name with the stable ID');
+          job.value = 'tick';
+          form.requestSubmit();
+          const saved = canvas.document.nodes.at(-1);
+          equal(saved.jobId, 'tick', 'Job reference stores the ID');
+          check(card(saved.id).textContent.includes('heartbeat'), 'Job node shows the display name');
+          canvas.undo();
+        }
         canvas.undo(); equal(canvas.getDocument(), beforeAdd, `Undo add ${kind}`);
       }
       // Leave a moved node + failure connector in the saved document.

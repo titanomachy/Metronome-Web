@@ -358,7 +358,7 @@ proc activityRows*(query = ""): VNode =
       tr:
         td:
           a(class = "job-link", href = "/jobs/" & job.id):
-            text job.id
+            text job.displayName
         td:
           span(class = "kind-badge"):
             text job.kind.kindLabel()
@@ -539,16 +539,16 @@ proc schedulerRuntimeCard*(): VNode =
 
 proc nextFireSummary(jobs: seq[Job]): tuple[value, caption: string] =
   var earliest = none(DateTime)
-  var earliestId = "initializing"
+  var earliestName = ""
   for job in jobs:
     let candidate = runtime.nextRun(job.id)
     if candidate.isSome and (earliest.isNone or candidate.get().toTime < earliest.get().toTime):
       earliest = candidate
-      earliestId = job.id
+      earliestName = job.displayName
   if earliest.isSome:
     let seconds = max(0'i64, (earliest.get() - now()).inSeconds)
     result.value = &"{seconds div 60:02d}:{seconds mod 60:02d}"
-    result.caption = "Job ID: " & earliestId
+    result.caption = "Job: " & earliestName
   else:
     result = ("--:--", "Scheduler starting")
 
@@ -591,7 +591,7 @@ proc logFilterForm(filter: LogFilter): VNode =
       input(name = "job", value = filter.jobId, placeholder = "All jobs", list = "log-jobs")
     datalist(id = "log-jobs"):
       for job in listJobs():
-        option(value = job.id)
+        option(value = job.id, label = job.displayName)
     label:
       text "Message contains"
       input(`type` = "search", name = "q", value = filter.q, placeholder = "Literal text")
@@ -822,7 +822,7 @@ proc jobsInventory*(query = ""; statusFilter = "all"; kindFilter = "all";
                     tdiv(class = "inventory-job-name"):
                       span(class = "inventory-state-dot inventory-state-" & category)
                       a(href = "/jobs/" & job.id):
-                        text job.id
+                        text job.displayName
                     tdiv(class = "job-tags"):
                       for jobTag in jobOrganization(job.id).tags:
                         span:
@@ -940,6 +940,11 @@ proc configCard(job: Job; role: Role): VNode =
     p(class = "eyebrow"):
       text "JOB CONFIGURATION"
     dl:
+      dt:
+        text "JOB ID"
+      dd:
+        code:
+          text job.id
       dt:
         text (if job.kind == jkTimer: "ONCALENDAR EXPRESSION" else: "SCHEDULE EXPRESSION")
       dd:
@@ -1103,11 +1108,11 @@ proc jobPage*(job: Job; csrf = ""; role = admin; user = ""; runPage = 1): string
       span:
         text "/"
       strong:
-        text job.id.toUpperAscii()
+        text job.displayName.toUpperAscii()
     section(class = "job-hero"):
       tdiv(class = "job-heading"):
         h1:
-          text job.id
+          text job.displayName
         jobStatus(job)
       if role >= operator:
         jobControls(job, csrf, role)
@@ -1122,7 +1127,7 @@ proc jobPage*(job: Job; csrf = ""; role = admin; user = ""; runPage = 1): string
     runTrends(job.id)
     runHistory(job.id, runPage)
     logsPanel(job.id)
-  document(job.id, "jobs", body, false, includeCharts = true, role = role, csrf = csrf, user = user)
+  document(job.displayName, "jobs", body, false, includeCharts = true, role = role, csrf = csrf, user = user)
 
 proc notFoundPage*(message: string; role = admin; csrf = ""; user = ""): string =
   let body = buildHtml(tdiv(class = "page-canvas centered-state")):
@@ -1412,24 +1417,31 @@ proc organizationFields(jobId: string; submitted: Table[string, string]): VNode 
     a(href = "/secrets"):
       text "Manage secrets"
 
+proc jobNameField(name: string): VNode =
+  buildHtml(label(class = "field-label")):
+    span:
+      text "JOB NAME"
+    input(`type` = "text", name = "name", value = name,
+      placeholder = "e.g. data-aggregator-v2", maxlength = "64", required = "", autocomplete = "off")
+
 proc jobEditorPage(job: Job; isEditing: bool; error = ""; csrf = "";
     submitted: Table[string, string] = default(Table[string, string]);
     user = ""): string =
   let
-    pageTitle = if isEditing: "Edit " & job.id else: "Create New Execution Job"
+    pageTitle = if isEditing: "Edit " & job.displayName else: "Create New Execution Job"
     restarting = isEditing and runtimeState(job) == jsStopped
     pageIntro = if restarting:
-      "Saving restarts this stopped job with the updated schedule. For a one-shot, choose a future date and time."
+      "Schedule or execution changes restart this stopped job. For a one-shot, choose a future date and time."
     elif isEditing:
-      "Update this job's schedule and execution settings. Changes are applied to the live scheduler immediately."
+      "Update this job's name, schedule, or execution settings."
     else:
       "Configure schedule parameters and execution context for your high-performance microservice tasks."
     formAction = if isEditing: "/jobs/" & job.id else: "/jobs"
     cancelHref = if isEditing: "/jobs/" & job.id else: "/"
-    submitLabel = if restarting: "SAVE AND RESTART" elif isEditing: "SAVE CHANGES" else: "DEPLOY JOB"
+    submitLabel = if isEditing: "SAVE CHANGES" else: "DEPLOY JOB"
     submitIcon = if isEditing: "save" else: "rocket_launch"
     schedulerType = $job.kind
-    jobName = job.id
+    jobName = submitted.getOrDefault("name", job.displayName)
     defaultInterval = intervalParts(if job.intervalSeconds > 0: job.intervalSeconds else: 60)
     interval = (value: submitted.getOrDefault("interval_value", defaultInterval.value),
       unit: submitted.getOrDefault("interval_unit", defaultInterval.unit))
@@ -1462,7 +1474,7 @@ proc jobEditorPage(job: Job; isEditing: bool; error = ""; csrf = "";
         a(href = "/jobs"):
           text "JOBS"
         span:
-          text (if isEditing: "/ " & job.id.toUpperAscii() & " / EDIT" else: "/ NEW JOB")
+          text (if isEditing: "/ " & job.displayName.toUpperAscii() & " / EDIT" else: "/ NEW JOB")
       h1:
         text pageTitle
       p(class = "page-intro"):
@@ -1477,15 +1489,9 @@ proc jobEditorPage(job: Job; isEditing: bool; error = ""; csrf = "";
           `hx-trigger` = "input changed delay:200ms, change",
           `hx-target` = "#dsl-preview", `hx-swap` = "outerHTML"):
         csrfField(csrf)
-        label(class = "field-label"):
-          span:
-            text "JOB IDENTITY"
-          if isEditing:
-            input(`type` = "text", name = "name", value = jobName, required = "",
-              readonly = "", autocomplete = "off")
-          else:
-            input(`type` = "text", name = "name", value = jobName,
-              placeholder = "e.g. data-aggregator-v2", required = "", autocomplete = "off")
+        if isEditing:
+          input(`type` = "hidden", name = "job_id", value = job.id)
+        jobNameField(jobName)
         fieldset:
           legend:
             text "SCHEDULER TYPE"
@@ -1681,7 +1687,7 @@ proc jobEditorPage(job: Job; isEditing: bool; error = ""; csrf = "";
           span(class = "window-red")
           span(class = "window-yellow")
           span(class = "window-green")
-      jobPreview(jobName, schedulerType, cronValues[0], cronValues[1], cronValues[2],
+      jobPreview(if isEditing: job.id else: jobName, schedulerType, cronValues[0], cronValues[1], cronValues[2],
         cronValues[3], cronValues[4], job.asyncEnabled, job.throttleMs,
         interval.value, interval.unit, timerValue, oneShot.value, oneShot.timezone,
         job.executionCommand, job.workingDirectory)
@@ -1714,10 +1720,11 @@ proc editJobPage*(job: Job; error = ""; csrf = "";
   ## Render a saved job or an invalid submission without discarding editor input.
   jobEditorPage(job, true, error, csrf, submitted, user = user)
 
-proc deleteJobPage*(id, csrf: string; user = ""): string =
+proc deleteJobPage*(id, csrf: string; user = ""; name = ""): string =
+  let jobName = if name.len > 0: name else: id
   let body = buildHtml(tdiv(class = "page-canvas centered-state")):
     h1:
-      text "Delete " & id & "?"
+      text "Delete " & jobName & "?"
     p:
       text "This permanently removes the job, its run history, and its logs. Any active command will be cancelled."
     form(class = "form-actions", `method` = "post", action = "/jobs/" & id & "/delete"):
@@ -1727,7 +1734,7 @@ proc deleteJobPage*(id, csrf: string; user = ""): string =
         text "Cancel"
       button(class = "control-button control-stop", `type` = "submit"):
         text "Delete job"
-  document("Delete " & id, "jobs", body, false, csrf = csrf, user = user)
+  document("Delete " & jobName, "jobs", body, false, csrf = csrf, user = user)
 
 proc playgroundResult*(jobs: seq[Job] = @[]; error = ""): VNode =
   result = buildHtml(tdiv(class = "visualizer-content", id = "playground-result",
@@ -1742,7 +1749,7 @@ proc playgroundResult*(jobs: seq[Job] = @[]; error = ""): VNode =
         article(class = "visualizer-card"):
           h3:
             a(href = "/jobs/" & job.id):
-              text job.id
+              text job.displayName
           p:
             text job.expression
 
@@ -2215,7 +2222,7 @@ proc canvasButton(action, caption: string): VNode =
 proc workflowCanvas(graph: Workflow; csrf: string; role: Role; saveUrl: string;
     runData: JsonNode): VNode =
   var jobs = newJArray()
-  for job in listJobs(): jobs.add %*{"id": job.id}
+  for job in listJobs(): jobs.add %*{"id": job.id, "name": job.displayName}
   result = buildHtml(section(id = "workflow-editor", class = "workflow-editor",
       `data-document` = $workflowToJson(graph), `data-jobs` = $jobs,
       `data-save-url` = saveUrl, `data-csrf` = csrf,

@@ -22,6 +22,19 @@ proc elementById(html, id: string): XmlNode =
       return element
   raise newException(ValueError, "Missing response element: " & id)
 
+proc isUuidV4(id: string): bool =
+  if id.len != 36: return false
+  for index, ch in id:
+    if index in {8, 13, 18, 23}:
+      if ch != '-': return false
+    elif index == 14:
+      if ch != '4': return false
+    elif index == 19:
+      if ch notin {'8', '9', 'a', 'b'}: return false
+    elif ch notin {'0'..'9', 'a'..'f'}:
+      return false
+  true
+
 proc waitForRun(jobId: string): Future[bool] {.async.} =
   for _ in 0 ..< 100:
     if recentRuns(1, jobId).len > 0:
@@ -57,9 +70,12 @@ suite "Production HTTP routes and handlers":
     let definition = ConfiguredJob(job: Job(id: "rest-job", kind: jkInterval,
       intervalSeconds: 3600, expression: "every 3600 seconds", state: jsPaused,
       executionCommand: "printf api-output"), organization: JobOrganization(tags: @["api"]))
-    let created = app.request(HttpPost, "/api/v1/jobs", headers = headers, body = $jobToJson(definition))
+    var legacyCreate = jobToJson(definition)
+    legacyCreate.delete("name")
+    let created = app.request(HttpPost, "/api/v1/jobs", headers = headers, body = $legacyCreate)
     check created.response.code == Http201
     check parseJson(created.response.body)["id"].getStr == "rest-job"
+    check parseJson(created.response.body)["name"].getStr == "rest-job"
     check app.request(HttpPost, "/api/v1/jobs", headers = headers, body = $jobToJson(definition)).response.code == Http409
     check app.request(HttpGet, "/api/v1/jobs?tag=api", headers = headers).response.body.contains("rest-job")
     check app.request(HttpGet, "/api/v1/jobs/rest-job", headers = headers).response.code == Http200
@@ -80,6 +96,36 @@ suite "Production HTTP routes and handlers":
     check app.request(HttpDelete, "/api/v1/jobs/rest-job", headers = headers).response.code == Http200
     check not jobExists("rest-job")
     check auditEntries(AuditFilter(actor: "token:ci", targetId: "rest-job")).len == 4
+
+  test "REST generates an ID and keeps name changes independent of that ID":
+    let issued = issueApiToken("rename-ci", admin, "manager")
+    let headers = [("Authorization", "Bearer " & issued.plaintext), ("Content-Type", "application/json")]
+    var settings = %*{"name": "nightly-report", "kind": "interval",
+      "intervalSeconds": 3600, "executionCommand": "printf finished", "throttleMs": 125}
+    let created = app.request(HttpPost, "/api/v1/jobs", headers = headers, body = $settings)
+    require created.response.code == Http201
+    let saved = parseJson(created.response.body)
+    let id = saved["id"].getStr
+    check isUuidV4(id)
+    check jobIdentityError(id) == ""
+    check id != "nightly-report"
+    check saved["name"].getStr == "nightly-report"
+    let path = "/api/v1/jobs/" & id
+    check app.request(HttpPost, "/api/v1/jobs", headers = headers, body = $settings).response.code == Http409
+    require app.request(HttpPost, path & "/trigger", headers = headers).response.code == Http202
+    let scheduled = nextRun(id)
+    settings["name"] = %"weekly-report"
+    let renamed = app.request(HttpPut, path, headers = headers, body = $settings)
+    require renamed.response.code == Http200
+    check nextRun(id) == scheduled
+    check parseJson(renamed.response.body)["id"].getStr == id
+    check parseJson(renamed.response.body)["name"].getStr == "weekly-report"
+    require waitFor waitForRun(id)
+    check recentRuns(1, id)[0].status == "success"
+    settings.delete("name")
+    let legacyUpdate = app.request(HttpPut, path, headers = headers, body = $settings)
+    require legacyUpdate.response.code == Http200
+    check parseJson(legacyUpdate.response.body)["name"].getStr == "weekly-report"
 
   test "REST workflow creation, active deletion guard and run ownership are enforced":
     let issued = issueApiToken("workflow-ci", admin, "manager")
@@ -102,7 +148,7 @@ suite "Production HTTP routes and handlers":
   test "JSON import dry run and failed batches never write partial definitions":
     let issued = issueApiToken("import-ci", admin, "manager")
     let headers = [("Authorization", "Bearer " & issued.plaintext), ("Content-Type", "application/json")]
-    let definition = ConfiguredJob(job: Job(id: "import-job", kind: jkInterval,
+    let definition = ConfiguredJob(job: Job(id: "import-job", name: "imported-check", kind: jkInterval,
       intervalSeconds: 3600, state: jsPaused, executionCommand: "true"))
     let graph = Workflow(id: "import-flow", name: "Imported", nodes: @[
       WorkflowNode(id: "linked", label: "Linked", kind: wnJob, jobId: "import-job")])
@@ -116,7 +162,7 @@ suite "Production HTTP routes and handlers":
     check app.request(HttpPost, "/api/v1/import?dryRun=false", headers = headers, body = $broken).response.code == Http400
     check not jobExists("import-job")
     check app.request(HttpPost, "/api/v1/import?dryRun=false", headers = headers, body = raw).response.code == Http200
-    check jobExists("import-job")
+    check getJob("import-job").name == "imported-check"
     check getWorkflow("import-flow").isSome
     check app.request(HttpDelete, "/api/v1/jobs/import-job", headers = headers).response.code == Http409
     check app.request(HttpPost, "/api/v1/import?dryRun=false", headers = headers, body = raw).response.code == Http400
@@ -124,6 +170,7 @@ suite "Production HTTP routes and handlers":
     check exported.response.code == Http200
     check exported.response.headers["content-disposition"] == @["attachment; filename=\"metronome-definitions.json\""]
     check parseJson(exported.response.body)["jobs"][0]["id"].getStr == "import-job"
+    check parseJson(exported.response.body)["jobs"][0]["name"].getStr == "imported-check"
 
   test "DSL bundles preserve policies and workflows and reject arbitrary source":
     let bundle = DefinitionBundle(jobs: @[ConfiguredJob(job: Job(id: "dsl-job", kind: jkInterval,
@@ -340,22 +387,25 @@ suite "Production HTTP routes and handlers":
     check not invalid.response.body.contains("never-echo-this")
     let organization = @[("organization_present", "true"), ("tags", "prod, billing"),
       ("environment", "REGION=eu"), ("secret_refs", "TOKEN=token")]
-    check app.request(HttpPost, "/jobs", session.cookie, session.token,
-      fields = @JobFields & organization).response.code == Http303
-    check jobOrganization("http-job").tags == @["billing", "prod"]
+    let created = app.request(HttpPost, "/jobs", session.cookie, session.token,
+      fields = @JobFields & organization)
+    require created.response.code == Http303
+    let path = created.response.headers["location"][0]
+    let id = path.split('/')[^1]
+    check jobOrganization(id).tags == @["billing", "prod"]
     check app.request(HttpPost, "/secrets/token/delete", session.cookie, session.token).response.code == Http409
-    let editor = app.request(HttpGet, "/jobs/http-job/edit", session.cookie)
+    let editor = app.request(HttpGet, path & "/edit", session.cookie)
     check editor.response.body.contains("TOKEN=token")
     check editor.response.body.contains("REGION=eu")
     check not editor.response.body.contains("http-private-value")
     # Older clients omit the marker and preserve existing organization.
-    check app.request(HttpPost, "/jobs/http-job", session.cookie, session.token,
+    check app.request(HttpPost, path, session.cookie, session.token,
       fields = JobFields).response.code == Http303
-    check jobOrganization("http-job").secretRefs.len == 1
-    let rejected = app.request(HttpPost, "/jobs/http-job", session.cookie, session.token,
+    check jobOrganization(id).secretRefs.len == 1
+    let rejected = app.request(HttpPost, path, session.cookie, session.token,
       fields = @JobFields & @[("organization_present", "true"), ("tags", "new"), ("secret_refs", "TOKEN=missing")])
     check rejected.response.code == Http400
-    check jobOrganization("http-job").tags == @["billing", "prod"]
+    check jobOrganization(id).tags == @["billing", "prod"]
     check rejected.response.body.contains("TOKEN=missing")
 
   test "tag inventory and bulk actions preserve filters and report rejections":
@@ -406,15 +456,18 @@ suite "Production HTTP routes and handlers":
     let hooks = @[("hooks_present", "true"), ("hook_http-alert_enabled", "true"),
       ("hook_http-alert_failure", "true"), ("hook_http-alert_timeout", "true"),
       ("hook_http-alert_recovery", "true"), ("hook_http-alert_threshold", "3")]
-    check app.request(HttpPost, "/jobs", session.cookie, session.token,
-      fields = @JobFields & hooks).response.code == Http303
-    check jobNotifications("http-job")[0].failureThreshold == 3
+    let created = app.request(HttpPost, "/jobs", session.cookie, session.token,
+      fields = @JobFields & hooks)
+    require created.response.code == Http303
+    let path = created.response.headers["location"][0]
+    let id = path.split('/')[^1]
+    check jobNotifications(id)[0].failureThreshold == 3
     let invalid = hooks[0..^2] & @[("hook_http-alert_threshold", "0")]
-    check app.request(HttpPost, "/jobs/http-job", session.cookie, session.token,
+    check app.request(HttpPost, path, session.cookie, session.token,
       fields = @JobFields & invalid).response.code == Http400
-    check jobNotifications("http-job")[0].failureThreshold == 3
+    check jobNotifications(id)[0].failureThreshold == 3
     let windows = [("id", "http-window"), ("name", "<Deploy>"), ("scope", "job"),
-      ("target", "http-job"), ("starts_at", "2030-01-01T10:00:00"),
+      ("target", id), ("starts_at", "2030-01-01T10:00:00"),
       ("ends_at", "2030-01-01T11:00:00"), ("suppress_runs", "true"), ("suppress_hooks", "true")]
     check app.request(HttpPost, "/maintenance", session.cookie, session.token,
       fields = windows).response.code == Http303
@@ -424,7 +477,7 @@ suite "Production HTTP routes and handlers":
     check listMaintenanceWindows().len == 0
     check app.request(HttpPost, "/notifications/http-alert/delete", session.cookie,
       session.token).response.code == Http303
-    check jobNotifications("http-job").len == 0
+    check jobNotifications(id).len == 0
     for path in ["/notifications/missing/test", "/notifications/missing/delete", "/maintenance/missing/delete"]:
       check app.request(HttpPost, path, session.cookie, session.token).response.code == Http404
 
@@ -566,8 +619,12 @@ suite "Production HTTP routes and handlers":
       fields = @JobFields & @[("async_enabled", "true"), ("throttle_ms", "25"),
         ("execution_timeout_ms", "2500"), ("working_directory", getCurrentDir())])
     require response.response.code == Http303
-    check response.response.headers["location"] == @["/jobs/http-job"]
-    let job = getJob("http-job")
+    let path = response.response.headers["location"][0]
+    let id = path.split('/')[^1]
+    check isUuidV4(id)
+    check not jobExists("http-job")
+    let job = getJob(id)
+    check job.name == "http-job"
     check job.kind == jkInterval
     check job.expression == "every 1 hours"
     check job.intervalSeconds == 3600
@@ -588,30 +645,32 @@ suite "Production HTTP routes and handlers":
       ("retry_delay_ms", "20"), ("retry_backoff", "exponential"), ("jitter_ms", "40")]
     let created = app.request(HttpPost, "/jobs", session.cookie, session.token, fields = fields)
     require created.response.code == Http303
-    let job = getJob("http-job")
+    let path = created.response.headers["location"][0]
+    let id = path.split('/')[^1]
+    let job = getJob(id)
     check job.overlapPolicy == opQueue
     check job.maxRetries == 3
     check job.retryDelayMs == 20
     check job.retryBackoff == rbExponential
     check job.jitterMs == 40
-    let edit = app.request(HttpGet, "/jobs/http-job/edit", session.cookie).response.body
+    let edit = app.request(HttpGet, path & "/edit", session.cookie).response.body
     check edit.contains("name=\"jitter_ms\" value=\"40\"")
     check edit.contains("value=\"exponential\" selected")
-    let detail = app.request(HttpGet, "/jobs/http-job", session.cookie).response.body
+    let detail = app.request(HttpGet, path, session.cookie).response.body
     check detail.contains("3 retries; 20ms exponential")
-    let edited = app.request(HttpPost, "/jobs/http-job", session.cookie, session.token,
+    let edited = app.request(HttpPost, path, session.cookie, session.token,
       fields = @JobFields & @[("overlap_policy", "cancel_previous"), ("max_retries", "1")])
     require edited.response.code == Http303
-    check getJob("http-job").overlapPolicy == opCancelPrevious
-    check getJob("http-job").maxRetries == 1
+    check getJob(id).overlapPolicy == opCancelPrevious
+    check getJob(id).maxRetries == 1
     for (key, bad) in [("overlap_policy", "unknown"), ("retry_backoff", "unknown"),
         ("max_retries", "11"), ("retry_delay_ms", "-1"), ("jitter_ms", "86400001"),
         ("max_retries", ""), ("retry_delay_ms", "999999999999999999999")]:
-      let rejected = app.request(HttpPost, "/jobs/http-job", session.cookie, session.token,
+      let rejected = app.request(HttpPost, path, session.cookie, session.token,
         fields = @JobFields & @[(key, bad)])
       check rejected.response.code == Http400
-      check getJob("http-job").overlapPolicy == opCancelPrevious
-      check getJob("http-job").maxRetries == 1
+      check getJob(id).overlapPolicy == opCancelPrevious
+      check getJob(id).maxRetries == 1
 
   test "HTTP triggers queue, report counts, and reject queue overflow":
     var cfg = activeAppConfig()
@@ -641,16 +700,17 @@ suite "Production HTTP routes and handlers":
           ("month", "*"), ("dow", "MON-FRI")]),
         (jkTimer, @[("oncalendar", "daily Europe/Amsterdam")]),
         (jkOneShot, @[("run_at", future), ("run_at_timezone", "UTC")])]:
-      let id = "http-" & $kind
+      let name = "http-" & $kind
       let response = app.request(HttpPost, "/jobs", session.cookie, session.token,
-        fields = @[("name", id), ("scheduler_type", $kind),
+        fields = @[("name", name), ("scheduler_type", $kind),
           ("execution_command", "printf scheduled")] & fields)
       require response.response.code == Http303
-      check response.response.headers["location"] == @["/jobs/" & id]
+      let id = response.response.headers["location"][0].split('/')[^1]
+      check getJob(id).name == name
       check getJob(id).kind == kind
       check runtimeState(getJob(id)) == jsRunning
 
-  test "invalid identities and duplicates leave jobs and history unchanged":
+  test "invalid and duplicate names leave jobs and history unchanged":
     let jobsBefore = listJobs()
     let logsBefore = recentLogs(1000).len
     for id in ["x", repeat('a', 65), "bad/name", "bad name", "tick"]:
@@ -685,13 +745,14 @@ suite "Production HTTP routes and handlers":
   test "editing replaces configuration while preserving identity and paused state":
     let original = getJob("tick")
     let response = app.request(HttpPost, "/jobs/tick", session.cookie, session.token,
-      fields = [("name", "ignored-rename"), ("scheduler_type", "cron"),
+      fields = [("name", "renamed-tick"), ("scheduler_type", "cron"),
         ("minute", "5"), ("hour", "8"), ("dom", "*"), ("month", "*"),
         ("dow", "MON-FRI"), ("execution_command", "printf edited"),
         ("execution_timeout_ms", "750")])
     require response.response.code == Http303
     check response.response.headers["location"] == @["/jobs/tick"]
     let edited = getJob("tick")
+    check edited.name == "renamed-tick"
     check edited.kind == jkCron
     check edited.expression == "5 8 * * MON-FRI"
     check edited.executionCommand == "printf edited"
@@ -700,7 +761,82 @@ suite "Production HTTP routes and handlers":
     check edited.createdAt == original.createdAt
     check edited.state == jsPaused
     check runtimeState(edited) == jsPaused
-    check not jobExists("ignored-rename")
+    check not jobExists("renamed-tick")
+
+  test "renaming a job preserves active work and workflow references":
+    let fields = @JobFields & @[("throttle_ms", "125")]
+    let created = app.request(HttpPost, "/jobs", session.cookie, session.token, fields = fields)
+    require created.response.code == Http303
+    let path = created.response.headers["location"][0]
+    let id = path.split('/')[^1]
+    let graph = Workflow(id: "rename-flow", name: "Rename flow", nodes: @[
+      WorkflowNode(id: "task", label: "Task", kind: wnJob, jobId: id)])
+    saveWorkflowGraph(graph)
+    registerWorkflow(graph)
+    let editor = parseHtml(app.request(HttpGet, path & "/edit", session.cookie).response.body)
+    let editForm = editor.findAll("form").filterIt(it.attr("id") == "job-form" and it.attr("action") == path)
+    require editForm.len == 1
+    check editForm[0].findAll("input").anyIt(it.attr("name") == "name" and
+      it.attr("value") == "http-job" and "readonly" notin it.attrs)
+    check editForm[0].findAll("input").anyIt(it.attr("name") == "job_id" and
+      it.attr("value") == id)
+    require triggerJob(id)
+    let scheduled = nextRun(id)
+    let renameFields = @[("name", "updated-job"), ("scheduler_type", "interval"),
+      ("interval_value", "1"), ("interval_unit", "hours"),
+      ("execution_command", "printf 'http test'"), ("throttle_ms", "125")]
+    check app.request(HttpPost, path, session.cookie, fields = renameFields).response.code == Http403
+    let renamed = app.request(HttpPost, path, session.cookie, session.token, fields = renameFields)
+    require renamed.response.code == Http303
+    check renamed.response.headers["location"] == @[path]
+    check nextRun(id) == scheduled
+    check getJob(id).throttleMs == 125
+    check app.request(HttpGet, path, session.cookie).response.body.contains("updated-job")
+    check listJobs("updated-job").mapIt(it.id) == @[id]
+    check listJobs("http-job").len == 0
+    require waitFor waitForRun(id)
+    check recentRuns(1, id)[0].status == "success"
+    check getWorkflow(graph.id).get.nodes[0].jobId == id
+    let runId = triggerWorkflow(graph.id)
+    require runId > 0
+    for attempt in 0 ..< 100:
+      if getWorkflowRun(runId).get.status != wrRunning: break
+      waitFor sleepAsync(10)
+    check getWorkflowRun(runId).get.status == wrSuccess
+    check workflowNodeRuns(runId)[0].stdout == "http test"
+    let duplicate = app.request(HttpPost, path, session.cookie, session.token,
+      fields = @[("name", "tick"), ("scheduler_type", "interval"),
+        ("interval_value", "1"), ("interval_unit", "hours"),
+        ("execution_command", "printf 'http test'"), ("throttle_ms", "125")])
+    check duplicate.response.code == Http400
+    check getJob(id).name == "updated-job"
+    check pauseJob(id)
+    check recentLogs(5, id).anyIt(it.message == "Job 'updated-job' paused.")
+    let combined = app.request(HttpPost, path, session.cookie, session.token,
+      fields = @[("name", "updated-job-v2"), ("scheduler_type", "interval"),
+        ("interval_value", "2"), ("interval_unit", "hours"),
+        ("execution_command", "printf 'v2'"), ("throttle_ms", "200")])
+    require combined.response.code == Http303
+    check getJob(id).name == "updated-job-v2"
+    check getJob(id).intervalSeconds == 7200
+    check getJob(id).executionCommand == "printf 'v2'"
+
+  test "new-job DSL preview uses typed name while edit preview preserves stable ID":
+    let newPage = parseHtml(app.request(HttpGet, "/new", session.cookie).response.body)
+    let newForm = newPage.findAll("form").filterIt(it.attr("id") == "job-form")
+    require newForm.len == 1
+    check not newForm[0].findAll("input").anyIt(it.attr("name") == "job_id")
+    let emptyJobIdPreview = app.request(HttpGet, "/partials/job-preview?" &
+      encodeQuery([("job_id", ""), ("name", "my-preview-job"), ("scheduler_type", "interval")]))
+    check parseHtml(emptyJobIdPreview.response.body).innerText.contains("id=\"my-preview-job\"")
+    let editPreview = app.request(HttpGet, "/partials/job-preview?" &
+      encodeQuery([("job_id", "stable-id-123"), ("name", "renamed-label"), ("scheduler_type", "interval")]))
+    check parseHtml(editPreview.response.body).innerText.contains("id=\"stable-id-123\"")
+    let invalidCreate = app.request(HttpPost, "/jobs", session.cookie, session.token,
+      fields = [("name", "draft-preview"), ("scheduler_type", "interval"), ("execution_command", "")])
+    require invalidCreate.response.code == Http400
+    check invalidCreate.response.body.contains("id=&quot;draft-preview&quot;") or
+      parseHtml(invalidCreate.response.body).innerText.contains("id=\"draft-preview\"")
 
   test "HTMX lifecycle actions swap controls and status independently":
     for (action, state) in [("resume", jsRunning), ("pause", jsPaused), ("stop", jsStopped)]:
@@ -730,17 +866,20 @@ suite "Production HTTP routes and handlers":
     check recentLogs(1000).len == logsBefore
 
   test "manual HTTP triggers persist command results and reject busy repeats":
-    require app.request(HttpPost, "/jobs", session.cookie, session.token,
-      fields = @JobFields & @[("throttle_ms", "100")]).response.code == Http303
+    let created = app.request(HttpPost, "/jobs", session.cookie, session.token,
+      fields = @JobFields & @[("throttle_ms", "100")])
+    require created.response.code == Http303
+    let path = created.response.headers["location"][0]
+    let id = path.split('/')[^1]
     let runsBefore = recentRuns(1000).len
-    let response = app.request(HttpPost, "/jobs/http-job/action?action=trigger",
+    let response = app.request(HttpPost, path & "/action?action=trigger",
       session.cookie, headers = [("HX-Request", "true"), (CsrfHeaderName, session.token)])
     check response.response.code == Http200
     check response.response.body.contains("id=\"job-controls\"")
-    check app.request(HttpPost, "/jobs/http-job/action?action=trigger",
+    check app.request(HttpPost, path & "/action?action=trigger",
       session.cookie, session.token).response.code == Http409
-    require waitFor waitForRun("http-job")
-    let run = recentRuns(1, "http-job")[0]
+    require waitFor waitForRun(id)
+    let run = recentRuns(1, id)[0]
     check run.status == "success"
     check run.message.contains("http test")
     check recentRuns(1000).len == runsBefore + 1

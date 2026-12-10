@@ -54,15 +54,17 @@ proc demo() =
     ("execution_command", "printf http-demo")]
   let created = post("/jobs", fields)
   doAssert created.response.code == Http303
-  doAssert created.response.headers["location"] == @["/jobs/http-demo"]
+  let path = created.response.headers["location"][0]
+  let id = path.split('/')[^1]
+  doAssert getJob(id).name == "http-demo"
   show("  Create job: HTTP 303, settings persisted, detail redirect returned.")
-  let paused = post("/jobs/http-demo/action?action=pause")
+  let paused = post(path & "/action?action=pause")
   doAssert paused.response.code == Http200
   doAssert paused.response.body.contains("hx-swap-oob=\"outerHTML\"")
-  doAssert runtimeState(getJob("http-demo")) == jsPaused
+  doAssert runtimeState(getJob(id)) == jsPaused
   show("  Pause action: controls + out-of-band status swap; live state paused.")
-  doAssert post("/jobs/http-demo", fields).response.code == Http303
-  doAssert runtimeState(getJob("http-demo")) == jsPaused
+  doAssert post(path, fields).response.code == Http303
+  doAssert runtimeState(getJob(id)) == jsPaused
   show("  Edit job: HTTP 303, paused lifecycle preserved after replacement.")
   doAssert post("/jobs", [("name", "x")]).response.code == Http400
   doAssert not jobExists("x")

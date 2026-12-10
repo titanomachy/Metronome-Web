@@ -24,6 +24,8 @@ proc apiErrors(): HandlerAsync =
   result = proc(ctx: Context) {.async.} =
     try:
       await switch(ctx)
+    except JobConflictError as exc:
+      resp jsonResponse(%*{"error": exc.msg}, Http409)
     except ValueError:
       resp jsonResponse(%*{"error": "Invalid configuration, identifiers or schedule"}, Http400)
     except SqliteError:
@@ -46,26 +48,28 @@ proc job(ctx: Context) {.async, gcsafe.} =
     resp jsonResponse(jobToJson(configuredJob(id)))
 
 proc createJob(ctx: Context) {.async, gcsafe.} =
-  let definition = jobFromJson(ctx.payload())
-  if jobExists(definition.job.id):
-    resp jsonResponse(%*{"error": "Job already exists"}, Http409)
-    return
-  validateJobOrganization(definition.organization)
-  validateJobNotifications(definition.hooks)
-  insertConfiguredJob(definition.job, definition.hooks, definition.organization)
-  registerJob(definition.job, startImmediately = true)
-  ctx.ctxData["metronome.audit_target"] = definition.job.id
-  resp jsonResponse(jobToJson(configuredJob(definition.job.id)), Http201)
+  let definition = parseJobDefinition(ctx.payload())
+  validateDefinition(definition)
+  let saved = insertConfiguredJob(definition.job, definition.hooks, definition.organization)
+  registerJob(saved, startImmediately = true)
+  ctx.ctxData["metronome.audit_target"] = saved.id
+  resp jsonResponse(jobToJson(configuredJob(saved.id)), Http201)
 
 proc updateJob(ctx: Context) {.async, gcsafe.} =
   let id = ctx.getPathParams("id")
-  if not jobExists(id):
+  let existing = configuredJob(id)
+  if existing.job.id.len == 0:
     resp jsonResponse(%*{"error": "Job not found"}, Http404)
     return
-  let definition = jobFromJson(ctx.payload())
+  let definition = parseJobDefinition(ctx.payload(), existing.job)
   if definition.job.id != id: raise newException(ValueError, "Job ID must match URL")
-  updateConfiguredJob(definition.job, definition.hooks, definition.organization)
-  replaceJob(definition.job)
+  if isJobRename(existing.job, definition.job) and
+      definition.hooks == existing.hooks and definition.organization == existing.organization:
+    renameJob(id, definition.job.name)
+  else:
+    validateDefinition(definition)
+    updateConfiguredJob(definition.job, definition.hooks, definition.organization)
+    replaceJob(definition.job)
   resp jsonResponse(jobToJson(configuredJob(id)))
 
 proc removeJob(ctx: Context) {.async, gcsafe.} =

@@ -32,6 +32,7 @@ type
 
   Job* = object
     id*: string
+    name*: string
     kind*: JobKind
     expression*: string
     intervalSeconds*: int
@@ -225,6 +226,24 @@ proc jobIdentityError*(id: string): string =
     return "Job identity must be between 2 and 64 characters."
   if not id.allCharsInSet(Letters + Digits + {'-', '_'}):
     return "Job identity may only contain letters, numbers, hyphens, and underscores."
+
+proc jobNameError*(name: string): string =
+  if name.len notin 2..64:
+    return "Job name must be between 2 and 64 characters."
+  if not name.allCharsInSet(Letters + Digits + {'-', '_'}):
+    return "Job name may only contain letters, numbers, hyphens, and underscores."
+
+proc displayName*(job: Job): string =
+  if job.name.len > 0: job.name else: job.id
+
+proc isJobRename*(existing, updated: Job): bool =
+  if existing.name == updated.name:
+    return false
+  var settings = updated
+  settings.name = existing.name
+  settings.createdAt = existing.createdAt
+  settings.updatedAt = existing.updatedAt
+  settings == existing
 
 proc executionConfigurationError*(job: Job): string =
   let resilienceError = resilienceConfigurationError(job)
