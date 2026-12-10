@@ -34,16 +34,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Nim
-        working-directory: ${{ runner.temp }}
-        run: |
-          nim_version=2.4.0
-          nim_archive="nim-$nim_version-linux_x64.tar.xz"
-          curl --fail --silent --show-error --location --retry 3 \
-            --output "$nim_archive" "https://nim-lang.org/download/$nim_archive"
-          printf '%s  %s\n' 23c1c83d9031c498a2b3ad0bce153b8905710d04eb5922cf8ebd8f9d12125743 \
-            "$nim_archive" | sha256sum --check
-          tar -xJf "$nim_archive"
-          echo "$PWD/nim-$nim_version/bin" >> "$GITHUB_PATH"
+        uses: ./.github/actions/setup-nim
 
       - name: Install Nim dependencies
         run: nimble install -d -y

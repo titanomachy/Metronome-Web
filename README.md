@@ -1,5 +1,7 @@
 # Metronome Web
 
+[![Nim line coverage](https://titanomachy.github.io/Metronome-Web/coverage.svg)](https://github.com/titanomachy/Metronome-Web/actions/workflows/coverage.yml)
+
 ![Metronome Web dashboard](./assets/screenshot-metronome-dashboard.png)
 
 A web scheduler dashboard for [Metronome](https://github.com/titanomachy/Metronome).
