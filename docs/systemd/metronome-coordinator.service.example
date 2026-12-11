@@ -1,0 +1,28 @@
+[Unit]
+Description=Metronome multi-site coordinator
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=metronome-coord
+Group=metronome-coord
+WorkingDirectory=/var/lib/metronome-coordinator
+StateDirectory=metronome-coordinator
+StateDirectoryMode=0700
+UMask=0077
+ExecStartPre=/usr/bin/test -s /etc/metronome-coordinator/coordinator.toml
+ExecStart=/opt/metronome-web/build/metronome_coordinator --config-file=/etc/metronome-coordinator/coordinator.toml
+Restart=always
+RestartSec=3
+KillSignal=SIGTERM
+KillMode=mixed
+TimeoutStopSec=30
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/metronome-coordinator
+
+[Install]
+WantedBy=multi-user.target

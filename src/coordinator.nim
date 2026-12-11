@@ -560,6 +560,18 @@ when isMainModule:
 
   let config = loadCoordinatorConfig(quitOnFailure = true)
   var initStore = initCoordinatorStore(config.databasePath, config.clusterId)
+  let capMode = config.issueCapability.strip().toLowerAscii
+  if capMode.len > 0:
+    let (subjectType, caps) =
+      case capMode
+      of "enroll": (cstAdmin, {capEnroll})
+      of "publish": (cstPublisher, {capPublish})
+      of "reconcile": (cstReconciler, {capReconcile})
+      else: raise newException(ValueError, "Unsupported capability: " & capMode)
+    let issued = initStore.issueCapabilityCredential(subjectType, caps)
+    initStore.close()
+    echo issued.plaintextToken
+    quit(QuitSuccess)
   initStore.close()
 
   var schedThread: Thread[SchedulerThreadArgs]

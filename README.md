@@ -91,8 +91,36 @@ nimble test              # run domain, persistence, runtime, UI, security, confi
 nimble testBrowser       # verify real HTMX and browser interactions in Chromium
 nimble --features:coordinator install -d # install optional coordinator dependencies
 nimble buildCoordinator  # build build/metronome_coordinator (MummyNG + Sarcophagus + nim-confutils)
-nimble testCoordinator   # run coordinator config and loopback HTTP smoke tests
+nimble testCoordinator   # run coordinator config, loopback, Caddy HTTPS, and multi-runner tests
+nimble testCluster       # run deterministic 2/3/4-runner integration tests behind Caddy TLS
 ```
+
+## Multi-site coordination
+
+Metronome Web supports optional multi-site coordination across 1 to 4 enrolled
+runners (one primary and up to three secondaries) backed by the separate
+`build/metronome_coordinator` service. Standalone installations remain
+completely self-contained (`[cluster] enabled = false`) and never require
+coordinator dependencies.
+
+- **Placement modes**: `local` (default), `primary_only`, `named_runner`
+  (pinned to a specific enrolled runner, with optional **Run once when pinned
+  runner comes online**), and `any_runner` (exclusive grant claimed by one ready
+  runner).
+- **Operator workflow**: Shared definitions are created, edited, triggered,
+  paused/resumed, stopped, and deleted from the primary dashboard under existing
+  role and CSRF checks; secondaries display shared jobs read-only. Inventory
+  and detail views show catalog freshness, effective placement, latest
+  owner/grant state, uncertain execution alerts, and local prerequisite
+  blockers.
+- **Deployment & runbooks**: See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for
+  co-located and independent coordinator layouts,
+  [coordinator.toml.example](coordinator.toml.example),
+  [docs/caddy/Caddyfile.coordinator.example](docs/caddy/Caddyfile.coordinator.example),
+  [docs/systemd/metronome-coordinator.service.example](docs/systemd/metronome-coordinator.service.example),
+  the two-runner walkthrough, repeatable enrollment for additional runners,
+  cutover/upgrade order, credential rotation/retirement, and uncertain-grant
+  reconciliation.
 
 ## Configuration
 
@@ -1213,6 +1241,7 @@ These paths are ignored by Git; tests do not compile executables into `tests/`.
 | [`test_cluster_http.nim`](tests/test_cluster_http.nim) | Primary placement publication, stale/active conflicts, operator triggers, pending stop, secondary read-only enforcement, inventory/detail status, audit hygiene, and export/import guards |
 | [`test_coordinator.nim`](tests/test_coordinator.nim) | Optional coordinator target (`nimble testCoordinator`): `nim-confutils` + TOML config precedence/validation and MummyNG/Sarcophagus loopback JSON routes |
 | [`test_coordinator_https.nim`](tests/test_coordinator_https.nim) | Optional coordinator target (`nimble testCoordinator`): real Caddy TLS proxy with test CA, capability boundaries, drain/rotate/retire, invalid CA/hostname, redirect, oversize, and stall checks |
+| [`test_cluster_integration.nim`](tests/test_cluster_integration.nim) | Optional multi-runner integration harness (`nimble testCluster` / `nimble testCoordinator`): 2/3/4-runner topologies behind Caddy TLS, exact launch counting, 4-way concurrent claim race, retirement/reassignment, partitions, crash/restart recovery, forged/stale reports, and legacy v7 DB upgrade |
 | [`test_workflow.nim`](tests/test_workflow.nim) | Pure DAG/JSON validation, v5 migration rollback, atomic graphs, run snapshots, references, cascades and retention |
 | [`test_workflow_browser.mjs`](tests/test_workflow_browser.mjs) | HTML/SVG canvas coordinates, trusted pointer capture, cancelled gestures, bound edges, history, save/reload and live output/replay |
 | [`test_workflow_runtime.nim`](tests/test_workflow_runtime.nim) | Async DAG branches/joins, shared admission, context/secrets, cancellation, schedules, hooks, restart and atomic replay |

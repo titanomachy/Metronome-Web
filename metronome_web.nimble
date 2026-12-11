@@ -53,9 +53,13 @@ proc runTests(coverage = false) =
 task test, "Run domain, host metrics, persistence, runtime, UI, DSL, security, config, and HTTP tests":
   runTests()
 
-task testCoordinator, "Run coordinator configuration, loopback, and Caddy HTTPS tests":
+task testCoordinator, "Run coordinator configuration, loopback, Caddy HTTPS, and multi-runner integration tests":
   exec "nimble --features:coordinator c -r --out:build/tests/test_coordinator tests/test_coordinator.nim"
   exec "nimble --features:coordinator c -r --out:build/tests/test_coordinator_https tests/test_coordinator_https.nim"
+  exec "nimble --features:coordinator c -r --out:build/tests/test_cluster_integration tests/test_cluster_integration.nim"
+
+task testCluster, "Run deterministic 2/3/4-runner integration tests behind Caddy TLS":
+  exec "nimble --features:coordinator c -r --out:build/tests/test_cluster_integration tests/test_cluster_integration.nim"
 
 task testCoverage, "Run the Nim tests with GCC coverage instrumentation":
   if dirExists("build/coverage/nimcache"):

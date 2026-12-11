@@ -30,3 +30,23 @@ file = ""
 # METRONOME_SECRET_KEY (64 hex characters) overrides this file.
 [secrets]
 key_file = ""
+
+# Optional multi-site cluster participation (disabled by default).
+# Keep token files mode 0600 owned by the service account (or supply via
+# METRONOME_CLUSTER_RUNNER_TOKEN / METRONOME_CLUSTER_PUBLISH_TOKEN env vars).
+# Plaintext tokens are never written back by the web /config editor.
+[cluster]
+enabled = false
+cluster_id = ""
+# role must be "primary" (can publish/control shared jobs) or "secondary" (read-only shared catalog).
+role = "secondary"
+runner_id = ""
+coordinator_url = ""
+# Optional custom PEM CA bundle for private CAs; leave empty to use system trust store.
+ca_file = ""
+runner_token_file = ""
+# publish_token_file is only required on the primary runner.
+publish_token_file = ""
+poll_interval_ms = 2000
+max_backoff_ms = 30000
+dispatch_window_seconds = 30

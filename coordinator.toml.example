@@ -1,0 +1,31 @@
+# Metronome multi-site coordinator configuration (TOML)
+#
+# Copy to `/etc/metronome-coordinator/coordinator.toml` (owned by root:metronome-coord,
+# mode 0640) and start `metronome_coordinator --config-file=/etc/metronome-coordinator/coordinator.toml`.
+#
+# Precedence (highest to lowest):
+#   CLI flags > METRONOME_COORDINATOR_* environment variables > this TOML file > defaults
+
+# Bind on loopback only; terminate TLS in Caddy in front of this listener.
+listen-host = "127.0.0.1"
+listen-port = 8090
+
+# Immutable cluster identity bound to this SQLite database on first initialization.
+cluster-id = "prod-eu"
+
+# Store on local durable disk (SSD/NVMe/ext4/xfs). Never place SQLite WAL files
+# on NFS, SMB, or network-mounted filesystems.
+database-path = "/var/lib/metronome-coordinator/coordinator.db"
+
+# MummyNG HTTP worker threads (1..64). Each thread owns its own SQLite connection.
+worker-threads = 4
+
+# Documented IANA timezone for shared cron and OnCalendar timer evaluation.
+# One-shot schedules keep their explicit IANA timezone.
+timezone = "UTC"
+
+# Bounded dispatch window in seconds (1..3600). Occurrences expire if unclaimed.
+dispatch-window-seconds = 30
+
+# Background schedule evaluation interval in milliseconds (0 disables ticks).
+tick-interval-ms = 1000

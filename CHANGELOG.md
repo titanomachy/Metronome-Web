@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+### Multi-Site Category 10 — Deployment, cutover and multi-runner verification
+
+- Add `--issue-capability=enroll|publish|reconcile` CLI bootstrap flag to
+  `metronome_coordinator` (`src/coordinator_config.nim`, `src/coordinator.nim`)
+  for minting initial digest-only capability credentials cleanly.
+- Add deployment templates `coordinator.toml.example`,
+  `docs/caddy/Caddyfile.coordinator.example`, and
+  `docs/systemd/metronome-coordinator.service.example`, and document opt-in
+  `[cluster]` settings in `metronome.cfg.example`.
+- Expand `docs/DEPLOYMENT.md` and `README.md` with co-located and independent
+  coordinator topologies, local durable SQLite storage, TLS trust and
+  outbound-only secondary egress, a 2-runner walkthrough (primary website check,
+  named secondary internal-service probe, any-runner health check), repeatable
+  enrollment for 3rd/4th runners, cutover/drain steps, mixed-version upgrade
+  order, credential rotation/retirement, authority restore after fencing,
+  process-group supervision requirements, and shutdown/cgroup cleanup before
+  clearing uncertain grants.
+- Add deterministic 2/3/4-runner integration harness
+  `tests/test_cluster_integration.nim` (registered under `nimble testCluster`
+  and `nimble testCoordinator`) exercising separate runner SQLite files behind
+  real Caddy TLS with exact command launch counting, 4-runner simultaneous
+  claim race, live enrollment, retirement/reassignment, partitions, crash and
+  restart boundaries, forged/stale reports, and legacy v7 standalone DB upgrade.
+
 ### Multi-Site Category 09 — Operator controls and status
 
 - Add accessible placement (`local`, `primary_only`, `named_runner`, `any_runner`),

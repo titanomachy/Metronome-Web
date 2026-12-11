@@ -1,0 +1,26 @@
+# Dedicated TLS reverse proxy for the Metronome multi-site coordinator.
+# Point DNS for coordinator.example.com to the coordinator host and allow ports 80/443.
+# Runners connect outbound over HTTPS; secondaries require no inbound firewall ports.
+coordinator.example.com {
+	reverse_proxy 127.0.0.1:8090 {
+		header_up Host {http.request.hostport}
+		header_up X-Forwarded-Proto {scheme}
+	}
+}
+
+# Co-located layout (coordinator running on the same host as the primary runner):
+# Combine this block with docs/caddy/Caddyfile.example so the dashboard and
+# coordinator stay on distinct hostnames and loopback ports:
+#
+# scheduler.example.com {
+# 	reverse_proxy 127.0.0.1:8080 {
+# 		header_up Host {http.request.hostport}
+# 		header_up X-Forwarded-Proto {scheme}
+# 	}
+# }
+# coordinator.example.com {
+# 	reverse_proxy 127.0.0.1:8090 {
+# 		header_up Host {http.request.hostport}
+# 		header_up X-Forwarded-Proto {scheme}
+# 	}
+# }

@@ -68,6 +68,12 @@ type
       name: "tick-interval-ms"
     .}: int
 
+    issueCapability* {.
+      desc: "Initialize/open coordinator DB, issue one capability token (enroll, publish, or reconcile), print it once, and exit"
+      defaultValue: ""
+      name: "issue-capability"
+    .}: string
+
 proc validateCoordinatorConfig*(config: CoordinatorConfig) =
   let host = config.listenHost.strip()
   if host.len == 0 or '\0' in host or host.find(Whitespace) >= 0:
@@ -92,6 +98,10 @@ proc validateCoordinatorConfig*(config: CoordinatorConfig) =
       " and " & $MaxDispatchWindowSeconds & ".")
   if config.tickIntervalMs notin 0..60_000:
     raise newException(ValueError, "Coordinator tick-interval-ms must be between 0 and 60000.")
+  let capMode = config.issueCapability.strip().toLowerAscii
+  if capMode.len > 0 and capMode notin ["enroll", "publish", "reconcile"]:
+    raise newException(ValueError,
+      "Coordinator issue-capability must be one of: enroll, publish, reconcile.")
 
 proc loadCoordinatorConfig*(cmdLine: seq[string] = commandLineParams();
     quitOnFailure = false): CoordinatorConfig =
