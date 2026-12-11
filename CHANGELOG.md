@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### Multi-Site Category 02 — Durable coordinator storage and catalog
+
+- Add versioned `nim_sqlite` coordinator storage in `src/coordinator_store.nim`
+  (`CoordinatorSchemaVersion = 1`) with `PRAGMA synchronous = FULL`, WAL mode,
+  foreign keys, explicit initialization (`initCoordinatorStore`), strict open
+  checks (`openCoordinatorStore`), unique runner IDs, and a database-enforced
+  single active primary partial unique index.
+- Implement bounded, transactionally consistent catalog snapshots with revision
+  ETags, compare-and-swap shared job upserts/lifecycle/delete mutations,
+  immutable ID preservation across renames, and idempotent edit request-ID
+  reconciliation with SHA-256 payload verification.
+- Add `tests/test_coordinator_store.nim` (registered in `nimble test`) covering
+  initialization, identity/schema mismatches, single-primary/unique constraints,
+  stale CAS writes, duplicate edit requests, rollback, and restart durability.
+
 ### Multi-Site Category 01 — Cluster types and Nim build
 
 - Add pure cluster domain types, strict version/enum/identity parsers, placement

@@ -1204,6 +1204,7 @@ These paths are ignored by Git; tests do not compile executables into `tests/`.
 | Suite | Coverage |
 | --- | --- |
 | [`test_cluster_models.nim`](tests/test_cluster_models.nim) | Pure cluster placement, 1–4 runner roster/eligibility, claim/settlement/fencing policies, strict version/enum parsing, and structural vs. local definition checks |
+| [`test_coordinator_store.nim`](tests/test_coordinator_store.nim) | Coordinator SQLite v1 migrations, identity/schema validation, single-primary constraints, CAS catalog writes, idempotent edit requests, rollback, and restart |
 | [`test_coordinator.nim`](tests/test_coordinator.nim) | Optional coordinator target (`nimble testCoordinator`): `nim-confutils` + TOML config precedence/validation and MummyNG/Sarcophagus loopback JSON routes |
 | [`test_workflow.nim`](tests/test_workflow.nim) | Pure DAG/JSON validation, v5 migration rollback, atomic graphs, run snapshots, references, cascades and retention |
 | [`test_workflow_browser.mjs`](tests/test_workflow_browser.mjs) | HTML/SVG canvas coordinates, trusted pointer capture, cancelled gestures, bound edges, history, save/reload and live output/replay |
