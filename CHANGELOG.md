@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Multi-Site Category 04 — Exclusive grants and recovery
+
+- Upgrade coordinator storage to `CoordinatorSchemaVersion = 3` adding `grants`
+  with a database-enforced one-active-grant partial unique index
+  (`idx_grants_one_active_per_job` covering `active` and `uncertain` states),
+  `fenced_sessions`, and `reconciliation_audit`.
+- Enforce active/uncertain grant checks in `upsertSharedJob` (command, schedule,
+  or placement edits), `setSharedJobState` (`stopped`), and `deleteSharedJob`
+  while allowing `paused` to suppress future grants as active work settles.
+- Add `src/coordinator_grants.nim` implementing atomic grant claims with
+  lost-reply idempotent replay within the start window, idempotent settlement,
+  uncertain-state promotion, session fencing, durable per-grant stop directives,
+  and audited reconciliation that keeps occurrences terminal.
+- Add `tests/test_coordinator_grants.nim` (registered in `nimble test`)
+  including a 4-runner multi-threaded concurrent claim race against SQLite WAL.
+
 ### Multi-Site Category 03 — Shared schedule and occurrence storage
 
 - Upgrade coordinator storage to `CoordinatorSchemaVersion = 2` with

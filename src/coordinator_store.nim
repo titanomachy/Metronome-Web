@@ -7,7 +7,7 @@ import nim_sqlite
 import cluster_models, models, organization, schedule
 
 const
-  CoordinatorSchemaVersion* = 2
+  CoordinatorSchemaVersion* = 3
   MaxSharedJobs* = 1000
   MaxCatalogRunners* = 128
   MaxSharedJobDescriptionLen* = 2048
@@ -244,6 +244,62 @@ proc applyCoordinatorV2(db: DbConn) =
     )
   """)
 
+proc applyCoordinatorV3(db: DbConn) =
+  db.exec("""
+    CREATE TABLE IF NOT EXISTS grants (
+      id TEXT PRIMARY KEY,
+      occurrence_id TEXT NOT NULL UNIQUE REFERENCES occurrences(id),
+      cluster_id TEXT NOT NULL,
+      job_id TEXT NOT NULL,
+      job_revision INTEGER NOT NULL CHECK (job_revision >= 1),
+      runner_id TEXT NOT NULL REFERENCES runners(id),
+      boot_session_id TEXT NOT NULL,
+      request_id TEXT NOT NULL,
+      state TEXT NOT NULL CHECK (state IN ('active', 'settled', 'uncertain', 'reconciled')),
+      issued_at_utc TEXT NOT NULL,
+      start_deadline_utc TEXT NOT NULL,
+      stop_requested_at_utc TEXT NOT NULL DEFAULT '',
+      terminal_status TEXT NOT NULL DEFAULT '',
+      exit_code INTEGER,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      duration_ms INTEGER NOT NULL DEFAULT 0,
+      settled_at_utc TEXT NOT NULL DEFAULT '',
+      updated_at TEXT NOT NULL
+    )
+  """)
+  db.exec("""
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_grants_one_active_per_job
+    ON grants(job_id)
+    WHERE state IN ('active', 'uncertain')
+  """)
+  db.exec("""
+    CREATE INDEX IF NOT EXISTS idx_grants_runner_state
+    ON grants(runner_id, state)
+  """)
+  db.exec("""
+    CREATE TABLE IF NOT EXISTS fenced_sessions (
+      runner_id TEXT NOT NULL,
+      boot_session_id TEXT NOT NULL,
+      fenced_by TEXT NOT NULL,
+      reason TEXT NOT NULL,
+      fenced_at_utc TEXT NOT NULL,
+      PRIMARY KEY (runner_id, boot_session_id)
+    )
+  """)
+  db.exec("""
+    CREATE TABLE IF NOT EXISTS reconciliation_audit (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      grant_id TEXT NOT NULL,
+      occurrence_id TEXT NOT NULL,
+      job_id TEXT NOT NULL,
+      runner_id TEXT NOT NULL,
+      boot_session_id TEXT NOT NULL,
+      actor TEXT NOT NULL,
+      reason TEXT NOT NULL,
+      reconciled_at_utc TEXT NOT NULL
+    )
+  """)
+
 proc migrateCoordinatorSchema(db: DbConn; appliedAt: string) =
   db.exec("""
     CREATE TABLE IF NOT EXISTS coordinator_schema_migrations (
@@ -269,6 +325,12 @@ proc migrateCoordinatorSchema(db: DbConn; appliedAt: string) =
       INSERT INTO coordinator_schema_migrations(version, name, applied_at)
       VALUES (2, ?, ?)
     """, "Shared scheduler cursors, occurrences, and manual triggers", appliedAt)
+  if version < 3:
+    applyCoordinatorV3(db)
+    db.exec("""
+      INSERT INTO coordinator_schema_migrations(version, name, applied_at)
+      VALUES (3, ?, ?)
+    """, "Exclusive grants, session fencing, and reconciliation audit", appliedAt)
 
 proc readIdentityRow(db: DbConn): Option[CoordinatorIdentity] =
   let rowOpt = db.one("""
@@ -692,12 +754,18 @@ proc registerRunner*(store: CoordinatorStore; runner: AuthenticatedRunner;
           "Runner identity, name, or primary role conflict: " & exc.msg)
       raise
 
-proc supersedePendingOccurrencesTx(db: DbConn; jobId, stamp: string) =
+proc supersedePendingOccurrencesTx*(db: DbConn; jobId, stamp: string) =
   db.exec("""
     UPDATE occurrences
     SET state = 'superseded', updated_at = ?
     WHERE job_id = ? AND state = 'pending'
   """, stamp, jobId)
+
+proc hasActiveOrUncertainGrantTx*(db: DbConn; jobId: string): bool =
+  db.value("""
+    SELECT COUNT(*) FROM grants
+    WHERE job_id = ? AND state IN ('active', 'uncertain')
+  """, jobId).get.fromDb(int) > 0
 
 proc upsertSharedJob*(store: CoordinatorStore; definition: SharedJobDefinition;
     expectedCatalogRevision: CatalogRevision; requestId: string;
@@ -729,11 +797,26 @@ proc upsertSharedJob*(store: CoordinatorStore; definition: SharedJobDefinition;
         let envJson = encodeEnvJson(org.environment)
         let secretsJson = encodeSecretRefsJson(org.secretRefs)
         let existingRow = store.db.one("""
-          SELECT job_revision FROM shared_jobs WHERE id = ?
+          SELECT job_revision, kind, expression, interval_seconds, execution_command,
+                 working_directory, placement_mode, target_runner_id, run_on_online
+          FROM shared_jobs WHERE id = ?
         """, job.id)
         var newJobRev: JobRevision
         if existingRow.isSome:
-          newJobRev = JobRevision(existingRow.get[0].fromDb(int64) + 1)
+          let row = existingRow.get
+          let executionSpecChanged =
+            row[1].fromDb(string) != $job.kind or
+            row[2].fromDb(string) != job.expression or
+            row[3].fromDb(int) != job.intervalSeconds or
+            row[4].fromDb(string) != job.executionCommand or
+            row[5].fromDb(string) != job.workingDirectory or
+            row[6].fromDb(string) != $placement.mode or
+            row[7].fromDb(string) != placement.targetRunnerId or
+            (row[8].fromDb(int) != 0) != placement.runOnOnline
+          if executionSpecChanged and hasActiveOrUncertainGrantTx(store.db, job.id):
+            raise newException(CoordinatorBusyError,
+              "Job '" & job.id & "' has an active or uncertain grant; settle it before changing command, schedule, or placement")
+          newJobRev = JobRevision(row[0].fromDb(int64) + 1)
           store.db.exec("""
             UPDATE shared_jobs
             SET name = ?, job_revision = ?, kind = ?, expression = ?, interval_seconds = ?,
@@ -829,6 +912,9 @@ proc setSharedJobState*(store: CoordinatorStore; jobId: string; newState: JobSta
       if currentState == jsStopped and newState in {jsPaused, jsRunning}:
         raise newException(CoordinatorConflictError,
           "Stopped job '" & jobId & "' cannot transition directly to " & $newState)
+      if newState == jsStopped and hasActiveOrUncertainGrantTx(store.db, jobId):
+        raise newException(CoordinatorBusyError,
+          "Job '" & jobId & "' has an active or uncertain grant; request stop and wait for settlement before marking stopped")
       let nextJobRev = JobRevision(currentJobRev + 1)
       store.db.exec("""
         UPDATE shared_jobs SET state = ?, job_revision = ?, updated_at = ?
@@ -865,6 +951,9 @@ proc deleteSharedJob*(store: CoordinatorStore; jobId: string;
       let rowOpt = store.db.one("SELECT job_revision FROM shared_jobs WHERE id = ?", jobId)
       if rowOpt.isNone:
         raise newException(CoordinatorNotFoundError, "Unknown shared job: " & jobId)
+      if hasActiveOrUncertainGrantTx(store.db, jobId):
+        raise newException(CoordinatorBusyError,
+          "Job '" & jobId & "' has an active or uncertain grant and cannot be deleted until settled or reconciled")
       let finalJobRev = JobRevision(rowOpt.get[0].fromDb(int64))
       store.db.exec("DELETE FROM shared_jobs WHERE id = ?", jobId)
       supersedePendingOccurrencesTx(store.db, jobId, stamp)
@@ -1110,9 +1199,15 @@ proc pruneOccurrencesAndRequests*(store: CoordinatorStore; retentionCutoffUtc: s
     let effectiveWatermark = if retentionCutoffUtc <= nowStamp: retentionCutoffUtc else: nowStamp
     store.db.transaction(TransactionMode.immediate):
       store.db.exec("""
+        DELETE FROM grants
+        WHERE state IN ('settled', 'reconciled')
+          AND updated_at <= ?
+      """, retentionCutoffUtc)
+      store.db.exec("""
         DELETE FROM occurrences
         WHERE state NOT IN ('pending', 'granted', 'uncertain')
           AND updated_at <= ?
+          AND NOT EXISTS (SELECT 1 FROM grants g WHERE g.occurrence_id = occurrences.id)
       """, retentionCutoffUtc)
       result.prunedOccurrences = int(store.db.changes)
       store.db.exec("""
