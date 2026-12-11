@@ -36,7 +36,7 @@ task buildCoordinator, "Build the multi-site coordinator binary under build/":
 
 proc runTests(coverage = false) =
   for suite in ["test_cluster_models", "test_coordinator_store", "test_coordinator_scheduler",
-      "test_coordinator_grants", "test_cluster_projection", "test_workflow", "test_workflow_runtime", "test_secrets",
+      "test_coordinator_grants", "test_cluster_projection", "test_cluster_execution", "test_workflow", "test_workflow_runtime", "test_secrets",
       "test_organization", "test_notifications", "test_system_metrics",
       "test_database", "test_runtime", "test_ui", "test_dsl", "test_security",
       "test_config", "test_http"]:

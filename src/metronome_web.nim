@@ -6,7 +6,7 @@ import prologue/middlewares/staticfile
 import karax/vdom
 import posix
 
-import access, api, config, database, exchange, models, notifications, organization, playground, runtime, security, secrets, system_metrics, ui
+import access, api, cluster_runner, config, database, exchange, models, notifications, organization, playground, runtime, security, secrets, system_metrics, ui
 import workflow_models, workflow_runtime
 
 export config.configuredPort, config.AppConfig, config.loadAppConfig, config.envAppConfig
@@ -1275,10 +1275,12 @@ proc main() {.async.} =
   try:
     initRuntime()
     initWorkflowRuntime()
+    initClusterRunner(cfg)
     initSystemMetrics()
     await (app.runAsync() or waitForTermination(signalPipe[0]))
   finally:
     stopSystemMetrics()
+    await stopClusterRunner(cfg)
     await stopRuntime()
     closeDatabase()
 

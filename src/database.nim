@@ -7,7 +7,8 @@
 import std/[json, math, monotimes, options, os, sequtils, sets, strutils, sysrand, times]
 import nim_sqlite
 
-import cluster_models, coordinator_codec, coordinator_store, models, organization, workflow_models
+import cluster_models, coordinator_codec, coordinator_grants, coordinator_store,
+  models, organization, workflow_models
 
 type
   JobConflictError* = object of ValueError
@@ -30,7 +31,7 @@ type
     collisions*: seq[string]
 
 const
-  CurrentSchemaVersion* = 8
+  CurrentSchemaVersion* = 9
   DefaultDbPath = "metronome.db"
   HistoryRetentionDays* = 7 ## Maximum age of completed runs and log entries.
   MaxHistoryRows* = 10_000 ## Maximum retained rows in each history table.
@@ -74,6 +75,7 @@ proc databaseConnection(): DbConn =
   try:
     db.exec("PRAGMA foreign_keys = ON")
     db.exec("PRAGMA journal_mode = WAL")
+    db.exec("PRAGMA synchronous = FULL")
   except:
     db.close()
     raise
@@ -634,6 +636,41 @@ proc migrateSchema(db: DbConn) =
     """)
     db.exec("INSERT INTO schema_migrations(version, name, applied_at) VALUES (8, ?, ?)",
       "Cluster managed job projections and sync state", timestamp())
+  if version < 9:
+    db.exec("""
+      CREATE TABLE IF NOT EXISTS cluster_grant_consumptions (
+        grant_id TEXT PRIMARY KEY,
+        occurrence_id TEXT NOT NULL UNIQUE,
+        job_id TEXT NOT NULL,
+        runner_id TEXT NOT NULL,
+        boot_session_id TEXT NOT NULL,
+        state TEXT NOT NULL CHECK (state IN ('consumed', 'disabled', 'settled', 'uncertain')),
+        consumed_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )
+    """)
+    db.exec("""
+      CREATE TABLE IF NOT EXISTS cluster_report_outbox (
+        grant_id TEXT PRIMARY KEY,
+        occurrence_id TEXT NOT NULL,
+        job_id TEXT NOT NULL,
+        runner_id TEXT NOT NULL,
+        boot_session_id TEXT NOT NULL,
+        outcome TEXT NOT NULL,
+        exit_code INTEGER,
+        attempts INTEGER NOT NULL DEFAULT 1,
+        duration_ms INTEGER NOT NULL DEFAULT 0,
+        delivered INTEGER NOT NULL DEFAULT 0 CHECK (delivered IN (0, 1)),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )
+    """)
+    db.exec("""
+      CREATE INDEX IF NOT EXISTS idx_cluster_report_outbox_pending
+      ON cluster_report_outbox(delivered, created_at)
+    """)
+    db.exec("INSERT INTO schema_migrations(version, name, applied_at) VALUES (9, ?, ?)",
+      "Durable cluster grant consumption and terminal report outbox", timestamp())
 
 proc seedDemoData(db: DbConn) =
   let current = timestamp()
@@ -2075,3 +2112,145 @@ proc localJobPrerequisiteErrors*(job: Job; activeClusterId = "";
     for reference in org.secretRefs:
       if getEncryptedSecret(reference.secretName).isNone:
         result.add("Missing local secret: " & reference.secretName)
+
+proc consumeGrantForLaunch*(grant: Grant; consumedAt = timestamp()): bool {.gcsafe.} =
+  ## Durably record grant consumption once before spawning a child process.
+  ## Returns false if this grant or occurrence was already consumed/disabled so
+  ## duplicate grant replies can never trigger a second launch.
+  {.cast(gcsafe).}:
+    let db = databaseConnection()
+    db.transaction(TransactionMode.immediate):
+      let exists = db.value("""
+        SELECT COUNT(*) FROM cluster_grant_consumptions
+        WHERE grant_id = ? OR occurrence_id = ?
+      """, grant.id, grant.occurrenceId).get.fromDb(int) > 0
+      if exists:
+        return false
+      db.exec("""
+        INSERT INTO cluster_grant_consumptions(
+          grant_id, occurrence_id, job_id, runner_id, boot_session_id,
+          state, consumed_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, 'consumed', ?, ?)
+      """, grant.id, grant.occurrenceId, grant.jobId, grant.runnerId,
+        grant.bootSessionId, consumedAt, consumedAt)
+      result = true
+
+proc disableGrantBeforeLaunch*(grant: Grant; atTime = timestamp()): bool {.gcsafe.} =
+  ## Permanently disable launch for a grant that has never spawned and persist
+  ## a durable `skipped` terminal report to the outbox in the same transaction.
+  {.cast(gcsafe).}:
+    let db = databaseConnection()
+    db.transaction(TransactionMode.immediate):
+      let existing = db.one("""
+        SELECT state FROM cluster_grant_consumptions
+        WHERE grant_id = ? OR occurrence_id = ?
+      """, grant.id, grant.occurrenceId)
+      if existing.isSome:
+        return false
+      db.exec("""
+        INSERT INTO cluster_grant_consumptions(
+          grant_id, occurrence_id, job_id, runner_id, boot_session_id,
+          state, consumed_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, 'disabled', ?, ?)
+      """, grant.id, grant.occurrenceId, grant.jobId, grant.runnerId,
+        grant.bootSessionId, atTime, atTime)
+      db.exec("""
+        INSERT INTO cluster_report_outbox(
+          grant_id, occurrence_id, job_id, runner_id, boot_session_id,
+          outcome, exit_code, attempts, duration_ms, delivered, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, 'skipped', NULL, 0, 0, 0, ?, ?)
+      """, grant.id, grant.occurrenceId, grant.jobId, grant.runnerId,
+        grant.bootSessionId, atTime, atTime)
+      result = true
+
+proc persistGrantCompletionAndOutbox*(run: Run; grant: Grant;
+    outcome: OccurrenceState; attempts, durationMs: int;
+    atTime = timestamp()) {.gcsafe.} =
+  ## Atomically persist the final local run summary (when the job exists) and
+  ## the minimal durable terminal report outbox record, marking consumption settled.
+  {.cast(gcsafe).}:
+    let db = databaseConnection()
+    db.transaction(TransactionMode.immediate):
+      if run.jobId.len > 0 and db.value("SELECT 1 FROM jobs WHERE id = ?", run.jobId).isSome:
+        let completed = if run.completedAt.len > 0: run.completedAt else: atTime
+        let started = if run.startedAt.len > 0: run.startedAt else: completed
+        db.exec("""
+          INSERT INTO runs(
+            job_id, started_at, completed_at, status, duration_ms, message,
+            exit_code, attempt, stdout, stderr
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, run.jobId, started, completed, run.status, run.durationMs, run.message,
+          run.exitCode, max(1, run.attempt), run.stdout, run.stderr)
+        pruneRuns(db, "now")
+        pruneRunRollups(db, "now")
+      db.exec("""
+        UPDATE cluster_grant_consumptions
+        SET state = 'settled', updated_at = ?
+        WHERE grant_id = ?
+      """, atTime, grant.id)
+      db.exec("""
+        INSERT INTO cluster_report_outbox(
+          grant_id, occurrence_id, job_id, runner_id, boot_session_id,
+          outcome, exit_code, attempts, duration_ms, delivered, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+        ON CONFLICT(grant_id) DO NOTHING
+      """, grant.id, grant.occurrenceId, grant.jobId, grant.runnerId,
+        grant.bootSessionId, $outcome, run.exitCode, max(0, attempts),
+        max(0, durationMs), atTime, atTime)
+
+proc recoverGrantsAfterRestart*(currentBootSessionId: string;
+    atTime = timestamp()): tuple[markedUncertain, pendingReports: int] {.gcsafe.} =
+  ## On startup: never resume old grants. Mark any unconfirmed prior-session
+  ## consumed grants as `uncertain` and count undelivered outbox reports ready
+  ## for idempotent post-reboot upload with their original grant/boot IDs.
+  {.cast(gcsafe).}:
+    let db = databaseConnection()
+    db.transaction(TransactionMode.immediate):
+      db.exec("""
+        UPDATE cluster_grant_consumptions
+        SET state = 'uncertain', updated_at = ?
+        WHERE state = 'consumed' AND boot_session_id != ?
+      """, atTime, currentBootSessionId)
+      result.markedUncertain = int(db.changes())
+      result.pendingReports = db.value("""
+        SELECT COUNT(*) FROM cluster_report_outbox WHERE delivered = 0
+      """).get.fromDb(int)
+
+proc pendingOutboxReports*(limit = 64): seq[GrantSettlementReport] {.gcsafe.} =
+  {.cast(gcsafe).}:
+    let db = databaseConnection()
+    let bounded = clamp(limit, 1, 256)
+    for row in db.iterate("""
+      SELECT grant_id, runner_id, boot_session_id, outcome, exit_code, attempts, duration_ms
+      FROM cluster_report_outbox
+      WHERE delivered = 0
+      ORDER BY created_at ASC, grant_id ASC
+      LIMIT ?
+    """, bounded):
+      let outcomeRes = parseOccurrenceState(row[3].fromDb(string))
+      if outcomeRes.ok:
+        result.add(GrantSettlementReport(
+          grantId: row[0].fromDb(string),
+          runnerId: row[1].fromDb(string),
+          bootSessionId: row[2].fromDb(string),
+          outcome: outcomeRes.value,
+          exitCode: row[4].fromDb(Option[int]),
+          attempts: row[5].fromDb(int),
+          durationMs: row[6].fromDb(int)
+        ))
+
+proc markOutboxReportDelivered*(grantId: string; atTime = timestamp()) {.gcsafe.} =
+  {.cast(gcsafe).}:
+    let db = databaseConnection()
+    db.exec("""
+      UPDATE cluster_report_outbox
+      SET delivered = 1, updated_at = ?
+      WHERE grant_id = ?
+    """, atTime, grantId)
+
+proc grantConsumptionState*(grantId: string): Option[string] {.gcsafe.} =
+  {.cast(gcsafe).}:
+    let row = databaseConnection().one(
+      "SELECT state FROM cluster_grant_consumptions WHERE grant_id = ?", grantId
+    )
+    if row.isSome: some(row.get[0].fromDb(string)) else: none(string)

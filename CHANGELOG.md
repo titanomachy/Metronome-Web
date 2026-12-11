@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+### Multi-Site Category 07 — Granted execution and completion reporting
+
+- Upgrade runner SQLite schema to v9 (`CurrentSchemaVersion = 9`, `PRAGMA
+  synchronous = FULL`) adding `cluster_grant_consumptions` and
+  `cluster_report_outbox` with transactional consumption-before-spawn,
+  pre-launch disable (`osSkipped`), atomic run + outbox persistence, and
+  post-restart recovery (`recoverGrantsAfterRestart`) that marks unconfirmed
+  prior-boot grants uncertain without replaying them.
+- Add typed grant execution entry point (`executeGrantedJob`, `reserveGrantSlot`,
+  `cancelGrantedExecution`) in `src/runtime.nim` reusing the existing slot pool,
+  POSIX process-group supervisor, timeout/cancellation, secret redaction, and
+  retry chain while reaping before reporting completion.
+- Add `src/cluster_runner.nim` integrating pending-work polling, pre-claim
+  throttle/jitter delays, local slot reservation, durable stop directives,
+  outbox flushing outside SQLite transactions, and graceful shutdown in
+  `src/metronome_web.nim`.
+- Add `tests/test_cluster_execution.nim` (registered in `nimble test`).
+
 ### Multi-Site Category 06 — Local projection and execution guards
 
 - Add forward-only runner SQLite migration v8 (`CurrentSchemaVersion = 8`) in

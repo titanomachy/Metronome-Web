@@ -7,6 +7,7 @@ import std/[asyncdispatch, monotimes, options, random, sequtils,
 import metronome
 
 import commands, config, database, models, notifications, schedule, secrets
+import cluster_models
 
 export commands.MaxCapturedOutput
 export schedule.OneShotDateTimeFormat, schedule.DefaultOneShotTimezone,
@@ -26,10 +27,27 @@ type
 
   CommandExecution = ref object
     jobId: string
+    grantId: string
     source: ExecutionSource
     reserved: bool
     control: CommandControl
     deleted: bool
+
+  GrantedExecutionRequest* = object
+    job*: Job
+    grant*: Grant
+    trigger*: OccurrenceTrigger
+    claimStartedAt*: MonoTime
+    startWindowSeconds*: int = 30
+    reservedControl*: CommandControl
+
+  GrantedExecutionResult* = object
+    spawned*: bool
+    duplicate*: bool
+    outcome*: OccurrenceState
+    exitCode*: Option[int]
+    attempts*: int
+    durationMs*: int
 
   LiveBeater = object
     beater: Beater
@@ -84,6 +102,54 @@ proc cancelCommands(jobId: string) =
   for execution in executions:
     if execution.jobId == jobId:
       execution.control.cancelled = true
+
+proc hasFreeExecutionSlot*(jobId: string): bool {.gcsafe.} =
+  {.cast(gcsafe).}:
+    if runtimeStopping:
+      return false
+    let cfg = activeAppConfig()
+    if occupiedSlots() >= cfg.maxConcurrentCommands:
+      return false
+    if jobId.len > 0 and executions.anyIt(it.jobId == jobId and not it.control.cancelled):
+      return false
+    true
+
+proc reserveGrantSlot*(jobId: string): Option[CommandControl] {.gcsafe.} =
+  ## Synchronously reserve a local execution slot before claiming a grant from
+  ## the coordinator so granted work never waits in a launch queue.
+  {.cast(gcsafe).}:
+    if not hasFreeExecutionSlot(jobId):
+      return none(CommandControl)
+    let control = CommandControl()
+    executions.add(CommandExecution(
+      jobId: jobId,
+      source: esScheduled,
+      reserved: true,
+      control: control
+    ))
+    some(control)
+
+proc releaseGrantSlot*(control: CommandControl) {.gcsafe.} =
+  {.cast(gcsafe).}:
+    if control == nil:
+      return
+    executions.keepItIf(it.control != control)
+    reserveAvailableSlots()
+
+proc cancelGrantedExecution*(grantId: string): bool {.gcsafe.} =
+  {.cast(gcsafe).}:
+    for execution in executions:
+      if execution.grantId == grantId:
+        execution.control.cancelled = true
+        return true
+    false
+
+proc mapRunStatusToOutcome(status: string): OccurrenceState =
+  case status
+  of "success": osCompleted
+  of "timeout": osTimedOut
+  of "cancelled": osCancelled
+  else: osFailed
 
 proc retryWaitMs*(job: Job; failedAttempt: int): int =
   ## Fixed or doubling backoff, capped at one day without integer overflow.
@@ -275,6 +341,101 @@ proc executeWorkflowCommand*(request: WorkflowCommandRequest): Future[tuple[run:
     if execution.control.cancelled:
       result.run.status = "cancelled"
       return
+
+proc executeGrantedJob*(req: GrantedExecutionRequest): Future[GrantedExecutionResult] {.async.} =
+  ## Typed grant execution entry point for cluster-managed jobs.
+  ## Enforces monotonic start-window and maintenance checks before spawn,
+  ## consumes the grant durably once before spawning, supervises retries and
+  ## POSIX process-group reaping, and commits the final run + outbox report
+  ## atomically without performing any coordinator I/O inside SQLite.
+  var execution: CommandExecution = nil
+  if req.reservedControl != nil:
+    for item in executions:
+      if item.control == req.reservedControl:
+        execution = item
+        break
+  if execution == nil:
+    if not hasFreeExecutionSlot(req.job.id):
+      discard disableGrantBeforeLaunch(req.grant)
+      return GrantedExecutionResult(spawned: false, outcome: osSkipped)
+    execution = CommandExecution(
+      jobId: req.job.id,
+      grantId: req.grant.id,
+      source: esScheduled,
+      reserved: true,
+      control: CommandControl()
+    )
+    executions.add(execution)
+  else:
+    execution.grantId = req.grant.id
+
+  defer:
+    executions.keepItIf(it != execution)
+    reserveAvailableSlots()
+
+  let elapsedMs = (getMonoTime() - req.claimStartedAt).inMilliseconds
+  let startWindowExpired = req.startWindowSeconds > 0 and
+    elapsedMs >= int64(req.startWindowSeconds) * 1000
+  let maintenanceSuppressed = req.trigger != otManual and
+    maintenancePolicy(req.job.id).suppressRuns
+  let prereqBlocked = localJobPrerequisiteErrors(
+    req.job, req.grant.clusterId, clusterEnabled = true
+  ).len > 0
+
+  if execution.control.cancelled or runtimeStopping or startWindowExpired or
+      maintenanceSuppressed or prereqBlocked:
+    if disableGrantBeforeLaunch(req.grant):
+      addLog(req.job.id, "info",
+        "Grant '" & req.grant.id & "' skipped before launch (deadline, maintenance, cancellation, or prerequisite).")
+      return GrantedExecutionResult(spawned: false, outcome: osSkipped)
+    return GrantedExecutionResult(spawned: false, duplicate: true, outcome: osSkipped)
+
+  if not consumeGrantForLaunch(req.grant):
+    return GrantedExecutionResult(spawned: false, duplicate: true, outcome: osSkipped)
+
+  let chainStart = getMonoTime()
+  var finalRun = Run(jobId: req.job.id, status: "failed")
+  var finalAttempts = 0
+  for attempt in 1 .. req.job.maxRetries + 1:
+    finalAttempts = attempt
+    let started = timestamp()
+    let startedAt = getMonoTime()
+    let attemptResult = await executeAttempt(req.job, execution.control)
+    var run = attemptResult.run
+    run.startedAt = started
+    run.completedAt = timestamp()
+    run.durationMs = int((getMonoTime() - startedAt).inMilliseconds)
+    run.attempt = attempt
+    finalRun = run
+    let isLast = run.status in ["success", "cancelled"] or
+      execution.control.cancelled or attempt > req.job.maxRetries
+    if not isLast:
+      addRun(run)
+      let delayMs = retryWaitMs(req.job, attempt)
+      addLog(req.job.id, "info", "Grant '" & req.grant.id & "' retrying after " & $delayMs & "ms.")
+      await waitCancellable(execution, delayMs)
+      if execution.control.cancelled:
+        finalRun.status = "cancelled"
+        finalRun.message = "Command cancelled during retry wait"
+        finalRun.exitCode = none(int)
+        finalRun.completedAt = timestamp()
+        break
+    else:
+      break
+
+  let totalDurationMs = int((getMonoTime() - chainStart).inMilliseconds)
+  let outcome = mapRunStatusToOutcome(finalRun.status)
+  persistGrantCompletionAndOutbox(finalRun, req.grant, outcome, finalAttempts, totalDurationMs)
+  addLog(req.job.id, (if outcome == osCompleted: "info" else: "warn"),
+    "Grant '" & req.grant.id & "' settled (" & $outcome & ", attempts=" & $finalAttempts & ").")
+  result = GrantedExecutionResult(
+    spawned: true,
+    duplicate: false,
+    outcome: outcome,
+    exitCode: finalRun.exitCode,
+    attempts: finalAttempts,
+    durationMs: totalDurationMs
+  )
 
 proc executeWithJitter(jobId: string; jitterMs: int; source = esManual): Future[void] {.async.} =
   let job = getJob(jobId)
