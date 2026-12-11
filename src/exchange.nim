@@ -2,7 +2,7 @@
 ## uploaded Nim. JSON is lossless; DSL bundles include canonical JSON metadata
 ## because Metronome has no native workflow/resilience/environment declarations.
 import std/[json, strutils]
-import models, organization, playground, schedule, workflow_models, workflow_runtime
+import cluster_models, models, organization, playground, schedule, workflow_models, workflow_runtime
 
 type DefinitionBundle* = object
   jobs*: seq[ConfiguredJob]
@@ -52,6 +52,16 @@ proc jobToJson*(definition: ConfiguredJob): JsonNode =
     result["hooks"].add %*{"channelId": hook.channelId, "onFailure": hook.onFailure,
       "onTimeout": hook.onTimeout, "onSkip": hook.onSkip, "onRecovery": hook.onRecovery,
       "failureThreshold": hook.failureThreshold}
+  if job.isClusterManaged:
+    result["clusterManaged"] = %true
+    result["clusterId"] = %job.clusterId
+    result["placement"] = %*{
+      "mode": job.placementMode,
+      "targetRunnerId": job.targetRunnerId,
+      "runOnOnline": job.runOnOnline
+    }
+    if job.clusterRetired:
+      result["clusterRetired"] = %true
 
 proc validateDefinitionStructure*(definition: ConfiguredJob) =
   ## Validate job fields, organization syntax, and Metronome schedule without
@@ -80,6 +90,20 @@ proc validateDefinition*(definition: ConfiguredJob) =
 
 proc parseJobDefinition*(node: JsonNode; existing = Job()): ConfiguredJob =
   discard objectField(node, "executionCommand", JString)
+  if node.hasKey("clusterManaged") and boolValue(node, "clusterManaged"):
+    raise newException(ValueError,
+      "Cluster-managed job definitions cannot be imported as local jobs; publish shared jobs through the primary coordinator.")
+  if node.hasKey("placement"):
+    let pNode = objectField(node, "placement", JObject)
+    let modeRaw = stringValue(pNode, "mode", "local")
+    let targetRunner = stringValue(pNode, "targetRunnerId", "")
+    let runOnline = boolValue(pNode, "runOnOnline", false)
+    let placementErr = placementValidationError(modeRaw, targetRunner, runOnline)
+    if placementErr.len > 0:
+      raise newException(ValueError, placementErr)
+    if modeRaw != "local":
+      raise newException(ValueError,
+        "Cluster placement '" & modeRaw & "' cannot be silently converted to an executable local job on import.")
   let id = stringValue(node, "id", existing.id)
   if node.hasKey("id") or id.len > 0:
     let error = jobIdentityError(id)
@@ -163,6 +187,13 @@ proc jobDsl(job: Job): string =
       ", namedTimezone(" & fields[1].escape() & "))"
   result = "  " & result & ", id=" & job.id.escape() & ", async=" & $job.asyncEnabled & "):\n" &
     "    discard execCmdEx(" & job.executionCommand.escape() & ", workingDir=" & job.workingDirectory.escape() & ")\n"
+  if job.isClusterManaged:
+    var tag = "  # cluster-managed: cluster=" & job.clusterId & " placement=" & job.placementMode
+    if job.targetRunnerId.len > 0:
+      tag.add(" target=" & job.targetRunnerId)
+    if job.runOnOnline:
+      tag.add(" run_on_online=true")
+    result = tag & "\n" & result
 
 proc dslBundleBody(bundle: DefinitionBundle): string =
   result = "import metronome, metronome/timers, metronome/timezones, osproc, asyncdispatch, options, times\n"
@@ -195,6 +226,9 @@ proc parseDefinitions*(source, format: string): DefinitionBundle =
         if normalized[endLine + 1..^1] != dslBundleBody(result):
           raise newException(ValueError, "DSL differs from its metadata; use JSON or plain job DSL to edit")
       else:
+        if "# cluster-managed:" in normalized:
+          raise newException(ValueError,
+            "Cluster-managed DSL definitions cannot be imported as local jobs; publish shared jobs through the primary coordinator.")
         for job in parsePlayground(normalized): result.jobs.add ConfiguredJob(job: job)
     else: raise newException(ValueError, "Format must be json or dsl")
   except JsonParsingError, KeyError, JsonKindError:

@@ -44,6 +44,67 @@ document.addEventListener('DOMContentLoaded', async () => {
       });
     };
 
+    if (location.pathname === '/cluster') {
+      const targetRow = form.querySelector('[data-placement-target-row]');
+      const targetSelect = field('target_runner_id');
+      const onlineBox = field('run_on_online');
+      check(targetRow && targetSelect && onlineBox, 'Cluster placement controls missing');
+      check(targetRow.hidden && targetSelect.disabled, 'Target runner should start hidden/disabled for local placement');
+      check(onlineBox.disabled, 'run_on_online should start disabled for local placement');
+      const optionTexts = [...targetSelect.options].map((o) => o.textContent);
+      check(optionTexts.some((t) => t.includes('Primary Site (runner-a)') && t.includes('Ready')),
+        'Enrolled primary runner readiness label missing');
+      check(optionTexts.some((t) => t.includes('Secondary Site (runner-b)') && t.includes('Not ready')),
+        'Enrolled secondary runner readiness label missing');
+
+      let previewParams;
+      form.addEventListener('htmx:configRequest', (event) => {
+        previewParams = { ...event.detail.parameters };
+        event.preventDefault();
+      });
+      const pickPlacement = (mode) => {
+        const radio = form.querySelector(`input[name="placement_mode"][value="${mode}"]`);
+        check(radio, `Missing placement radio ${mode}`);
+        radio.checked = true;
+        radio.dispatchEvent(new Event('change', { bubbles: true }));
+      };
+
+      pickPlacement('named_runner');
+      check(!targetRow.hidden && !targetSelect.disabled && targetSelect.required,
+        'named_runner must reveal and require target_runner_id');
+      check(!onlineBox.disabled, 'named_runner must enable run_on_online');
+      check(previewParams && !('placement_mode' in previewParams) && !('target_runner_id' in previewParams),
+        'Cluster placement fields leaked into DSL preview request');
+
+      // Blank target runner fails native validation and syncs aria-invalid.
+      field('name').value = 'cluster-browser-job';
+      field('execution_command').value = 'printf ok';
+      targetSelect.value = '';
+      check(!form.checkValidity(), 'named_runner with blank target_runner_id must fail validation');
+      check(targetSelect.getAttribute('aria-invalid') === 'true', 'Invalid target_runner_id did not set aria-invalid');
+
+      targetSelect.value = 'runner-b';
+      targetSelect.dispatchEvent(new Event('change', { bubbles: true }));
+      onlineBox.checked = true;
+      check(form.checkValidity(), 'Valid named_runner placement failed validation');
+      check(targetSelect.getAttribute('aria-invalid') === 'false', 'Valid target_runner_id kept aria-invalid=true');
+      const fd = new FormData(form);
+      check(fd.get('placement_mode') === 'named_runner', 'FormData lost placement_mode');
+      check(fd.get('target_runner_id') === 'runner-b', 'FormData lost target_runner_id');
+      check(fd.get('run_on_online') === 'true', 'FormData lost run_on_online');
+      check(fd.get('expected_catalog_revision') === '3', 'FormData lost expected_catalog_revision');
+
+      pickPlacement('any_runner');
+      check(targetRow.hidden && targetSelect.disabled, 'any_runner must disable target_runner_id');
+      check(onlineBox.disabled && !onlineBox.checked, 'any_runner must disable and clear run_on_online');
+
+      pickPlacement('primary_only');
+      check(targetRow.hidden && targetSelect.disabled, 'primary_only must disable target_runner_id');
+      check(!onlineBox.disabled, 'primary_only must enable run_on_online');
+      result.textContent = 'PASS';
+      return;
+    }
+
     if (location.search === '?no-app') {
       checkPanels('cron');
       field('name').value = 'native-submit';

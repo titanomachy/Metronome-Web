@@ -80,6 +80,69 @@
     }
   };
 
+  const synchronizePlacementFields = (form) => {
+    const panel = form.querySelector('[data-cluster-placement]');
+    if (!panel) return;
+    const modeRadio = form.querySelector('input[name="placement_mode"]:checked');
+    const mode = modeRadio ? modeRadio.value : 'local';
+    const isReadOnly = Boolean(modeRadio && modeRadio.disabled);
+    const targetRow = panel.querySelector('[data-placement-target-row]');
+    const targetSelect = form.elements.target_runner_id;
+    const onlineCheckbox = form.elements.run_on_online;
+    const onlineHint = document.querySelector('#placement-online-hint');
+
+    const needsTarget = mode === 'named_runner';
+    if (targetRow) targetRow.hidden = !needsTarget;
+    if (targetSelect) {
+      targetSelect.disabled = isReadOnly || !needsTarget;
+      targetSelect.required = !isReadOnly && needsTarget;
+      if (!needsTarget) {
+        targetSelect.setCustomValidity('');
+        targetSelect.setAttribute('aria-invalid', 'false');
+      } else if (!targetSelect.hasAttribute('aria-invalid')) {
+        targetSelect.setAttribute('aria-invalid', 'false');
+      }
+      if (!targetSelect.dataset.placementValidationReady) {
+        targetSelect.dataset.placementValidationReady = 'true';
+        const syncTargetAria = () => {
+          const invalid = !targetSelect.disabled && (targetSelect.matches(':user-invalid') || !targetSelect.validity.valid);
+          const errorId = targetSelect.dataset.error;
+          const ids = (targetSelect.getAttribute('aria-describedby') || '').split(/\s+/).filter((id) => id && id !== errorId);
+          if (invalid && targetSelect.matches(':user-invalid')) {
+            targetSelect.setAttribute('aria-invalid', 'true');
+            if (errorId) ids.push(errorId);
+          } else {
+            targetSelect.setAttribute('aria-invalid', 'false');
+          }
+          if (ids.length) targetSelect.setAttribute('aria-describedby', ids.join(' '));
+        };
+        targetSelect.addEventListener('blur', syncTargetAria);
+        targetSelect.addEventListener('change', () => {
+          targetSelect.setCustomValidity('');
+          syncTargetAria();
+        });
+        targetSelect.addEventListener('invalid', () => {
+          targetSelect.setAttribute('aria-invalid', 'true');
+          const errorId = targetSelect.dataset.error;
+          const ids = (targetSelect.getAttribute('aria-describedby') || '').split(/\s+/).filter((id) => id && id !== errorId);
+          if (errorId) ids.push(errorId);
+          if (ids.length) targetSelect.setAttribute('aria-describedby', ids.join(' '));
+        });
+      }
+    }
+
+    const onlineAllowed = mode === 'primary_only' || mode === 'named_runner';
+    if (onlineCheckbox) {
+      onlineCheckbox.disabled = isReadOnly || !onlineAllowed;
+      if (!onlineAllowed) onlineCheckbox.checked = false;
+    }
+    if (onlineHint) {
+      onlineHint.textContent = onlineAllowed
+        ? 'Triggers one bounded occurrence when the pinned runner completes catalog sync and reports ready after startup or sustained disconnect.'
+        : 'Run-on-online is only valid for primary_only or named_runner placements.';
+    }
+  };
+
   const hostSeries = (definition, samples) => ({
     name: definition.name,
     type: 'line',
@@ -331,6 +394,7 @@
       const timerPreview = document.querySelector('#timer-expression-preview');
       if (timerPreview) timerPreview.textContent = timerExpression;
       synchronizeOneShotFields(form);
+      synchronizePlacementFields(form);
       const oneShotValue = form.elements.run_at?.value || '';
       const oneShotTimezone = form.elements.run_at_timezone?.value || '';
       const oneShotPreview = document.querySelector('#one-shot-expression-preview');
@@ -442,7 +506,8 @@
   document.addEventListener('htmx:beforeSwap', ({ detail }) => {
     const { target, xhr } = detail;
     const expectedErrors = target?.id === 'playground-result' ? [400, 409] :
-      target?.id === 'terminal-result' ? [400, 403, 404, 409] : [];
+      target?.id === 'terminal-result' ? [400, 403, 404, 409] :
+      target?.id === 'job-controls' ? [403, 409, 503] : [];
     if (!expectedErrors.includes(xhr.status)) return;
     const fragment = new DOMParser().parseFromString(xhr.responseText, 'text/html');
     if (fragment.body.firstElementChild?.id === target.id) {

@@ -1,4 +1,4 @@
-import std/[asyncdispatch, json, net, options, os, strtabs, strutils, tables]
+import std/[asyncdispatch, json, net, options, os, strtabs, strutils, sysrand, tables]
 import std/terminal as term
 
 import prologue
@@ -6,7 +6,9 @@ import prologue/middlewares/staticfile
 import karax/vdom
 import posix
 
-import access, api, cluster_runner, config, database, exchange, models, notifications, organization, playground, runtime, security, secrets, system_metrics, ui
+import access, api, cluster_client, cluster_models, cluster_runner, cluster_sync,
+  config, coordinator_store, database, exchange, models, notifications,
+  organization, playground, runtime, security, secrets, system_metrics, ui
 import workflow_models, workflow_runtime
 
 export config.configuredPort, config.AppConfig, config.loadAppConfig, config.envAppConfig
@@ -207,7 +209,9 @@ proc submittedEditorFields(ctx: Context): Table[string, string] =
   for name in ["name", "minute", "hour", "dom", "month", "dow", "interval_value",
       "interval_unit", "run_at", "run_date", "run_time", "run_at_timezone",
       "time_notation", "overlap_policy", "max_retries", "retry_delay_ms",
-      "retry_backoff", "jitter_ms", "organization_present", "tags", "environment", "secret_refs"]:
+      "retry_backoff", "jitter_ms", "organization_present", "tags", "environment", "secret_refs",
+      "placement_present", "placement_mode", "target_runner_id", "run_on_online",
+      "expected_catalog_revision"]:
     let value = ctx.getFormParamsOption(name)
     if value.isSome:
       result[name] = value.get()
@@ -217,6 +221,62 @@ proc submittedEditorFields(ctx: Context): Table[string, string] =
       for suffix in ["enabled", "failure", "timeout", "skip", "recovery", "threshold"]:
         let name = "hook_" & channel.id & "_" & suffix
         result[name] = ctx.getFormParams(name)
+
+proc clusterUiRequestId(prefix: string): string =
+  var bytes: array[8, byte]
+  if not urandom(bytes):
+    raise newException(IOError, "Failed to generate cluster request ID")
+  result = prefix & "-"
+  for b in bytes:
+    result.add(toHex(int(b), 2).toLowerAscii)
+
+proc canPublishCluster(cfg: AppConfig): bool =
+  cfg.clusterEnabled and cfg.clusterRole == "primary" and
+    resolveClusterToken(cfg.clusterPublishToken, cfg.clusterPublishTokenFile).len > 0
+
+proc parseExpectedCatalogRevision(ctx: Context; fallback: CatalogRevision): CatalogRevision =
+  let raw = ctx.getFormParams("expected_catalog_revision", "").strip()
+  if raw.len == 0:
+    return fallback
+  try:
+    CatalogRevision(parseBiggestInt(raw))
+  except ValueError:
+    fallback
+
+proc formatClusterClientError(exc: ref ClusterClientError): tuple[code: HttpCode; message: string] =
+  let lower = exc.msg.toLowerAscii
+  case exc.statusCode
+  of 409:
+    if exc.errorCode == "revision_conflict" or "catalog revision" in lower or "stale" in lower:
+      (Http409, "Stale catalog revision: another change was published since this editor loaded. Reload the page and retry.")
+    elif exc.errorCode == "active_grant_conflict" or "active or uncertain grant" in lower or "active grant" in lower:
+      (Http409, "Blocked by an active or uncertain execution grant: wait for it to settle or request a stop before applying this change.")
+    elif exc.errorCode == "busy":
+      (Http409, "Job already has an active or pending occurrence on the coordinator.")
+    else:
+      (Http409, exc.msg)
+  of 400:
+    (Http400, exc.msg)
+  of 401, 403:
+    (Http403, "Coordinator rejected cluster credentials: " & exc.msg)
+  of 404:
+    (Http404, exc.msg)
+  else:
+    if exc.statusCode == 503 or exc.retryable:
+      (Http503, "Coordinator unavailable; the change was not applied. Retry once connected.")
+    else:
+      (Http400, exc.msg)
+
+proc refreshLocalCatalogProjection(cfg: AppConfig): Future[void] {.async.} =
+  if not cfg.clusterEnabled:
+    return
+  try:
+    let fetched = await fetchCatalog(runnerClientConfig(cfg))
+    if fetched.snapshot.isSome:
+      discard applyCatalogSnapshot(fetched.snapshot.get, cfg.clusterId)
+  except CatchableError as exc:
+    addLog("", "warn", "Post-publish catalog refresh failed (runnerId=" &
+      cfg.clusterRunnerId & "): " & exc.msg)
 
 proc submittedHooks(ctx: Context): seq[JobNotification] =
   for channel in listNotificationChannels():
@@ -296,7 +356,88 @@ proc jobFromForm(ctx: Context; existing: Job; error: var string): Job =
 
 proc createJob(ctx: Context) {.async, gcsafe.} =
   var error = ""
-  let job = jobFromForm(ctx, Job(description: "Created from the Metronome Precision dashboard"), error)
+  var job = jobFromForm(ctx, Job(description: "Created from the Metronome Precision dashboard"), error)
+  let placementModeRaw = ctx.getFormParams("placement_mode", "local").strip()
+  let targetRunnerId = ctx.getFormParams("target_runner_id", "").strip()
+  let runOnOnline = ctx.getFormParams("run_on_online", "") == "true"
+
+  if placementModeRaw != "local":
+    let cfg = activeAppConfig()
+    let syncState = getClusterSyncState()
+    if not cfg.clusterEnabled or cfg.clusterRole != "primary":
+      resp htmlResponse(newJobPage(job,
+        "Shared jobs can only be published from the primary instance.", ctx.csrfToken(),
+        ctx.submittedEditorFields(), ctx.requestUser()), Http403)
+      return
+    if not canPublishCluster(cfg):
+      resp htmlResponse(newJobPage(job,
+        "Primary publish token is not configured on this instance.", ctx.csrfToken(),
+        ctx.submittedEditorFields(), ctx.requestUser()), Http403)
+      return
+    if error.len == 0:
+      error = placementValidationError(placementModeRaw, targetRunnerId, runOnOnline, syncState.runners)
+    if error.len == 0:
+      error = structuralExecutionConfigurationError(job)
+    var hooks: seq[JobNotification]
+    var organization: JobOrganization
+    var placement: JobPlacement
+    if error.len == 0:
+      try:
+        validateJob(job)
+        hooks = ctx.submittedJobHooks(job.id)
+        if ctx.getFormParams("organization_present") == "true":
+          organization = parseOrganization(ctx.getFormParams("tags"),
+            ctx.getFormParams("environment"), ctx.getFormParams("secret_refs"))
+          validateOrganization(organization)
+        let modeRes = parsePlacementMode(placementModeRaw)
+        if not modeRes.ok:
+          raise newException(ValueError, modeRes.rejection.message)
+        placement = JobPlacement(mode: modeRes.value, targetRunnerId: targetRunnerId,
+          runOnOnline: runOnOnline)
+        let sharedCheck = validateSharedJobConstraints(job, placement, hasPerJobHooks = hooks.len > 0)
+        if not sharedCheck.ok:
+          raise newException(ValueError, sharedCheck.rejection.message)
+      except CatchableError as exc:
+        error = exc.msg
+    if error.len == 0:
+      job.id = generateUniqueJobId()
+      job.clusterId = cfg.clusterId
+      job.clusterManaged = true
+      job.placementMode = $placement.mode
+      job.targetRunnerId = placement.targetRunnerId
+      job.runOnOnline = placement.runOnOnline
+      let expectedRev = parseExpectedCatalogRevision(ctx, syncState.catalogRevision)
+      try:
+        let pubRes = await publishSharedJob(
+          publisherClientConfig(cfg),
+          SharedJobDefinition(job: job, organization: organization, placement: placement),
+          expectedRev,
+          clusterUiRequestId("ui-pub")
+        )
+        await refreshLocalCatalogProjection(cfg)
+        ctx.ctxData["metronome.audit_target"] = job.id
+        ctx.ctxData["metronome.audit_detail"] =
+          "runnerId=" & cfg.clusterRunnerId &
+          " placement=" & $placement.mode &
+          (if placement.targetRunnerId.len > 0: " targetRunnerId=" & placement.targetRunnerId else: "") &
+          " catalogRevision=" & $int64(pubRes.catalogRevision)
+        addLog(job.id, "info",
+          "Published shared job '" & job.displayName & "' (placement=" & $placement.mode &
+          ", runnerId=" & cfg.clusterRunnerId &
+          ", catalogRevision=" & $int64(pubRes.catalogRevision) & ").")
+        resp redirect("/jobs/" & job.id, Http303)
+        return
+      except ClusterClientError as exc:
+        let mapped = formatClusterClientError(exc)
+        resp htmlResponse(newJobPage(job, mapped.message, ctx.csrfToken(),
+          ctx.submittedEditorFields(), ctx.requestUser()), mapped.code)
+        return
+    resp htmlResponse(newJobPage(job, error, ctx.csrfToken(),
+      ctx.submittedEditorFields(), ctx.requestUser()), Http400)
+    return
+
+  if error.len == 0 and (targetRunnerId.len > 0 or runOnOnline):
+    error = placementValidationError("local", targetRunnerId, runOnOnline)
   if error.len == 0:
     error = executionConfigurationError(job)
 
@@ -346,9 +487,105 @@ proc saveJobChanges(ctx: Context) {.async, gcsafe.} =
 
   existing.state = runtimeState(existing)
   if existing.isClusterManaged:
-    resp htmlResponse(editJobPage(existing,
-      "Cluster-managed jobs cannot be overwritten locally.", ctx.csrfToken(),
-      ctx.submittedEditorFields(), ctx.requestUser()), Http409)
+    let cfg = activeAppConfig()
+    let syncState = getClusterSyncState()
+    if not cfg.clusterEnabled or cfg.clusterRole != "primary":
+      resp htmlResponse(editJobPage(existing,
+        "Shared job definitions are read-only on secondary instances. Edit this definition on the primary instance.",
+        ctx.csrfToken(), ctx.submittedEditorFields(), ctx.requestUser()), Http403)
+      return
+    if not canPublishCluster(cfg):
+      resp htmlResponse(editJobPage(existing,
+        "Primary publish token is not configured on this instance.",
+        ctx.csrfToken(), ctx.submittedEditorFields(), ctx.requestUser()), Http403)
+      return
+
+    var error = ""
+    var job = jobFromForm(ctx, existing, error)
+    if job.kind == jkInterval and existing.kind == jkInterval and
+        job.intervalSeconds == existing.intervalSeconds:
+      job.expression = existing.expression
+    let placementModeRaw = ctx.getFormParams("placement_mode", existing.placementMode).strip()
+    let targetRunnerId =
+      if ctx.getFormParams("placement_present") == "true":
+        ctx.getFormParams("target_runner_id", "").strip()
+      else:
+        existing.targetRunnerId
+    let runOnOnline =
+      if ctx.getFormParams("placement_present") == "true":
+        ctx.getFormParams("run_on_online", "") == "true"
+      else:
+        existing.runOnOnline
+    job.clusterId = existing.clusterId
+    job.clusterManaged = true
+    job.clusterJobRevision = existing.clusterJobRevision
+    job.placementMode = placementModeRaw
+    job.targetRunnerId = targetRunnerId
+    job.runOnOnline = runOnOnline
+
+    if error.len == 0 and placementModeRaw == "local":
+      error = "Shared jobs cannot be converted directly to local jobs; delete and recreate if needed."
+    if error.len == 0:
+      error = placementValidationError(placementModeRaw, targetRunnerId, runOnOnline, syncState.runners)
+    if error.len == 0:
+      error = structuralExecutionConfigurationError(job)
+
+    var hooks: seq[JobNotification]
+    var organization: JobOrganization
+    var placement: JobPlacement
+    if error.len == 0:
+      try:
+        validateJob(job)
+        hooks = ctx.submittedJobHooks(id)
+        if ctx.getFormParams("organization_present") == "true":
+          organization = parseOrganization(ctx.getFormParams("tags"),
+            ctx.getFormParams("environment"), ctx.getFormParams("secret_refs"))
+          validateOrganization(organization)
+        else:
+          organization = jobOrganization(id)
+        let modeRes = parsePlacementMode(placementModeRaw)
+        if not modeRes.ok:
+          raise newException(ValueError, modeRes.rejection.message)
+        placement = JobPlacement(mode: modeRes.value, targetRunnerId: targetRunnerId,
+          runOnOnline: runOnOnline)
+        let sharedCheck = validateSharedJobConstraints(job, placement, hasPerJobHooks = hooks.len > 0)
+        if not sharedCheck.ok:
+          raise newException(ValueError, sharedCheck.rejection.message)
+      except CatchableError as exc:
+        error = exc.msg
+
+    if error.len == 0:
+      if job.state == jsStopped:
+        job.state = jsRunning
+      let expectedRev = parseExpectedCatalogRevision(ctx, syncState.catalogRevision)
+      try:
+        let pubRes = await publishSharedJob(
+          publisherClientConfig(cfg),
+          SharedJobDefinition(job: job, organization: organization, placement: placement),
+          expectedRev,
+          clusterUiRequestId("ui-edit")
+        )
+        await refreshLocalCatalogProjection(cfg)
+        ctx.ctxData["metronome.audit_target"] = id
+        ctx.ctxData["metronome.audit_detail"] =
+          "runnerId=" & cfg.clusterRunnerId &
+          " placement=" & $placement.mode &
+          (if placement.targetRunnerId.len > 0: " targetRunnerId=" & placement.targetRunnerId else: "") &
+          " catalogRevision=" & $int64(pubRes.catalogRevision)
+        addLog(id, "info",
+          "Updated shared job '" & job.displayName & "' (placement=" & $placement.mode &
+          ", runnerId=" & cfg.clusterRunnerId &
+          ", catalogRevision=" & $int64(pubRes.catalogRevision) & ").")
+        resp redirect("/jobs/" & id, Http303)
+        return
+      except ClusterClientError as exc:
+        let mapped = formatClusterClientError(exc)
+        resp htmlResponse(editJobPage(job, mapped.message, ctx.csrfToken(),
+          ctx.submittedEditorFields(), ctx.requestUser()), mapped.code)
+        return
+
+    resp htmlResponse(editJobPage(job, error, ctx.csrfToken(),
+      ctx.submittedEditorFields(), ctx.requestUser()), Http400)
     return
   var error = ""
   var job = jobFromForm(ctx, existing, error)
@@ -404,8 +641,106 @@ proc applyJobAction(action, id: string): bool =
 proc jobAction(ctx: Context) {.async, gcsafe.} =
   let id = ctx.getPathParams("id", "")
   let action = ctx.queryParam("action", "")
-  if not jobExists(id):
+  let existing = getJob(id)
+  if existing.id.len == 0:
     resp htmlResponse("<p class=\"form-error\">Unknown job.</p>", Http404)
+    return
+
+  if existing.isClusterManaged:
+    let cfg = activeAppConfig()
+    if not cfg.clusterEnabled or cfg.clusterRole != "primary":
+      resp htmlResponse(
+        "<div class=\"job-controls\" id=\"job-controls\"><p class=\"form-error\" role=\"alert\">Shared jobs are read-only on secondary instances. Trigger or manage this job from the primary instance.</p></div>",
+        Http403)
+      return
+    if not canPublishCluster(cfg):
+      resp htmlResponse(
+        "<div class=\"job-controls\" id=\"job-controls\"><p class=\"form-error\" role=\"alert\">Primary publish token is not configured.</p></div>",
+        Http403)
+      return
+    let syncState = getClusterSyncState()
+    let pubCfg = publisherClientConfig(cfg)
+    var pendingNotice = ""
+    try:
+      case action
+      of "trigger":
+        let trig = await triggerSharedJobRemote(pubCfg, id, clusterUiRequestId("ui-trig"))
+        ctx.ctxData["metronome.audit_target"] = id
+        ctx.ctxData["metronome.audit_detail"] =
+          "occurrenceId=" & trig.occurrence.id & " runnerId=" & cfg.clusterRunnerId
+        addLog(id, "info",
+          "Manual cluster trigger queued (occurrenceId=" & trig.occurrence.id &
+          ", runnerId=" & cfg.clusterRunnerId & ").")
+        pendingNotice = "Manual trigger queued (occurrence " & trig.occurrence.id & ")."
+      of "pause":
+        let mutRes = await publishSharedJobState(pubCfg, id, jsPaused,
+          syncState.catalogRevision, clusterUiRequestId("ui-pause"))
+        await refreshLocalCatalogProjection(cfg)
+        ctx.ctxData["metronome.audit_target"] = id
+        ctx.ctxData["metronome.audit_detail"] =
+          "runnerId=" & cfg.clusterRunnerId & " catalogRevision=" & $int64(mutRes.catalogRevision)
+        addLog(id, "info",
+          "Paused shared job (runnerId=" & cfg.clusterRunnerId &
+          ", catalogRevision=" & $int64(mutRes.catalogRevision) & ").")
+      of "resume":
+        let mutRes = await publishSharedJobState(pubCfg, id, jsRunning,
+          syncState.catalogRevision, clusterUiRequestId("ui-resume"))
+        await refreshLocalCatalogProjection(cfg)
+        ctx.ctxData["metronome.audit_target"] = id
+        ctx.ctxData["metronome.audit_detail"] =
+          "runnerId=" & cfg.clusterRunnerId & " catalogRevision=" & $int64(mutRes.catalogRevision)
+        addLog(id, "info",
+          "Resumed shared job (runnerId=" & cfg.clusterRunnerId &
+          ", catalogRevision=" & $int64(mutRes.catalogRevision) & ").")
+      of "stop":
+        let stopDir = await requestStopActiveRemote(pubCfg, id)
+        if stopDir.isSome:
+          let dir = stopDir.get
+          if existing.state == jsRunning:
+            try:
+              discard await publishSharedJobState(pubCfg, id, jsPaused,
+                syncState.catalogRevision, clusterUiRequestId("ui-stop-pause"))
+            except CatchableError:
+              discard
+          await refreshLocalCatalogProjection(cfg)
+          ctx.ctxData["metronome.audit_target"] = id
+          ctx.ctxData["metronome.audit_detail"] =
+            "grantId=" & dir.grantId & " runnerId=" & dir.runnerId & " pendingStop=true"
+          addLog(id, "warn",
+            "Stop requested for active grant (grantId=" & dir.grantId &
+            ", runnerId=" & dir.runnerId & ").")
+          pendingNotice = "Stop pending for active grant " & dir.grantId &
+            " on runner " & dir.runnerId & "; future runs paused until settled."
+        else:
+          let mutRes = await publishSharedJobState(pubCfg, id, jsStopped,
+            syncState.catalogRevision, clusterUiRequestId("ui-stop"))
+          await refreshLocalCatalogProjection(cfg)
+          ctx.ctxData["metronome.audit_target"] = id
+          ctx.ctxData["metronome.audit_detail"] =
+            "runnerId=" & cfg.clusterRunnerId & " catalogRevision=" & $int64(mutRes.catalogRevision)
+          addLog(id, "info",
+            "Stopped shared job (runnerId=" & cfg.clusterRunnerId &
+            ", catalogRevision=" & $int64(mutRes.catalogRevision) & ").")
+      else:
+        resp htmlResponse("<div class=\"job-controls\" id=\"job-controls\"><p class=\"form-error\" role=\"alert\">Unsupported action.</p></div>", Http400)
+        return
+    except ClusterClientError as exc:
+      let mapped = formatClusterClientError(exc)
+      resp htmlResponse(
+        "<div class=\"job-controls\" id=\"job-controls\"><p class=\"form-error\" role=\"alert\">" &
+        mapped.message & "</p></div>", mapped.code)
+      return
+
+    if ctx.queryParam("return", "") == "jobs":
+      let filters = ctx.inventoryFilters()
+      resp redirect(jobsHref(filters.query, filters.status, filters.kind,
+        filters.page, filters.tag), Http303)
+    else:
+      let job = getJob(id)
+      let status = jobStatus(job)
+      status.setAttr("hx-swap-oob", "outerHTML")
+      resp htmlResponse($jobControls(job, ctx.csrfToken(), ctx.requestRole(),
+        pendingNotice = pendingNotice) & $status)
     return
 
   if not applyJobAction(action, id):
@@ -615,6 +950,12 @@ proc confirmDeletion(ctx: Context) {.async, gcsafe.} =
   let id = ctx.getPathParams("id")
   let job = getJob(id)
   if job.id.len > 0:
+    if job.isClusterManaged:
+      let cfg = activeAppConfig()
+      if not cfg.clusterEnabled or cfg.clusterRole != "primary":
+        resp htmlResponse(deleteJobPage(id, ctx.csrfToken(), ctx.requestUser(), job.name,
+          readOnlyMessage = "Shared jobs can only be deleted from the primary instance."), Http403)
+        return
     resp htmlResponse(deleteJobPage(id, ctx.csrfToken(), ctx.requestUser(), job.name))
   else:
     resp htmlResponse(notFoundPage("No job with ID '" & id & "' is registered.",
@@ -624,15 +965,44 @@ proc removeJob(ctx: Context) {.async, gcsafe.} =
   let id = ctx.getPathParams("id")
   if id != ctx.getFormParams("confirm") or id.len == 0:
     resp htmlResponse("<p>Confirm this deletion on the job page.</p>", Http400)
-  else:
+    return
+  let existing = getJob(id)
+  if existing.id.len == 0:
+    resp htmlResponse(notFoundPage("No job with ID '" & id & "' is registered.",
+      ctx.requestRole(), ctx.csrfToken(), ctx.requestUser()), Http404)
+    return
+  if existing.isClusterManaged:
+    let cfg = activeAppConfig()
+    if not cfg.clusterEnabled or cfg.clusterRole != "primary":
+      resp htmlResponse("<p class=\"form-error\">Shared jobs can only be deleted from the primary instance.</p>", Http403)
+      return
+    if not canPublishCluster(cfg):
+      resp htmlResponse("<p class=\"form-error\">Primary publish token is not configured.</p>", Http403)
+      return
+    let syncState = getClusterSyncState()
     try:
-      if deleteJob(id):
-        resp redirect("/jobs", Http303)
-      else:
-        resp htmlResponse(notFoundPage("No job with ID '" & id & "' is registered.",
-          ctx.requestRole(), ctx.csrfToken(), ctx.requestUser()), Http404)
-    except ValueError:
-      resp htmlResponse("<p>Remove this job from its workflows before deleting it.</p>", Http409)
+      let delRes = await deleteSharedJobRemote(publisherClientConfig(cfg), id,
+        syncState.catalogRevision, clusterUiRequestId("ui-del"))
+      await refreshLocalCatalogProjection(cfg)
+      ctx.ctxData["metronome.audit_target"] = id
+      ctx.ctxData["metronome.audit_detail"] =
+        "runnerId=" & cfg.clusterRunnerId & " catalogRevision=" & $int64(delRes.catalogRevision)
+      addLog("", "warn",
+        "Deleted shared job '" & existing.displayName & "' (runnerId=" &
+        cfg.clusterRunnerId & ", catalogRevision=" & $int64(delRes.catalogRevision) & ").")
+      resp redirect("/jobs", Http303)
+    except ClusterClientError as exc:
+      let mapped = formatClusterClientError(exc)
+      resp htmlResponse("<p class=\"form-error\" role=\"alert\">" & mapped.message & "</p>", mapped.code)
+    return
+  try:
+    if deleteJob(id):
+      resp redirect("/jobs", Http303)
+    else:
+      resp htmlResponse(notFoundPage("No job with ID '" & id & "' is registered.",
+        ctx.requestRole(), ctx.csrfToken(), ctx.requestUser()), Http404)
+  except ValueError:
+    resp htmlResponse("<p>Remove this job from its workflows before deleting it.</p>", Http409)
 
 proc terminalCommand(ctx: Context): tuple[output: string; status: HttpCode] =
   let command = ctx.getFormParams("command")

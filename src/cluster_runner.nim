@@ -50,7 +50,8 @@ proc flushClusterReportOutbox*(clientCfg: ClusterClientConfig): Future[int] {.as
         # Coordinator permanently rejected this obsolete/fenced report; stop retrying.
         markOutboxReportDelivered(report.grantId)
         addLog("", "warn",
-          "Outbox report for grant '" & report.grantId & "' permanently rejected (" & exc.errorCode & ").")
+          "Outbox report permanently rejected (grantId=" & report.grantId &
+          ", runnerId=" & report.runnerId & ", reason=" & exc.errorCode & ").")
       else:
         # Keep in outbox for retry on next poll cycle.
         discard
@@ -60,10 +61,16 @@ proc runGrantedAndReport(clientCfg: ClusterClientConfig;
   defer:
     activeGrantTasks.keepItIf(it != task)
   try:
-    discard await executeGrantedJob(req)
+    let execRes = await executeGrantedJob(req)
+    addLog(req.job.id, "info",
+      "Settled granted execution (occurrenceId=" & req.grant.occurrenceId &
+      ", grantId=" & req.grant.id & ", runnerId=" & req.grant.runnerId &
+      ", outcome=" & $execRes.outcome & ").")
     discard await flushClusterReportOutbox(clientCfg)
   except CatchableError as exc:
-    addLog(req.job.id, "error", "Granted execution failed for '" & req.grant.id & "': " & exc.msg)
+    addLog(req.job.id, "error",
+      "Granted execution error (occurrenceId=" & req.grant.occurrenceId &
+      ", grantId=" & req.grant.id & ", runnerId=" & req.grant.runnerId & "): " & exc.msg)
 
 proc processPendingClusterWorkOnce*(cfg: AppConfig; clientCfg: ClusterClientConfig;
     bootSessionId: string; waitForCompletion = false): Future[int] {.async.} =
@@ -77,7 +84,9 @@ proc processPendingClusterWorkOnce*(cfg: AppConfig; clientCfg: ClusterClientConf
   for dir in pendingWork.stopDirectives:
     if dir.runnerId == cfg.clusterRunnerId and dir.bootSessionId == bootSessionId:
       if cancelGrantedExecution(dir.grantId):
-        addLog(dir.jobId, "warn", "Received coordinator stop directive for grant '" & dir.grantId & "'.")
+        addLog(dir.jobId, "warn",
+          "Received coordinator stop directive (grantId=" & dir.grantId &
+          ", runnerId=" & dir.runnerId & ").")
 
   var launchedTasks: seq[ActiveGrantTask]
   var rng = initRand()

@@ -523,10 +523,15 @@ proc auditMutation*(): HandlerAsync =
       if words.len > 0: action = words[0]
       if words.len == 2: target = words[1]
       kind = "job"
-    # JSON handlers may supply validated identities without reparsing any body.
+    # JSON/cluster handlers may supply validated identities and non-secret metadata
+    # (occurrence/grant/runner/revision IDs) without reparsing any body.
     target = ctx.ctxData.getOrDefault("metronome.audit_target", target)
+    let extraDetail = ctx.ctxData.getOrDefault("metronome.audit_detail", "")
+    let detail =
+      if extraDetail.len > 0: "HTTP " & $int(ctx.response.code) & " · " & extraDetail
+      else: "HTTP " & $int(ctx.response.code)
     ctx.recordAudit(AuditEntry(action: kind & "." & action, targetType: kind,
-      targetId: target, detail: "HTTP " & $int(ctx.response.code)))
+      targetId: target, detail: detail))
 
 proc middleware*(mgr: AuthManager): HandlerAsync =
   result = proc(ctx: Context) {.async.} =

@@ -12,6 +12,7 @@ const fixture = './build/tests/editor_fixture';
 const normal = (await execute(fixture)).stdout;
 const error = (await execute(fixture, ['--error'])).stdout;
 const playground = (await execute(fixture, ['--playground'])).stdout;
+const cluster = (await execute(fixture, ['--cluster'])).stdout;
 const scripts = {
   '/app.js': await readFile('public/app.js'),
   '/htmx.min.js': await readFile('node_modules/htmx.org/dist/htmx.min.js'),
@@ -26,7 +27,10 @@ const server = createServer((request, response) => {
     response.end('<div id="playground-result">Line 2: invalid declaration</div>');
   } else {
     // Keep the editor checks independent of styling.
-    let html = (request.url === '/playground' ? playground : request.url === '/error' ? error : normal)
+    let html = (request.url === '/playground' ? playground
+      : request.url === '/error' ? error
+      : request.url === '/cluster' ? cluster
+      : normal)
       .replace(/<link\b[^>]*>/g, '')
       .replace('</head>', '<script defer src="/browser-checks.js"></script></head>');
     if (request.url === '/?no-app') html = html.replace(/<script\b[^>]*src="\/app.js(?:\?[^"]*)?"[^>]*><\/script>/, '');
@@ -37,7 +41,7 @@ const server = createServer((request, response) => {
 await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
 const profile = await mkdtemp(join(tmpdir(), 'metronome-form-browser-'));
 try {
-  for (const path of ['/', '/error', '/?no-app', '/playground']) {
+  for (const path of ['/', '/error', '/?no-app', '/playground', '/cluster']) {
     const { stdout } = await execute(process.env.CHROMIUM || 'chromium', [
       '--headless', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage',
       '--no-first-run', '--no-default-browser-check',

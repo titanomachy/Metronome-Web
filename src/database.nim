@@ -4,7 +4,7 @@
 ## nim_sqlite 0.5.1's forward declarations lose GC-safety inference. The public
 ## I/O boundary asserts that effect locally: all handles, cached statements, and
 ## transaction bodies belong to this thread; no GC-managed data crosses threads.
-import std/[json, math, monotimes, options, os, sequtils, sets, strutils, sysrand, times]
+import std/[json, math, monotimes, options, os, sequtils, sets, strutils, sysrand, tables, times]
 import nim_sqlite
 
 import cluster_models, coordinator_codec, coordinator_grants, coordinator_store,
@@ -28,6 +28,14 @@ type
     catalogRevision*: CatalogRevision
     upsertedJobs*: int
     retiredJobs*: int
+
+  ClusterJobGrantSummary* = object
+    latestGrantId*: string
+    latestOccurrenceId*: string
+    latestRunnerId*: string
+    latestState*: string
+    uncertainCount*: int
+    pendingOutboxCount*: int
     collisions*: seq[string]
 
 const
@@ -2254,3 +2262,72 @@ proc grantConsumptionState*(grantId: string): Option[string] {.gcsafe.} =
       "SELECT state FROM cluster_grant_consumptions WHERE grant_id = ?", grantId
     )
     if row.isSome: some(row.get[0].fromDb(string)) else: none(string)
+
+proc generateUniqueJobId*(): string {.gcsafe.} =
+  ## Generate a unique UUID v4 job identifier not currently present in SQLite.
+  {.cast(gcsafe).}:
+    databaseConnection().newJobId()
+
+proc clusterJobGrantSummaries*(): Table[string, ClusterJobGrantSummary] {.gcsafe.} =
+  ## Summarize local cluster grant consumption and pending outbox status per job.
+  {.cast(gcsafe).}:
+    let db = databaseConnection()
+    for row in db.iterate("""
+      SELECT c.job_id, c.grant_id, c.occurrence_id, c.runner_id, c.state
+      FROM cluster_grant_consumptions c
+      INNER JOIN (
+        SELECT job_id, MAX(updated_at || '|' || grant_id) AS latest_key
+        FROM cluster_grant_consumptions
+        GROUP BY job_id
+      ) latest ON latest.job_id = c.job_id
+              AND (c.updated_at || '|' || c.grant_id) = latest.latest_key
+    """):
+      let jid = row[0].fromDb(string)
+      result[jid] = ClusterJobGrantSummary(
+        latestGrantId: row[1].fromDb(string),
+        latestOccurrenceId: row[2].fromDb(string),
+        latestRunnerId: row[3].fromDb(string),
+        latestState: row[4].fromDb(string)
+      )
+    for row in db.iterate("""
+      SELECT job_id, COUNT(*) FROM cluster_grant_consumptions
+      WHERE state = 'uncertain'
+      GROUP BY job_id
+    """):
+      let jid = row[0].fromDb(string)
+      var entry = result.getOrDefault(jid)
+      entry.uncertainCount = row[1].fromDb(int)
+      result[jid] = entry
+    for row in db.iterate("""
+      SELECT job_id, COUNT(*) FROM cluster_report_outbox
+      WHERE delivered = 0
+      GROUP BY job_id
+    """):
+      let jid = row[0].fromDb(string)
+      var entry = result.getOrDefault(jid)
+      entry.pendingOutboxCount = row[1].fromDb(int)
+      result[jid] = entry
+
+proc clusterJobGrantSummary*(jobId: string): ClusterJobGrantSummary {.gcsafe.} =
+  {.cast(gcsafe).}:
+    let db = databaseConnection()
+    let latestRow = db.one("""
+      SELECT grant_id, occurrence_id, runner_id, state
+      FROM cluster_grant_consumptions
+      WHERE job_id = ?
+      ORDER BY updated_at DESC, grant_id DESC
+      LIMIT 1
+    """, jobId)
+    if latestRow.isSome:
+      result.latestGrantId = latestRow.get[0].fromDb(string)
+      result.latestOccurrenceId = latestRow.get[1].fromDb(string)
+      result.latestRunnerId = latestRow.get[2].fromDb(string)
+      result.latestState = latestRow.get[3].fromDb(string)
+    result.uncertainCount = db.value("""
+      SELECT COUNT(*) FROM cluster_grant_consumptions
+      WHERE job_id = ? AND state = 'uncertain'
+    """, jobId).get.fromDb(int)
+    result.pendingOutboxCount = db.value("""
+      SELECT COUNT(*) FROM cluster_report_outbox
+      WHERE job_id = ? AND delivered = 0
+    """, jobId).get.fromDb(int)

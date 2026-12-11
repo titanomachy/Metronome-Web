@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+### Multi-Site Category 09 — Operator controls and status
+
+- Add accessible placement (`local`, `primary_only`, `named_runner`, `any_runner`),
+  enrolled runner selector with readiness/status labels, `run_on_online` toggle,
+  and CAS `expected_catalog_revision` fields to the Karax/HTMX job editor in
+  `src/ui.nim`, with synchronized client-side visibility/validation in
+  `public/app.js`, styles in `assets/app.css`/`public/app.css`, and bumped
+  `public/asset-version.txt` (`cluster-controls-v1`).
+- Route shared job creation, updates, manual triggers, pause/resume/stop, and
+  deletion on the primary through versioned coordinator requests under existing
+  role and CSRF protection, rendering actionable `409` stale-revision,
+  active-grant conflict, and pending-stop feedback while enforcing read-only
+  shared definitions on secondaries (`403`).
+- Surface cluster catalog freshness, effective placement, latest grant/owner
+  state, uncertain execution warnings, pending report outbox counts, and local
+  prerequisite blockers in inventory and job detail views (`src/database.nim`,
+  `src/ui.nim`), and include stable occurrence/grant/runner IDs in audit and
+  operational logs (`src/access.nim`, `src/cluster_runner.nim`,
+  `src/metronome_web.nim`) without logging command text or credentials.
+- Distinguish cluster-managed definitions in JSON and DSL exports (`clusterManaged`,
+  `placement`, `# cluster-managed:`) and reject silent conversion to executable
+  local jobs on import (`src/exchange.nim`).
+- Add `tests/test_cluster_http.nim` (registered in `nimble test`) and extend the
+  real Chromium editor suite (`tests/editor_fixture.nim`, `tests/test_form_browser.mjs`,
+  `tests/form_browser_checks.js`) to verify cluster placement controls.
+
 ### Multi-Site Category 08 — Pinned-runner online triggers
 
 - Upgrade coordinator SQLite schema to v5 (`CoordinatorSchemaVersion = 5`)

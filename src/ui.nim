@@ -2,7 +2,7 @@ import std/[json, nativesockets, options, os, strformat, strutils, tables, times
 
 import karax/[karaxdsl, vdom]
 
-import access, config, database, models, organization, playground, runtime, security, workflow_models
+import access, cluster_models, cluster_sync, config, database, models, organization, playground, runtime, security, workflow_models
 
 export PlaygroundCode
 
@@ -719,7 +719,109 @@ proc inventoryAction(jobId, action, iconName, title, tone, csrf,
     button(class = "inventory-action " & tone, `type` = "submit", title = title):
       icon(iconName)
 
+proc safeClusterSyncState(): ClusterSyncState =
+  if databaseStatus().readLatency.isSome:
+    try:
+      return getClusterSyncState()
+    except CatchableError:
+      discard
+
+proc primaryRunnerLabel(runners: seq[AuthenticatedRunner]): string =
+  for r in runners:
+    if r.role == rrPrimary and r.status != rsRetired:
+      return if r.name.len > 0 and r.name != r.runnerId:
+        r.name & " (" & r.runnerId & ")"
+      else:
+        r.runnerId
+  "primary"
+
+proc runnerStatusLabel(r: AuthenticatedRunner): string =
+  case r.status
+  of rsRetired: "Retired"
+  of rsDraining: "Draining"
+  of rsEnrolled:
+    if r.ready: "Ready" else: "Not ready"
+
+proc findRunnerById(runners: seq[AuthenticatedRunner]; runnerId: string): Option[AuthenticatedRunner] =
+  for r in runners:
+    if r.runnerId == runnerId:
+      return some(r)
+  none(AuthenticatedRunner)
+
+proc effectivePlacementLabel(job: Job; runners: seq[AuthenticatedRunner]): string =
+  if not job.isClusterManaged:
+    return "Local"
+  case job.placementMode
+  of "primary_only":
+    "Primary only (" & primaryRunnerLabel(runners) & ")"
+  of "named_runner":
+    let found = findRunnerById(runners, job.targetRunnerId)
+    if found.isSome:
+      let r = found.get
+      let display = if r.name.len > 0 and r.name != r.runnerId:
+        r.name & " (" & r.runnerId & ")"
+      else:
+        r.runnerId
+      "Pinned: " & display & " · " & runnerStatusLabel(r)
+    elif job.targetRunnerId.len > 0:
+      "Pinned: " & job.targetRunnerId & " (unavailable)"
+    else:
+      "Pinned: unassigned"
+  of "any_runner":
+    "Any ready runner"
+  else:
+    job.placementMode
+
+proc isPrimaryEditorAvailable(cfg: AppConfig): bool =
+  cfg.clusterEnabled and cfg.clusterRole == "primary"
+
+proc clusterFreshnessBanner(cfg: AppConfig; syncState: ClusterSyncState;
+    diag: ClusterSyncDiagnostics): VNode =
+  let clusterName = if diag.clusterId.len > 0: diag.clusterId else: syncState.clusterId
+  let syncedLabel =
+    if syncState.lastSyncAt.len > 0: syncState.lastSyncAt.replace("T", " ") & " UTC"
+    else: "Never synced"
+  var readyCount = 0
+  var activeRunners = 0
+  for r in syncState.runners:
+    if r.status != rsRetired:
+      inc activeRunners
+      if r.status == rsEnrolled and r.ready:
+        inc readyCount
+  let connLabel =
+    if not cfg.clusterEnabled: "Cluster disabled"
+    elif diag.connected: "Connected"
+    elif syncState.lastSyncAt.len > 0: "Stale / reconnecting"
+    else: "Connecting"
+  let roleLabel =
+    if cfg.clusterRole == "primary": "primary"
+    elif cfg.clusterRole == "secondary": "secondary (read-only shared catalog)"
+    else: "standalone"
+  result = buildHtml(section(class = "panel cluster-status-banner", `aria-label` = "Cluster catalog status")):
+    tdiv(class = "cluster-banner-row"):
+      strong:
+        text "Cluster: " & (if clusterName.len > 0: clusterName else: "unconfigured")
+      span(class = "cluster-chip"):
+        text "Runner: " & (if cfg.clusterRunnerId.len > 0: cfg.clusterRunnerId else: "local") & " (" & roleLabel & ")"
+      span(class = "cluster-chip"):
+        text "Catalog rev " & $int64(syncState.catalogRevision)
+      span(class = "cluster-chip"):
+        text "Freshness: " & syncedLabel
+      span(class = "cluster-chip"):
+        text connLabel
+      if activeRunners > 0:
+        span(class = "cluster-chip"):
+          text $readyCount & "/" & $activeRunners & " runners ready"
+    if diag.lastError.len > 0:
+      p(class = "form-error", role = "alert"):
+        text "Cluster sync warning: " & diag.lastError
+
 proc inventoryActions(job: Job; csrf, returnQuery: string; role: Role): VNode =
+  let cfg = activeAppConfig()
+  if job.isClusterManaged and not isPrimaryEditorAvailable(cfg):
+    return buildHtml(tdiv(class = "inventory-actions")):
+      span(class = "inventory-readonly-badge"):
+        text "Read-only (primary)"
   let state = runtimeState(job)
   result = buildHtml(tdiv(class = "inventory-actions")):
     if role >= operator and state == jsPaused:
@@ -755,6 +857,12 @@ proc jobsInventory*(query = ""; statusFilter = "all"; kindFilter = "all";
   let startIndex = (page - 1) * JobsPerPage
   let endIndex = min(startIndex + JobsPerPage, filtered.len)
   let returnQuery = inventoryQuery(query, selectedStatus, selectedKind, page, tag)
+  let cfg = activeAppConfig()
+  let syncState = safeClusterSyncState()
+  let diag = clusterSyncDiagnostics(cfg)
+  let grantSummaries =
+    if databaseStatus().readLatency.isSome: clusterJobGrantSummaries()
+    else: initTable[string, ClusterJobGrantSummary]()
 
   result = buildHtml(tdiv(class = "page-canvas jobs-page", id = "jobs-inventory-data")):
     section(class = "jobs-overview-header"):
@@ -778,6 +886,8 @@ proc jobsInventory*(query = ""; statusFilter = "all"; kindFilter = "all";
           a(class = "inventory-quick-add", href = "/new"):
             icon("add")
             text "New Job"
+    if cfg.clusterEnabled or syncState.clusterId.len > 0:
+      clusterFreshnessBanner(cfg, syncState, diag)
     if notice.len > 0:
       p(class = "form-success", role = "status"):
         text notice
@@ -824,6 +934,29 @@ proc jobsInventory*(query = ""; statusFilter = "all"; kindFilter = "all";
                       a(href = "/jobs/" & job.id):
                         text job.displayName
                     tdiv(class = "job-tags"):
+                      if job.isClusterManaged:
+                        let gs = grantSummaries.getOrDefault(job.id)
+                        let prereqs = localJobPrerequisiteErrors(job, cfg.clusterId, cfg.clusterEnabled)
+                        span(class = "cluster-placement-badge"):
+                          text effectivePlacementLabel(job, syncState.runners)
+                        if job.runOnOnline:
+                          span(class = "cluster-online-badge"):
+                            text "On online"
+                        if job.clusterRetired:
+                          span(class = "cluster-warning-badge"):
+                            text "Retired"
+                        if gs.uncertainCount > 0:
+                          span(class = "cluster-warning-badge", title = "Uncertain grant outcome on runner " & gs.latestRunnerId):
+                            text "Uncertain outcome"
+                        elif gs.latestState == "consumed" and gs.latestRunnerId.len > 0:
+                          span(class = "cluster-owner-badge"):
+                            text "Active: " & gs.latestRunnerId
+                        elif gs.latestRunnerId.len > 0:
+                          span(class = "cluster-owner-badge"):
+                            text "Owner: " & gs.latestRunnerId
+                        if prereqs.len > 0:
+                          span(class = "cluster-warning-badge", title = prereqs.join("; ")):
+                            text "Blocked locally"
                       for jobTag in jobOrganization(job.id).tags:
                         span:
                           text jobTag
@@ -883,7 +1016,13 @@ proc actionButton(label, iconName, action, jobId, className: string; confirm = "
     attrs.add(("hx-confirm", confirm))
   discard result.setAttrs(attrs)
 
-proc jobControls*(job: Job; csrf = ""; role = admin): VNode =
+proc jobControls*(job: Job; csrf = ""; role = admin; pendingNotice = ""): VNode =
+  let cfg = activeAppConfig()
+  if job.isClusterManaged and not isPrimaryEditorAvailable(cfg):
+    let syncState = safeClusterSyncState()
+    return buildHtml(tdiv(class = "job-controls", id = "job-controls")):
+      span(class = "stopped-note"):
+        text "Shared job — managed on primary (" & primaryRunnerLabel(syncState.runners) & "). Read-only on this instance."
   let state = runtimeState(job)
   result = buildHtml(tdiv(class = "job-controls", id = "job-controls",
       `hx-headers` = csrfHeaders(csrf))):
@@ -901,6 +1040,9 @@ proc jobControls*(job: Job; csrf = ""; role = admin): VNode =
       a(class = "control-button control-stop", href = "/jobs/" & job.id & "/delete"):
         icon("delete")
         text "Delete"
+    if pendingNotice.len > 0:
+      p(class = "form-success", id = "job-action-notice", role = "status"):
+        text pendingNotice
 
 proc jobStatus*(job: Job): VNode =
   let state = runtimeState(job)
@@ -996,9 +1138,70 @@ proc configCard(job: Job; role: Role): VNode =
       span:
         text "Last Config Update: " & (if job.updatedAt.len > 0:
           job.updatedAt.replace("T", " ") & " UTC" else: "--")
-      if role == admin:
+      if role == admin and (not job.isClusterManaged or isPrimaryEditorAvailable(activeAppConfig())):
         a(class = "edit-link", href = "/jobs/" & job.id & "/edit", title = "Edit job configuration"):
           icon("edit")
+
+proc clusterJobDetailCard(job: Job; cfg: AppConfig; syncState: ClusterSyncState;
+    diag: ClusterSyncDiagnostics; gs: ClusterJobGrantSummary): VNode =
+  let prereqs = localJobPrerequisiteErrors(job, cfg.clusterId, cfg.clusterEnabled)
+  let syncedLabel =
+    if syncState.lastSyncAt.len > 0: syncState.lastSyncAt.replace("T", " ") & " UTC"
+    else: "Never synced"
+  result = buildHtml(section(class = "panel cluster-detail-card", id = "cluster-job-status")):
+    p(class = "eyebrow"):
+      text "CLUSTER PLACEMENT & EXECUTION STATUS"
+    if gs.uncertainCount > 0:
+      p(class = "form-error", role = "alert"):
+        text "Uncertain outcome (" & $gs.uncertainCount & " grant" &
+          (if gs.uncertainCount == 1: "" else: "s") &
+          (if gs.latestGrantId.len > 0: " · grant=" & gs.latestGrantId else: "") &
+          (if gs.latestOccurrenceId.len > 0: " · occurrence=" & gs.latestOccurrenceId else: "") &
+          (if gs.latestRunnerId.len > 0: " · runner=" & gs.latestRunnerId else: "") &
+          "). Verify host shutdown and cgroup cleanup before reconciling on coordinator."
+    if diag.lastError.len > 0:
+      p(class = "form-error", role = "alert"):
+        text "Catalog sync error: " & diag.lastError
+    dl:
+      dt:
+        text "CLUSTER / REVISION"
+      dd:
+        code:
+          text job.clusterId & " · catalog rev " & $int64(syncState.catalogRevision) &
+            " · job rev " & $job.clusterJobRevision
+      dt:
+        text "CATALOG FRESHNESS"
+      dd:
+        text syncedLabel & " · " & (if diag.connected: "Connected" else: "Disconnected / cached")
+      dt:
+        text "EFFECTIVE PLACEMENT"
+      dd:
+        text effectivePlacementLabel(job, syncState.runners)
+      dt:
+        text "RUN ON ONLINE"
+      dd:
+        text (if job.runOnOnline: "Enabled (runs once when pinned runner becomes ready)" else: "Disabled")
+      dt:
+        text "LATEST OWNER / GRANT"
+      dd:
+        if gs.latestGrantId.len > 0:
+          code:
+            text "runner=" & gs.latestRunnerId & " · state=" & gs.latestState &
+              " · occurrence=" & gs.latestOccurrenceId & " · grant=" & gs.latestGrantId
+        else:
+          text "No local grant recorded on this runner yet"
+      if gs.pendingOutboxCount > 0:
+        dt:
+          text "REPORT OUTBOX"
+        dd:
+          text $gs.pendingOutboxCount & " terminal report(s) waiting for coordinator upload"
+      dt:
+        text "LOCAL PREREQUISITES"
+      dd:
+        if prereqs.len == 0:
+          text "Ready on this runner"
+        else:
+          text prereqs.join(" · ")
 
 proc metricCard(iconName, label, value, tone: string): VNode =
   buildHtml(tdiv(class = "metric-card " & tone)):
@@ -1101,6 +1304,13 @@ proc runTrends(jobId: string): VNode =
 proc jobPage*(job: Job; csrf = ""; role = admin; user = ""; runPage = 1): string =
   let totals = runTotals(job.id)
   let successRate = if totals.total == 0: 100.0 else: 100.0 * float(totals.total - totals.failed) / float(totals.total)
+  let cfg = activeAppConfig()
+  let syncState = safeClusterSyncState()
+  let diag = clusterSyncDiagnostics(cfg)
+  let gs = if job.isClusterManaged and databaseStatus().readLatency.isSome:
+      clusterJobGrantSummary(job.id)
+    else:
+      ClusterJobGrantSummary()
   let body = buildHtml(tdiv(class = "page-canvas detail-page")):
     tdiv(class = "breadcrumb"):
       a(href = "/jobs"):
@@ -1116,6 +1326,8 @@ proc jobPage*(job: Job; csrf = ""; role = admin; user = ""; runPage = 1): string
         jobStatus(job)
       if role >= operator:
         jobControls(job, csrf, role)
+    if job.isClusterManaged:
+      clusterJobDetailCard(job, cfg, syncState, diag, gs)
     section(class = "detail-top-grid"):
       configCard(job, role)
       predictedTimeline(job)
@@ -1417,6 +1629,134 @@ proc organizationFields(jobId: string; submitted: Table[string, string]): VNode 
     a(href = "/secrets"):
       text "Manage secrets"
 
+proc placementRadioOption(value, titleText, descText: string; selected, disabled: bool): VNode =
+  let inputId = "placement-mode-" & value
+  result = buildHtml(tdiv(class = "placement-option")):
+    if selected and disabled:
+      input(`type` = "radio", id = inputId, name = "placement_mode", value = value,
+        checked = "", disabled = "")
+    elif selected:
+      input(`type` = "radio", id = inputId, name = "placement_mode", value = value,
+        checked = "")
+    elif disabled:
+      input(`type` = "radio", id = inputId, name = "placement_mode", value = value,
+        disabled = "")
+    else:
+      input(`type` = "radio", id = inputId, name = "placement_mode", value = value)
+    label(`for` = inputId):
+      strong:
+        text titleText
+      span:
+        text " — " & descText
+
+proc placementTargetSelect(runners: seq[AuthenticatedRunner];
+    selectedTarget: string; targetFoundInRoster, targetActive, readOnly: bool): VNode =
+  result = buildHtml(select(id = "placement-target-runner",
+      name = "target_runner_id", `aria-describedby` = "placement-target-help",
+      `data-error` = "placement-target-error")):
+    option(value = ""):
+      text "Select an enrolled runner..."
+    for r in runners:
+      let labelText = (if r.name.len > 0 and r.name != r.runnerId:
+          r.name & " (" & r.runnerId & ")" else: r.runnerId) &
+        " — " & $r.role & " · " & runnerStatusLabel(r)
+      if r.runnerId == selectedTarget:
+        option(value = r.runnerId, selected = ""):
+          text labelText
+      elif r.status != rsRetired:
+        option(value = r.runnerId):
+          text labelText
+    if selectedTarget.len > 0 and not targetFoundInRoster:
+      option(value = selectedTarget, selected = ""):
+        text selectedTarget & " (unavailable / retired)"
+  if readOnly or not targetActive:
+    result.setAttr("disabled", "")
+  if targetActive and not readOnly:
+    result.setAttr("required", "")
+
+proc placementOnlineInput(runOnOnlineChecked, onlineAllowed, readOnly: bool): VNode =
+  result = buildHtml(input(`type` = "checkbox", id = "placement-run-on-online",
+    name = "run_on_online", value = "true", `aria-describedby` = "placement-online-hint"))
+  if runOnOnlineChecked:
+    result.setAttr("checked", "")
+  if readOnly or not onlineAllowed:
+    result.setAttr("disabled", "")
+
+proc clusterPlacementFields(job: Job; isEditing: bool; cfg: AppConfig;
+    syncState: ClusterSyncState; submitted: Table[string, string];
+    readOnly: bool): VNode =
+  let defaultMode =
+    if job.isClusterManaged and job.placementMode.len > 0: job.placementMode
+    else: "local"
+  let selectedMode = submitted.getOrDefault("placement_mode", defaultMode)
+  let selectedTarget = submitted.getOrDefault("target_runner_id", job.targetRunnerId)
+  let runOnOnlineChecked =
+    if submitted.hasKey("placement_present"): submitted.getOrDefault("run_on_online") == "true"
+    else: job.runOnOnline
+  let expectedRev = submitted.getOrDefault("expected_catalog_revision",
+    $int64(syncState.catalogRevision))
+  let targetActive = selectedMode == "named_runner"
+  let onlineAllowed = selectedMode in ["primary_only", "named_runner"]
+  let allowLocal = not (isEditing and job.isClusterManaged)
+  let allowShared = (not isEditing or job.isClusterManaged) and isPrimaryEditorAvailable(cfg)
+  var targetFoundInRoster = false
+  for r in syncState.runners:
+    if r.runnerId == selectedTarget:
+      targetFoundInRoster = true
+
+  result = buildHtml(section(class = "execution-panel cluster-placement-panel",
+      `data-cluster-placement` = "true")):
+    tdiv(class = "schedule-panel-heading"):
+      tdiv:
+        icon("hub")
+        strong:
+          text "Cluster placement"
+      span:
+        text "Catalog rev " & expectedRev
+    input(`type` = "hidden", name = "placement_present", value = "true")
+    input(`type` = "hidden", name = "expected_catalog_revision", value = expectedRev)
+    fieldset(class = "cluster-placement-fieldset"):
+      legend:
+        text "EXECUTION PLACEMENT"
+      if allowLocal:
+        placementRadioOption("local", "Local only",
+          "Run only on this instance using the local scheduler",
+          selectedMode == "local", readOnly)
+      if allowShared or job.isClusterManaged:
+        placementRadioOption("primary_only", "Primary only",
+          "Shared job; runs only on the primary runner (" & primaryRunnerLabel(syncState.runners) & ")",
+          selectedMode == "primary_only", readOnly or not allowShared)
+        placementRadioOption("named_runner", "Named runner",
+          "Shared job; pinned to a specific enrolled runner",
+          selectedMode == "named_runner", readOnly or not allowShared)
+        placementRadioOption("any_runner", "Any ready runner",
+          "Shared job; claimed by whichever eligible ready runner wins the exclusive grant",
+          selectedMode == "any_runner", readOnly or not allowShared)
+    tdiv(class = "field-label", `data-placement-target-row` = "true"):
+      label(`for` = "placement-target-runner"):
+        text "TARGET RUNNER"
+      placementTargetSelect(syncState.runners, selectedTarget, targetFoundInRoster,
+        targetActive, readOnly)
+      small(id = "placement-target-help"):
+        text "Enrolled runners and their last reported readiness from catalog sync."
+      span(id = "placement-target-error", class = "field-error"):
+        text "Select an enrolled runner for named_runner placement."
+    tdiv(class = "hook-checkbox placement-online-row"):
+      placementOnlineInput(runOnOnlineChecked, onlineAllowed, readOnly)
+      label(`for` = "placement-run-on-online"):
+        text "Run once when pinned runner comes online"
+    small(id = "placement-online-hint"):
+      text (if onlineAllowed:
+        "Triggers one bounded occurrence when the pinned runner completes catalog sync and reports ready after startup or sustained disconnect."
+      else:
+        "Run-on-online is only valid for primary_only or named_runner placements.")
+    if isEditing and not job.isClusterManaged:
+      small:
+        text "Existing local jobs remain local. Create a new job to publish a shared cluster definition."
+    if job.isClusterManaged or allowShared:
+      small:
+        text "Shared jobs use overlap policy 'skip' and do not attach local lifecycle hooks or workflow links."
+
 proc jobNameField(name: string): VNode =
   buildHtml(label(class = "field-label")):
     span:
@@ -1428,6 +1768,10 @@ proc jobEditorPage(job: Job; isEditing: bool; error = ""; csrf = "";
     submitted: Table[string, string] = default(Table[string, string]);
     user = ""): string =
   let
+    cfg = activeAppConfig()
+    syncState = safeClusterSyncState()
+    readOnlySecondary = isEditing and job.isClusterManaged and not isPrimaryEditorAvailable(cfg)
+    showClusterPlacement = cfg.clusterEnabled or job.isClusterManaged
     pageTitle = if isEditing: "Edit " & job.displayName else: "Create New Execution Job"
     restarting = isEditing and runtimeState(job) == jsStopped
     pageIntro = if restarting:
@@ -1479,13 +1823,23 @@ proc jobEditorPage(job: Job; isEditing: bool; error = ""; csrf = "";
         text pageTitle
       p(class = "page-intro"):
         text pageIntro
+      if readOnlySecondary:
+        tdiv(class = "form-error", role = "alert", id = "cluster-readonly-notice"):
+          icon("lock")
+          text "Shared job definitions are read-only on secondary instances. Edit this definition on the primary instance (" &
+            primaryRunnerLabel(syncState.runners) & ")."
       if error.len > 0:
-        tdiv(class = "form-error"):
+        tdiv(class = "form-error", role = "alert"):
           icon("error")
           text error
+      let previewHxParams =
+        if showClusterPlacement:
+          "not csrf_token,organization_present,tags,environment,secret_refs,placement_present,placement_mode,target_runner_id,run_on_online,expected_catalog_revision"
+        else:
+          "not csrf_token,organization_present,tags,environment,secret_refs"
       form(id = "job-form", action = formAction, `method` = "post",
           `hx-get` = "/partials/job-preview",
-          `hx-params` = "not csrf_token,organization_present,tags,environment,secret_refs",
+          `hx-params` = previewHxParams,
           `hx-trigger` = "input changed delay:200ms, change",
           `hx-target` = "#dsl-preview", `hx-swap` = "outerHTML"):
         csrfField(csrf)
@@ -1651,6 +2005,8 @@ proc jobEditorPage(job: Job; isEditing: bool; error = ""; csrf = "";
               placeholder = "e.g. /srv/reporting")
             small:
               text "Leave empty to use the Metronome Web process directory. The directory must already exist on the server."
+        if showClusterPlacement:
+          clusterPlacementFields(job, isEditing, cfg, syncState, submitted, readOnlySecondary)
         organizationFields(job.id, submitted)
         resilienceFields(job, submitted)
         jobHookFields(job.id, submitted)
@@ -1673,11 +2029,12 @@ proc jobEditorPage(job: Job; isEditing: bool; error = ""; csrf = "";
                 text $job.throttleMs & "ms"
             input(`type` = "range", name = "throttle_ms", value = $job.throttleMs, min = "0", max = "5000", step = "100")
         tdiv(class = "form-actions"):
-          button(class = "primary-button deploy-button", `type` = "submit"):
-            icon(submitIcon)
-            text submitLabel
+          if not readOnlySecondary:
+            button(class = "primary-button deploy-button", `type` = "submit"):
+              icon(submitIcon)
+              text submitLabel
           a(class = "ghost-button cancel-button", href = cancelHref):
-            text "CANCEL"
+            text (if readOnlySecondary: "BACK TO JOB" else: "CANCEL")
     aside(class = "dsl-pane"):
       tdiv(class = "dsl-header"):
         span:
@@ -1720,20 +2077,26 @@ proc editJobPage*(job: Job; error = ""; csrf = "";
   ## Render a saved job or an invalid submission without discarding editor input.
   jobEditorPage(job, true, error, csrf, submitted, user = user)
 
-proc deleteJobPage*(id, csrf: string; user = ""; name = ""): string =
+proc deleteJobPage*(id, csrf: string; user = ""; name = ""; readOnlyMessage = ""): string =
   let jobName = if name.len > 0: name else: id
   let body = buildHtml(tdiv(class = "page-canvas centered-state")):
     h1:
       text "Delete " & jobName & "?"
-    p:
-      text "This permanently removes the job, its run history, and its logs. Any active command will be cancelled."
-    form(class = "form-actions", `method` = "post", action = "/jobs/" & id & "/delete"):
-      csrfField(csrf)
-      input(`type` = "hidden", name = "confirm", value = id)
+    if readOnlyMessage.len > 0:
+      p(class = "form-error", role = "alert"):
+        text readOnlyMessage
       a(class = "control-button", href = "/jobs/" & id):
-        text "Cancel"
-      button(class = "control-button control-stop", `type` = "submit"):
-        text "Delete job"
+        text "Back to job"
+    else:
+      p:
+        text "This permanently removes the job, its run history, and its logs. Any active command will be cancelled."
+      form(class = "form-actions", `method` = "post", action = "/jobs/" & id & "/delete"):
+        csrfField(csrf)
+        input(`type` = "hidden", name = "confirm", value = id)
+        a(class = "control-button", href = "/jobs/" & id):
+          text "Cancel"
+        button(class = "control-button control-stop", `type` = "submit"):
+          text "Delete job"
   document("Delete " & jobName, "jobs", body, false, csrf = csrf, user = user)
 
 proc playgroundResult*(jobs: seq[Job] = @[]; error = ""): VNode =

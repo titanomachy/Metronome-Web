@@ -602,3 +602,23 @@
 .host-capacity-values span, .host-capacity-values strong { display: block; font-size: .75rem; }
 .host-capacity-values strong { font-family: "JetBrains Mono", monospace; font-size: 1rem; margin-top: .25rem; }
 .host-capacity-chart { height: 180px; }
+
+/* Multi-site cluster status and placement controls */
+.cluster-status-banner { margin-bottom: 1rem; padding: .75rem 1rem; }
+.cluster-banner-row { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem .75rem; font-size: .8125rem; }
+.cluster-chip { display: inline-flex; align-items: center; padding: .15rem .5rem; border-radius: .375rem; border: 1px solid #2e3637; font-family: "JetBrains Mono", monospace; font-size: .75rem; }
+.cluster-placement-badge, .cluster-online-badge, .cluster-owner-badge, .cluster-warning-badge, .inventory-readonly-badge {
+  display: inline-flex; align-items: center; padding: .125rem .45rem; border-radius: .375rem; font-size: .7rem; font-family: "JetBrains Mono", monospace;
+}
+.cluster-placement-badge { border: 1px solid #00dce5; color: #00dce5; }
+.cluster-online-badge { border: 1px solid #00ff9d; color: #00ff9d; }
+.cluster-owner-badge { border: 1px solid #8b9eb0; color: #dce4e4; }
+.cluster-warning-badge { border: 1px solid #ffcc00; color: #ffcc00; }
+.inventory-readonly-badge { border: 1px solid #2e3637; color: #8b9eb0; }
+.cluster-placement-fieldset { display: grid; gap: .5rem; margin-bottom: .75rem; }
+.placement-option { display: flex; align-items: baseline; gap: .5rem; }
+.placement-option label { cursor: pointer; font-size: .875rem; }
+.cluster-placement-panel [hidden] { display: none; }
+.cluster-placement-panel .field-error { display: none; color: #ff657a; font-size: .75rem; }
+.cluster-placement-panel select:user-invalid ~ .field-error { display: block; }
+.cluster-detail-card { margin-bottom: 1rem; }
