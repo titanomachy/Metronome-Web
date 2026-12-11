@@ -7,7 +7,7 @@ import nim_sqlite
 import cluster_models, models, organization, schedule
 
 const
-  CoordinatorSchemaVersion* = 3
+  CoordinatorSchemaVersion* = 4
   MaxSharedJobs* = 1000
   MaxCatalogRunners* = 128
   MaxSharedJobDescriptionLen* = 2048
@@ -300,6 +300,26 @@ proc applyCoordinatorV3(db: DbConn) =
     )
   """)
 
+proc applyCoordinatorV4(db: DbConn) =
+  db.exec("""
+    CREATE TABLE IF NOT EXISTS coordinator_credentials (
+      id TEXT PRIMARY KEY,
+      cluster_id TEXT NOT NULL,
+      subject_type TEXT NOT NULL CHECK (subject_type IN ('runner', 'publisher', 'reconciler', 'admin')),
+      runner_id TEXT NOT NULL DEFAULT '',
+      capabilities TEXT NOT NULL,
+      token_prefix TEXT NOT NULL,
+      token_hash TEXT NOT NULL UNIQUE,
+      created_at TEXT NOT NULL,
+      last_used_at TEXT NOT NULL DEFAULT '',
+      revoked_at TEXT NOT NULL DEFAULT ''
+    )
+  """)
+  db.exec("""
+    CREATE INDEX IF NOT EXISTS idx_coordinator_credentials_runner
+    ON coordinator_credentials(runner_id, revoked_at)
+  """)
+
 proc migrateCoordinatorSchema(db: DbConn; appliedAt: string) =
   db.exec("""
     CREATE TABLE IF NOT EXISTS coordinator_schema_migrations (
@@ -331,6 +351,12 @@ proc migrateCoordinatorSchema(db: DbConn; appliedAt: string) =
       INSERT INTO coordinator_schema_migrations(version, name, applied_at)
       VALUES (3, ?, ?)
     """, "Exclusive grants, session fencing, and reconciliation audit", appliedAt)
+  if version < 4:
+    applyCoordinatorV4(db)
+    db.exec("""
+      INSERT INTO coordinator_schema_migrations(version, name, applied_at)
+      VALUES (4, ?, ?)
+    """, "Digest-only coordinator credentials and runner lifecycle", appliedAt)
 
 proc readIdentityRow(db: DbConn): Option[CoordinatorIdentity] =
   let rowOpt = db.one("""
@@ -628,7 +654,7 @@ proc getSharedJob*(store: CoordinatorStore; jobId: string): Option[SharedJobDefi
       return none(SharedJobDefinition)
     some(readSharedJobRow(rowOpt.get))
 
-proc bumpCatalogRevisionTx(db: DbConn; updatedAt: string): CatalogRevision =
+proc bumpCatalogRevisionTx*(db: DbConn; updatedAt: string): CatalogRevision =
   let current = db.value("SELECT catalog_revision FROM coordinator_identity WHERE singleton = 1").get.fromDb(int64)
   let nextRev = current + 1
   db.exec("""

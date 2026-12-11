@@ -31,10 +31,11 @@ proc parseUtcStamp(raw: string): DateTime =
 proc noopCallback(): Future[void] {.async, gcsafe.} =
   discard
 
-proc resolveCoordinatorTimezone*(name: string): Timezone =
+proc resolveCoordinatorTimezone*(name: string): Timezone {.gcsafe.} =
   if name.len == 0 or name == "UTC":
     return utc()
-  namedTimezone(name)
+  {.cast(gcsafe).}:
+    result = namedTimezone(name)
 
 proc nextCandidateUtc(job: Job; evalZone: Timezone;
     lastFiredUtc: Option[DateTime]; cursorUtc: DateTime): Option[DateTime] =

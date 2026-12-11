@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+### Multi-Site Category 05 — HTTPS protocol and enrollment
+
+- Upgrade coordinator storage to `CoordinatorSchemaVersion = 4` adding
+  `coordinator_credentials` with digest-only SHA-256 token storage and
+  constant-time verification in `src/coordinator_auth.nim`.
+- Implement capability-scoped credentials (`runner`, `publish`, `reconcile`,
+  `enroll`), primary and repeatable secondary enrollment, readiness updates,
+  drain, credential rotation, and runner retirement while preserving active
+  grants on their owners and retaining retired runner pins as unavailable.
+- Add shared JSON wire codec `src/coordinator_codec.nim`, expose versioned
+  `/api/v1/*` coordinator endpoints (conditional ETag `304`, pending work with
+  scoped durable stop directives, claims, reports, catalog CAS mutations,
+  fencing/reconciliation, and enrollment) in `src/coordinator.nim` with
+  per-thread SQLite connections, and add background scheduler ticks.
+- Add typed async HTTPS client `src/cluster_client.nim` with TLS certificate
+  and hostname verification, custom CA support, redirect rejection, bounded
+  response reads, monotonic request deadlines, socket cleanup, and jittered
+  outage backoff capped at 30 seconds.
+- Add `tests/test_coordinator_https.nim` (run by `nimble testCoordinator`)
+  exercising real Caddy v2 TLS proxying with a test CA, capability isolation,
+  invalid CA/hostname rejection, malformed/oversize payloads, redirects, and
+  stalled requests.
+
 ### Multi-Site Category 04 — Exclusive grants and recovery
 
 - Upgrade coordinator storage to `CoordinatorSchemaVersion = 3` adding `grants`

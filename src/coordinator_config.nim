@@ -2,7 +2,7 @@
 import std/[options, os, strutils]
 import confutils
 import confutils/toml/defs
-import cluster_models
+import cluster_models, coordinator_scheduler, coordinator_store
 
 const
   DefaultCoordinatorHost* = "127.0.0.1"
@@ -11,6 +11,7 @@ const
   DefaultCoordinatorDbPath* = "metronome-coordinator.db"
   DefaultCoordinatorWorkerThreads* = 4
   MaxCoordinatorWorkerThreads* = 64
+  DefaultCoordinatorTickIntervalMs* = 1000
 
 type
   CoordinatorConfig* = object
@@ -49,6 +50,24 @@ type
       name: "worker-threads"
     .}: int
 
+    timezoneName* {.
+      desc: "IANA timezone for cron and timer schedule evaluation (default UTC)"
+      defaultValue: DefaultCoordinatorTimezone
+      name: "timezone"
+    .}: string
+
+    dispatchWindowSeconds* {.
+      desc: "Bounded dispatch window in seconds for scheduled and manual occurrences (1..3600)"
+      defaultValue: DefaultDispatchWindowSeconds
+      name: "dispatch-window-seconds"
+    .}: int
+
+    tickIntervalMs* {.
+      desc: "Scheduler tick interval in milliseconds (0 disables background ticks)"
+      defaultValue: DefaultCoordinatorTickIntervalMs
+      name: "tick-interval-ms"
+    .}: int
+
 proc validateCoordinatorConfig*(config: CoordinatorConfig) =
   let host = config.listenHost.strip()
   if host.len == 0 or '\0' in host or host.find(Whitespace) >= 0:
@@ -63,6 +82,16 @@ proc validateCoordinatorConfig*(config: CoordinatorConfig) =
   if config.workerThreads notin 1..MaxCoordinatorWorkerThreads:
     raise newException(ValueError,
       "Coordinator worker-threads must be between 1 and " & $MaxCoordinatorWorkerThreads & ".")
+  try:
+    discard resolveCoordinatorTimezone(config.timezoneName)
+  except CatchableError as exc:
+    raise newException(ValueError, "Invalid coordinator timezone '" & config.timezoneName & "': " & exc.msg)
+  if config.dispatchWindowSeconds notin MinDispatchWindowSeconds..MaxDispatchWindowSeconds:
+    raise newException(ValueError,
+      "Coordinator dispatch-window-seconds must be between " & $MinDispatchWindowSeconds &
+      " and " & $MaxDispatchWindowSeconds & ".")
+  if config.tickIntervalMs notin 0..60_000:
+    raise newException(ValueError, "Coordinator tick-interval-ms must be between 0 and 60000.")
 
 proc loadCoordinatorConfig*(cmdLine: seq[string] = commandLineParams();
     quitOnFailure = false): CoordinatorConfig =

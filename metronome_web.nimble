@@ -51,8 +51,9 @@ proc runTests(coverage = false) =
 task test, "Run domain, host metrics, persistence, runtime, UI, DSL, security, config, and HTTP tests":
   runTests()
 
-task testCoordinator, "Run coordinator configuration and loopback HTTP smoke tests":
+task testCoordinator, "Run coordinator configuration, loopback, and Caddy HTTPS tests":
   exec "nimble --features:coordinator c -r --out:build/tests/test_coordinator tests/test_coordinator.nim"
+  exec "nimble --features:coordinator c -r --out:build/tests/test_coordinator_https tests/test_coordinator_https.nim"
 
 task testCoverage, "Run the Nim tests with GCC coverage instrumentation":
   if dirExists("build/coverage/nimcache"):
