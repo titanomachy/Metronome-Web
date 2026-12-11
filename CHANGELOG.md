@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### Multi-Site Category 03 — Shared schedule and occurrence storage
+
+- Upgrade coordinator storage to `CoordinatorSchemaVersion = 2` with
+  `scheduler_cursors`, `occurrences` (unique `(job_id, source_key)` and
+  expiry/job indexes), `manual_trigger_requests`, and
+  `occurrence_retention_watermarks`.
+- Add `src/coordinator_scheduler.nim` evaluating interval, cron, timer, and
+  one-shot schedules via `src/schedule.nim` using a persisted authority cursor,
+  documented coordinator timezone (`UTC` default) for cron/timer evaluation,
+  explicit IANA timezone preservation for one-shots, bounded dispatch window,
+  clock-rollback protection, and one-shot expiry settlement.
+- Supersede pending occurrences transactionally during catalog edits, pauses,
+  stops, and deletes; add idempotent manual trigger admission with bounded
+  request TTL, busy conflict reporting (`CoordinatorBusyError`), and retention
+  pruning that retains pending/granted/uncertain work and rejects stale replays.
+- Add `tests/test_coordinator_scheduler.nim` (registered in `nimble test`).
+
 ### Multi-Site Category 02 — Durable coordinator storage and catalog
 
 - Add versioned `nim_sqlite` coordinator storage in `src/coordinator_store.nim`

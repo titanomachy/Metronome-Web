@@ -7,18 +7,40 @@ import nim_sqlite
 import cluster_models, models, organization, schedule
 
 const
-  CoordinatorSchemaVersion* = 1
+  CoordinatorSchemaVersion* = 2
   MaxSharedJobs* = 1000
   MaxCatalogRunners* = 128
   MaxSharedJobDescriptionLen* = 2048
   MaxCatalogPayloadBytes* = 4 * 1024 * 1024
+  DefaultDispatchWindowSeconds* = 30
+  MinDispatchWindowSeconds* = 1
+  MaxDispatchWindowSeconds* = 3600
+  DefaultManualRequestTtlSeconds* = 3600
+  MaxPendingOccurrences* = 1000
 
 type
   CoordinatorStoreError* = object of CatchableError
   CoordinatorIdentityError* = object of CoordinatorStoreError
   CoordinatorValidationError* = object of CoordinatorStoreError
   CoordinatorConflictError* = object of CoordinatorStoreError
+  CoordinatorBusyError* = object of CoordinatorConflictError
   CoordinatorNotFoundError* = object of CoordinatorStoreError
+
+  SchedulerCursor* = object
+    jobId*: string
+    jobRevision*: JobRevision
+    lastEvaluatedAtUtc*: string
+    lastFiredAtUtc*: string
+    updatedAt*: string
+
+  ManualTriggerResult* = object
+    occurrence*: Occurrence
+    deduplicated*: bool
+
+  PruneOccurrencesResult* = object
+    prunedOccurrences*: int
+    prunedRequests*: int
+    watermarkUtc*: string
 
   CoordinatorIdentity* = object
     clusterId*: string
@@ -164,6 +186,64 @@ proc applyCoordinatorV1(db: DbConn) =
     )
   """)
 
+proc applyCoordinatorV2(db: DbConn) =
+  db.exec("""
+    CREATE TABLE IF NOT EXISTS scheduler_cursors (
+      job_id TEXT PRIMARY KEY REFERENCES shared_jobs(id) ON DELETE CASCADE,
+      job_revision INTEGER NOT NULL CHECK (job_revision >= 1),
+      last_evaluated_at_utc TEXT NOT NULL,
+      last_fired_at_utc TEXT NOT NULL DEFAULT '',
+      updated_at TEXT NOT NULL
+    )
+  """)
+  db.exec("""
+    CREATE TABLE IF NOT EXISTS occurrences (
+      id TEXT PRIMARY KEY,
+      cluster_id TEXT NOT NULL,
+      job_id TEXT NOT NULL,
+      job_revision INTEGER NOT NULL CHECK (job_revision >= 1),
+      catalog_revision INTEGER NOT NULL CHECK (catalog_revision >= 0),
+      trigger_kind TEXT NOT NULL CHECK (trigger_kind IN ('scheduled', 'manual', 'online')),
+      source_key TEXT NOT NULL,
+      state TEXT NOT NULL CHECK (state IN (
+        'pending', 'granted', 'completed', 'failed', 'timed_out',
+        'cancelled', 'skipped', 'expired', 'superseded', 'uncertain'
+      )),
+      scheduled_at_utc TEXT NOT NULL,
+      expires_at_utc TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE(job_id, source_key)
+    )
+  """)
+  db.exec("""
+    CREATE INDEX IF NOT EXISTS idx_occurrences_state_expiry
+    ON occurrences(state, expires_at_utc)
+  """)
+  db.exec("""
+    CREATE INDEX IF NOT EXISTS idx_occurrences_job_state
+    ON occurrences(job_id, state, scheduled_at_utc)
+  """)
+  db.exec("""
+    CREATE TABLE IF NOT EXISTS manual_trigger_requests (
+      request_id TEXT PRIMARY KEY,
+      job_id TEXT NOT NULL,
+      occurrence_id TEXT NOT NULL,
+      expires_at_utc TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    )
+  """)
+  db.exec("""
+    CREATE INDEX IF NOT EXISTS idx_manual_requests_expiry
+    ON manual_trigger_requests(expires_at_utc)
+  """)
+  db.exec("""
+    CREATE TABLE IF NOT EXISTS occurrence_retention_watermarks (
+      singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+      min_valid_request_at_utc TEXT NOT NULL DEFAULT ''
+    )
+  """)
+
 proc migrateCoordinatorSchema(db: DbConn; appliedAt: string) =
   db.exec("""
     CREATE TABLE IF NOT EXISTS coordinator_schema_migrations (
@@ -183,6 +263,12 @@ proc migrateCoordinatorSchema(db: DbConn; appliedAt: string) =
       INSERT INTO coordinator_schema_migrations(version, name, applied_at)
       VALUES (1, ?, ?)
     """, "Coordinator identity, runner registry, and shared catalog", appliedAt)
+  if version < 2:
+    applyCoordinatorV2(db)
+    db.exec("""
+      INSERT INTO coordinator_schema_migrations(version, name, applied_at)
+      VALUES (2, ?, ?)
+    """, "Shared scheduler cursors, occurrences, and manual triggers", appliedAt)
 
 proc readIdentityRow(db: DbConn): Option[CoordinatorIdentity] =
   let rowOpt = db.one("""
@@ -427,7 +513,7 @@ proc readSharedJobRow(row: ResultRow): SharedJobDefinition =
     )
   )
 
-proc readSharedJobsTx(db: DbConn): seq[SharedJobDefinition] =
+proc readSharedJobsTx*(db: DbConn): seq[SharedJobDefinition] =
   for row in db.iterate("""
     SELECT id, name, job_revision, kind, expression, interval_seconds,
            async_enabled, throttle_ms, state, description, execution_command,
@@ -606,6 +692,13 @@ proc registerRunner*(store: CoordinatorStore; runner: AuthenticatedRunner;
           "Runner identity, name, or primary role conflict: " & exc.msg)
       raise
 
+proc supersedePendingOccurrencesTx(db: DbConn; jobId, stamp: string) =
+  db.exec("""
+    UPDATE occurrences
+    SET state = 'superseded', updated_at = ?
+    WHERE job_id = ? AND state = 'pending'
+  """, stamp, jobId)
+
 proc upsertSharedJob*(store: CoordinatorStore; definition: SharedJobDefinition;
     expectedCatalogRevision: CatalogRevision; requestId: string;
     nowTime = now()): CatalogMutationResult {.gcsafe.} =
@@ -680,6 +773,24 @@ proc upsertSharedJob*(store: CoordinatorStore; definition: SharedJobDefinition;
             (if placement.runOnOnline: 1 else: 0), tagsJson, envJson, secretsJson,
             stamp, stamp)
         let newCatRev = bumpCatalogRevisionTx(store.db, stamp)
+        supersedePendingOccurrencesTx(store.db, job.id, stamp)
+        if existingRow.isSome:
+          # Reset the job cursor to the new revision at the edit timestamp so
+          # editing at a due boundary does not replay the superseded schedule.
+          store.db.exec("""
+            INSERT INTO scheduler_cursors(
+              job_id, job_revision, last_evaluated_at_utc, last_fired_at_utc, updated_at
+            ) VALUES (?, ?, ?, '', ?)
+            ON CONFLICT(job_id) DO UPDATE SET
+              job_revision = excluded.job_revision,
+              last_evaluated_at_utc = CASE
+                WHEN scheduler_cursors.last_evaluated_at_utc > excluded.last_evaluated_at_utc
+                THEN scheduler_cursors.last_evaluated_at_utc
+                ELSE excluded.last_evaluated_at_utc
+              END,
+              last_fired_at_utc = '',
+              updated_at = excluded.updated_at
+          """, job.id, int64(newJobRev), stamp, stamp)
         recordEditRequestTx(store.db, requestId, "upsert", job.id, payloadHash,
           newCatRev, newJobRev, stamp)
         result = CatalogMutationResult(
@@ -724,6 +835,8 @@ proc setSharedJobState*(store: CoordinatorStore; jobId: string; newState: JobSta
         WHERE id = ?
       """, $newState, int64(nextJobRev), stamp, jobId)
       let newCatRev = bumpCatalogRevisionTx(store.db, stamp)
+      if newState in {jsPaused, jsStopped}:
+        supersedePendingOccurrencesTx(store.db, jobId, stamp)
       recordEditRequestTx(store.db, requestId, "lifecycle", jobId, payloadHash,
         newCatRev, nextJobRev, stamp)
       result = CatalogMutationResult(
@@ -754,6 +867,7 @@ proc deleteSharedJob*(store: CoordinatorStore; jobId: string;
         raise newException(CoordinatorNotFoundError, "Unknown shared job: " & jobId)
       let finalJobRev = JobRevision(rowOpt.get[0].fromDb(int64))
       store.db.exec("DELETE FROM shared_jobs WHERE id = ?", jobId)
+      supersedePendingOccurrencesTx(store.db, jobId, stamp)
       let newCatRev = bumpCatalogRevisionTx(store.db, stamp)
       recordEditRequestTx(store.db, requestId, "delete", jobId, payloadHash,
         newCatRev, finalJobRev, stamp)
@@ -763,3 +877,259 @@ proc deleteSharedJob*(store: CoordinatorStore; jobId: string;
         jobId: jobId,
         deduplicated: false
       )
+
+proc occurrenceIdForSource*(jobId, sourceKey: string): string =
+  let digest = ($sha256.digest(jobId & "\0" & sourceKey)).toLowerAscii
+  "occ-" & digest[0 .. 23]
+
+proc readOccurrenceRow*(row: ResultRow): Occurrence =
+  let triggerRes = parseOccurrenceTrigger(row[5].fromDb(string))
+  let stateRes = parseOccurrenceState(row[7].fromDb(string))
+  if not triggerRes.ok:
+    raise newException(CoordinatorStoreError, triggerRes.rejection.message)
+  if not stateRes.ok:
+    raise newException(CoordinatorStoreError, stateRes.rejection.message)
+  Occurrence(
+    id: row[0].fromDb(string),
+    clusterId: row[1].fromDb(string),
+    jobId: row[2].fromDb(string),
+    jobRevision: JobRevision(row[3].fromDb(int64)),
+    catalogRevision: CatalogRevision(row[4].fromDb(int64)),
+    trigger: triggerRes.value,
+    sourceKey: row[6].fromDb(string),
+    state: stateRes.value,
+    scheduledAtUtc: row[8].fromDb(string),
+    expiresAtUtc: row[9].fromDb(string)
+  )
+
+proc getOccurrence*(store: CoordinatorStore; occurrenceId: string): Option[Occurrence] {.gcsafe.} =
+  {.cast(gcsafe).}:
+    let rowOpt = store.db.one("""
+      SELECT id, cluster_id, job_id, job_revision, catalog_revision,
+             trigger_kind, source_key, state, scheduled_at_utc, expires_at_utc
+      FROM occurrences WHERE id = ?
+    """, occurrenceId)
+    if rowOpt.isNone:
+      return none(Occurrence)
+    some(readOccurrenceRow(rowOpt.get))
+
+proc listPendingOccurrences*(store: CoordinatorStore; nowTime = now();
+    limit = MaxPendingOccurrences): seq[Occurrence] {.gcsafe.} =
+  {.cast(gcsafe).}:
+    let boundedLimit = clamp(limit, 1, MaxPendingOccurrences)
+    let nowStamp = utcNow(nowTime)
+    for row in store.db.iterate("""
+      SELECT id, cluster_id, job_id, job_revision, catalog_revision,
+             trigger_kind, source_key, state, scheduled_at_utc, expires_at_utc
+      FROM occurrences
+      WHERE state = 'pending' AND expires_at_utc > ?
+      ORDER BY scheduled_at_utc ASC, id ASC
+      LIMIT ?
+    """, nowStamp, boundedLimit):
+      result.add(readOccurrenceRow(row))
+
+proc listJobOccurrences*(store: CoordinatorStore; jobId: string;
+    limit = 100): seq[Occurrence] {.gcsafe.} =
+  {.cast(gcsafe).}:
+    let boundedLimit = clamp(limit, 1, MaxPendingOccurrences)
+    for row in store.db.iterate("""
+      SELECT id, cluster_id, job_id, job_revision, catalog_revision,
+             trigger_kind, source_key, state, scheduled_at_utc, expires_at_utc
+      FROM occurrences
+      WHERE job_id = ?
+      ORDER BY scheduled_at_utc ASC, id ASC
+      LIMIT ?
+    """, jobId, boundedLimit):
+      result.add(readOccurrenceRow(row))
+
+proc getSchedulerCursor*(store: CoordinatorStore; jobId: string): Option[SchedulerCursor] {.gcsafe.} =
+  {.cast(gcsafe).}:
+    let rowOpt = store.db.one("""
+      SELECT job_id, job_revision, last_evaluated_at_utc, last_fired_at_utc, updated_at
+      FROM scheduler_cursors WHERE job_id = ?
+    """, jobId)
+    if rowOpt.isNone:
+      return none(SchedulerCursor)
+    let row = rowOpt.get
+    some(SchedulerCursor(
+      jobId: row[0].fromDb(string),
+      jobRevision: JobRevision(row[1].fromDb(int64)),
+      lastEvaluatedAtUtc: row[2].fromDb(string),
+      lastFiredAtUtc: row[3].fromDb(string),
+      updatedAt: row[4].fromDb(string)
+    ))
+
+proc expirePendingOccurrencesTx*(db: DbConn; nowStamp: string): int =
+  ## Expire due pending occurrences and settle expired one-shot jobs as stopped.
+  var expiredOneShots: seq[string]
+  for row in db.iterate("""
+    SELECT DISTINCT o.job_id
+    FROM occurrences o
+    JOIN shared_jobs j ON j.id = o.job_id
+    WHERE o.state = 'pending' AND o.expires_at_utc <= ?
+      AND j.kind = 'one-shot' AND o.trigger_kind = 'scheduled'
+      AND j.job_revision = o.job_revision
+  """, nowStamp):
+    expiredOneShots.add(row[0].fromDb(string))
+  db.exec("""
+    UPDATE occurrences
+    SET state = 'expired', updated_at = ?
+    WHERE state = 'pending' AND expires_at_utc <= ?
+  """, nowStamp, nowStamp)
+  result = int(db.changes)
+  for jobId in expiredOneShots:
+    db.exec("""
+      UPDATE shared_jobs SET state = 'stopped', updated_at = ?
+      WHERE id = ? AND kind = 'one-shot' AND state != 'stopped'
+    """, nowStamp, jobId)
+
+proc expirePendingOccurrences*(store: CoordinatorStore; nowTime = now()): int {.gcsafe.} =
+  {.cast(gcsafe).}:
+    let nowStamp = utcNow(nowTime)
+    store.db.transaction(TransactionMode.immediate):
+      result = expirePendingOccurrencesTx(store.db, nowStamp)
+
+proc jobHasBlockingOccurrenceTx*(db: DbConn; jobId: string): bool =
+  db.value("""
+    SELECT COUNT(*) FROM occurrences
+    WHERE job_id = ? AND state IN ('pending', 'granted', 'uncertain')
+  """, jobId).get.fromDb(int) > 0
+
+proc enqueueManualTrigger*(store: CoordinatorStore; jobId, requestId: string;
+    nowTime = now(); dispatchWindowSeconds = DefaultDispatchWindowSeconds;
+    requestTtlSeconds = DefaultManualRequestTtlSeconds;
+    requestedAtUtc = ""): ManualTriggerResult {.gcsafe.} =
+  ## Idempotently enqueue a manual occurrence using the same occurrence model
+  ## as scheduled work. Rejects stopped jobs, busy jobs, and stale replayed
+  ## requests older than the durable pruning watermark.
+  {.cast(gcsafe).}:
+    let reqCheck = validateRequestId(requestId)
+    if not reqCheck.ok:
+      raise newException(CoordinatorValidationError, reqCheck.rejection.message)
+    if dispatchWindowSeconds notin MinDispatchWindowSeconds..MaxDispatchWindowSeconds:
+      raise newException(CoordinatorValidationError,
+        "Dispatch window must be between " & $MinDispatchWindowSeconds &
+        " and " & $MaxDispatchWindowSeconds & " seconds")
+    if requestTtlSeconds notin 1..86_400:
+      raise newException(CoordinatorValidationError,
+        "Manual trigger request TTL must be between 1 and 86400 seconds")
+    let nowStamp = utcNow(nowTime)
+    let effectiveRequestedAt = if requestedAtUtc.len > 0: requestedAtUtc else: nowStamp
+    let expiresStamp = utcNow(nowTime + initDuration(seconds = dispatchWindowSeconds))
+    let reqExpiresStamp = utcNow(nowTime + initDuration(seconds = requestTtlSeconds))
+    store.db.transaction(TransactionMode.immediate):
+      discard expirePendingOccurrencesTx(store.db, nowStamp)
+      let existingReq = store.db.one("""
+        SELECT job_id, occurrence_id, expires_at_utc
+        FROM manual_trigger_requests WHERE request_id = ?
+      """, requestId)
+      if existingReq.isSome:
+        let prevJobId = existingReq.get[0].fromDb(string)
+        let prevOccId = existingReq.get[1].fromDb(string)
+        let prevExpires = existingReq.get[2].fromDb(string)
+        if prevJobId != jobId:
+          raise newException(CoordinatorConflictError,
+            "Manual trigger request ID '" & requestId & "' was already used for another job")
+        if prevExpires <= nowStamp:
+          raise newException(CoordinatorConflictError,
+            "Manual trigger request ID '" & requestId & "' has expired")
+        let occRow = store.db.one("""
+          SELECT id, cluster_id, job_id, job_revision, catalog_revision,
+                 trigger_kind, source_key, state, scheduled_at_utc, expires_at_utc
+          FROM occurrences WHERE id = ?
+        """, prevOccId)
+        if occRow.isNone:
+          raise newException(CoordinatorConflictError,
+            "Manual trigger request ID '" & requestId & "' refers to a pruned occurrence")
+        return ManualTriggerResult(occurrence: readOccurrenceRow(occRow.get), deduplicated: true)
+
+      let watermarkRow = store.db.one("""
+        SELECT min_valid_request_at_utc FROM occurrence_retention_watermarks WHERE singleton = 1
+      """)
+      if watermarkRow.isSome:
+        let watermark = watermarkRow.get[0].fromDb(string)
+        if watermark.len > 0 and effectiveRequestedAt <= watermark:
+          raise newException(CoordinatorConflictError,
+            "Manual trigger request is older than the coordinator retention watermark")
+
+      let jobRow = store.db.one("""
+        SELECT job_revision, state FROM shared_jobs WHERE id = ?
+      """, jobId)
+      if jobRow.isNone:
+        raise newException(CoordinatorNotFoundError, "Unknown shared job: " & jobId)
+      let jobRev = JobRevision(jobRow.get[0].fromDb(int64))
+      let jobState = parseJobState(jobRow.get[1].fromDb(string))
+      if jobState == jsStopped:
+        raise newException(CoordinatorConflictError,
+          "Stopped job '" & jobId & "' rejects manual triggers")
+      if jobHasBlockingOccurrenceTx(store.db, jobId):
+        raise newException(CoordinatorBusyError,
+          "Job '" & jobId & "' already has a pending, active, or uncertain occurrence")
+
+      let catRev = CatalogRevision(
+        store.db.value("SELECT catalog_revision FROM coordinator_identity WHERE singleton = 1").get.fromDb(int64)
+      )
+      let sourceKey = "manual:" & requestId
+      let occId = occurrenceIdForSource(jobId, sourceKey)
+      store.db.exec("""
+        INSERT INTO occurrences(
+          id, cluster_id, job_id, job_revision, catalog_revision,
+          trigger_kind, source_key, state, scheduled_at_utc, expires_at_utc,
+          created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, 'manual', ?, 'pending', ?, ?, ?, ?)
+      """, occId, store.clusterId, jobId, int64(jobRev), int64(catRev),
+        sourceKey, nowStamp, expiresStamp, nowStamp, nowStamp)
+      store.db.exec("""
+        INSERT INTO manual_trigger_requests(
+          request_id, job_id, occurrence_id, expires_at_utc, created_at
+        ) VALUES (?, ?, ?, ?, ?)
+      """, requestId, jobId, occId, reqExpiresStamp, effectiveRequestedAt)
+      result = ManualTriggerResult(
+        occurrence: Occurrence(
+          id: occId,
+          clusterId: store.clusterId,
+          jobId: jobId,
+          jobRevision: jobRev,
+          catalogRevision: catRev,
+          trigger: otManual,
+          sourceKey: sourceKey,
+          state: osPending,
+          scheduledAtUtc: nowStamp,
+          expiresAtUtc: expiresStamp
+        ),
+        deduplicated: false
+      )
+
+proc pruneOccurrencesAndRequests*(store: CoordinatorStore; retentionCutoffUtc: string;
+    nowTime = now()): PruneOccurrencesResult {.gcsafe.} =
+  ## Prune terminal occurrences and expired manual trigger requests while
+  ## unconditionally retaining pending, granted, and uncertain work and
+  ## advancing the durable watermark to reject stale replays after pruning.
+  {.cast(gcsafe).}:
+    let nowStamp = utcNow(nowTime)
+    let effectiveWatermark = if retentionCutoffUtc <= nowStamp: retentionCutoffUtc else: nowStamp
+    store.db.transaction(TransactionMode.immediate):
+      store.db.exec("""
+        DELETE FROM occurrences
+        WHERE state NOT IN ('pending', 'granted', 'uncertain')
+          AND updated_at <= ?
+      """, retentionCutoffUtc)
+      result.prunedOccurrences = int(store.db.changes)
+      store.db.exec("""
+        DELETE FROM manual_trigger_requests
+        WHERE expires_at_utc <= ? OR created_at <= ?
+      """, nowStamp, retentionCutoffUtc)
+      result.prunedRequests = int(store.db.changes)
+      store.db.exec("""
+        INSERT INTO occurrence_retention_watermarks(singleton, min_valid_request_at_utc)
+        VALUES (1, ?)
+        ON CONFLICT(singleton) DO UPDATE SET
+          min_valid_request_at_utc = CASE
+            WHEN occurrence_retention_watermarks.min_valid_request_at_utc > excluded.min_valid_request_at_utc
+            THEN occurrence_retention_watermarks.min_valid_request_at_utc
+            ELSE excluded.min_valid_request_at_utc
+          END
+      """, effectiveWatermark)
+      result.watermarkUtc = store.db.value(
+        "SELECT min_valid_request_at_utc FROM occurrence_retention_watermarks WHERE singleton = 1"
+      ).get.fromDb(string)

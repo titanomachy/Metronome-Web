@@ -35,7 +35,7 @@ task buildCoordinator, "Build the multi-site coordinator binary under build/":
   exec "nimble --features:coordinator c --out:build/metronome_coordinator src/coordinator.nim"
 
 proc runTests(coverage = false) =
-  for suite in ["test_cluster_models", "test_coordinator_store", "test_workflow", "test_workflow_runtime", "test_secrets",
+  for suite in ["test_cluster_models", "test_coordinator_store", "test_coordinator_scheduler", "test_workflow", "test_workflow_runtime", "test_secrets",
       "test_organization", "test_notifications", "test_system_metrics",
       "test_database", "test_runtime", "test_ui", "test_dsl", "test_security",
       "test_config", "test_http"]:

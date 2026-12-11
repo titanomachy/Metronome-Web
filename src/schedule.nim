@@ -99,7 +99,13 @@ proc scheduleBeater*(job: Job;
       throttleNum = high(int)
     )
   of jkTimer:
-    result = initTimerBeater(newTimer(job.expression), callback, id = job.id, throttleNum = high(int))
+    result = initTimerBeater(
+      newTimer(job.expression),
+      callback,
+      startTime = some(referenceTime),
+      id = job.id,
+      throttleNum = high(int)
+    )
   of jkOneShot:
     result = initBeater(oneShotTime(job, referenceTime), callback, id = job.id, throttleNum = high(int))
   case job.state
