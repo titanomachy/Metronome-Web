@@ -4,7 +4,8 @@
 ##   2. Environment variables (`PORT`, `HOST`, `METRONOME_DB`, etc.)
 ##   3. Configuration file (`metronome.cfg` if present, or `--config` / `METRONOME_CONFIG`)
 ##   4. Built-in defaults
-import std/[net, options, os, parsecfg, parseopt, streams, strutils, tables]
+import std/[net, options, os, parsecfg, parseopt, streams, strutils, tables, uri]
+import cluster_models
 
 const
   DefaultConfigPath* = "metronome.cfg"
@@ -15,6 +16,9 @@ const
   DefaultHistoryRows* = 10_000
   DefaultMaxConcurrentCommands* = 8
   DefaultMaxQueueSize* = 64
+  DefaultClusterPollIntervalMs* = 2_000
+  DefaultClusterMaxBackoffMs* = 30_000
+  DefaultClusterDispatchWindowSeconds* = 30
 
 type
   AppConfig* = object
@@ -30,6 +34,20 @@ type
     notificationAllowedHosts*: seq[string]
     secretKeyFile*: string
     authFile*: string
+    clusterEnabled*: bool
+    clusterId*: string
+    clusterRole*: string
+    clusterRunnerId*: string
+    clusterCoordinatorUrl*: string
+    clusterCaFile*: string
+    clusterRunnerTokenFile*: string
+    clusterPublishTokenFile*: string
+    clusterRunnerToken*: string ## Never written to metronome.cfg or rendered in HTML.
+    clusterPublishToken*: string ## Never written to metronome.cfg or rendered in HTML.
+    clusterPollIntervalMs*: int = DefaultClusterPollIntervalMs
+    clusterMaxBackoffMs*: int = DefaultClusterMaxBackoffMs
+    clusterDispatchWindowSeconds*: int = DefaultClusterDispatchWindowSeconds
+    clusterAllowInsecureLoopback*: bool
     showHelp*: bool
     hashPassword*: bool
 
@@ -42,6 +60,17 @@ type
     maxConcurrentCommands: Option[string]
     maxQueueSize: Option[string]
     authFile: Option[string]
+    clusterEnabled: Option[string]
+    clusterId: Option[string]
+    clusterRole: Option[string]
+    clusterRunnerId: Option[string]
+    clusterCoordinatorUrl: Option[string]
+    clusterCaFile: Option[string]
+    clusterRunnerTokenFile: Option[string]
+    clusterPublishTokenFile: Option[string]
+    clusterPollIntervalMs: Option[string]
+    clusterMaxBackoffMs: Option[string]
+    clusterDispatchWindowSeconds: Option[string]
     showHelp: bool
     hashPassword: bool
 
@@ -71,7 +100,18 @@ proc configsMatch*(a, b: AppConfig): bool =
     a.secretKeyFile == b.secretKeyFile and
     a.maxConcurrentCommands == b.maxConcurrentCommands and
     a.maxQueueSize == b.maxQueueSize and
-    a.notificationAllowedHosts == b.notificationAllowedHosts
+    a.notificationAllowedHosts == b.notificationAllowedHosts and
+    a.clusterEnabled == b.clusterEnabled and
+    a.clusterId == b.clusterId and
+    a.clusterRole == b.clusterRole and
+    a.clusterRunnerId == b.clusterRunnerId and
+    a.clusterCoordinatorUrl == b.clusterCoordinatorUrl and
+    a.clusterCaFile == b.clusterCaFile and
+    a.clusterRunnerTokenFile == b.clusterRunnerTokenFile and
+    a.clusterPublishTokenFile == b.clusterPublishTokenFile and
+    a.clusterPollIntervalMs == b.clusterPollIntervalMs and
+    a.clusterMaxBackoffMs == b.clusterMaxBackoffMs and
+    a.clusterDispatchWindowSeconds == b.clusterDispatchWindowSeconds
 
 proc usageText*(): string =
   """Metronome Web — dashboard for the Metronome job scheduler
@@ -200,6 +240,28 @@ proc parseCli(args: seq[string]): CliOverrides =
           result.authFile = some("")
       of "debug":
         result.debug = some(if tok.val.len == 0: "true" else: tok.val)
+      of "cluster-enabled":
+        result.clusterEnabled = some(if tok.val.len == 0: "true" else: tok.val)
+      of "cluster-id":
+        result.clusterId = some(takeRequiredValue("--cluster-id", tok.val))
+      of "cluster-role":
+        result.clusterRole = some(takeRequiredValue("--cluster-role", tok.val))
+      of "cluster-runner-id":
+        result.clusterRunnerId = some(takeRequiredValue("--cluster-runner-id", tok.val))
+      of "cluster-coordinator-url":
+        result.clusterCoordinatorUrl = some(takeRequiredValue("--cluster-coordinator-url", tok.val))
+      of "cluster-ca-file":
+        result.clusterCaFile = some(takeRequiredValue("--cluster-ca-file", tok.val))
+      of "cluster-runner-token-file":
+        result.clusterRunnerTokenFile = some(takeRequiredValue("--cluster-runner-token-file", tok.val))
+      of "cluster-publish-token-file":
+        result.clusterPublishTokenFile = some(takeRequiredValue("--cluster-publish-token-file", tok.val))
+      of "cluster-poll-interval-ms":
+        result.clusterPollIntervalMs = some(takeRequiredValue("--cluster-poll-interval-ms", tok.val))
+      of "cluster-max-backoff-ms":
+        result.clusterMaxBackoffMs = some(takeRequiredValue("--cluster-max-backoff-ms", tok.val))
+      of "cluster-dispatch-window-seconds":
+        result.clusterDispatchWindowSeconds = some(takeRequiredValue("--cluster-dispatch-window-seconds", tok.val))
       else:
         let prefix = if tok.kind == cmdShortOption: "-" else: "--"
         raise newException(ValueError, "Unknown option: " & prefix & tok.key)
@@ -242,7 +304,7 @@ proc applyConfigFile(cfg: var AppConfig; path: string) =
       raise newException(ValueError,
         "Top-level keys are not supported in " & path &
         "; place keys under [server], [database], [runtime], or [auth]")
-    if section notin ["server", "database", "runtime", "auth", "notifications", "secrets"]:
+    if section notin ["server", "database", "runtime", "auth", "notifications", "secrets", "cluster"]:
       raise newException(ValueError,
         "Unknown section [" & rawSection & "] in " & path)
     for rawKey, rawValue in entries.pairs:
@@ -294,6 +356,33 @@ proc applyConfigFile(cfg: var AppConfig; path: string) =
         else:
           raise newException(ValueError,
             "Unknown key '" & rawKey & "' in [auth] of " & path)
+      of "cluster":
+        case key
+        of "enabled":
+          cfg.clusterEnabled = parseStrictBool(value, "cluster.enabled", path)
+        of "cluster_id":
+          cfg.clusterId = value
+        of "role":
+          cfg.clusterRole = value.toLowerAscii()
+        of "runner_id":
+          cfg.clusterRunnerId = value
+        of "coordinator_url":
+          cfg.clusterCoordinatorUrl = value
+        of "ca_file":
+          cfg.clusterCaFile = value
+        of "runner_token_file":
+          cfg.clusterRunnerTokenFile = value
+        of "publish_token_file":
+          cfg.clusterPublishTokenFile = value
+        of "poll_interval_ms":
+          cfg.clusterPollIntervalMs = parseStrictPositiveInt(value, "cluster.poll_interval_ms", path)
+        of "max_backoff_ms":
+          cfg.clusterMaxBackoffMs = parseStrictPositiveInt(value, "cluster.max_backoff_ms", path)
+        of "dispatch_window_seconds":
+          cfg.clusterDispatchWindowSeconds = parseStrictPositiveInt(value, "cluster.dispatch_window_seconds", path)
+        else:
+          raise newException(ValueError,
+            "Unknown key '" & rawKey & "' in [cluster] of " & path)
       else:
         discard
 
@@ -339,6 +428,39 @@ proc applyEnv(cfg: var AppConfig) =
     cfg.secretKeyFile = getEnv("METRONOME_SECRET_KEY_FILE").strip()
   if existsEnv("METRONOME_AUTH_FILE"):
     cfg.authFile = getEnv("METRONOME_AUTH_FILE").strip()
+  if existsEnv("METRONOME_CLUSTER_ENABLED"):
+    cfg.clusterEnabled = parseStrictBool(getEnv("METRONOME_CLUSTER_ENABLED"),
+      "METRONOME_CLUSTER_ENABLED", "environment")
+  if existsEnv("METRONOME_CLUSTER_ID"):
+    cfg.clusterId = getEnv("METRONOME_CLUSTER_ID").strip()
+  if existsEnv("METRONOME_CLUSTER_ROLE"):
+    cfg.clusterRole = getEnv("METRONOME_CLUSTER_ROLE").strip().toLowerAscii()
+  if existsEnv("METRONOME_CLUSTER_RUNNER_ID"):
+    cfg.clusterRunnerId = getEnv("METRONOME_CLUSTER_RUNNER_ID").strip()
+  if existsEnv("METRONOME_CLUSTER_COORDINATOR_URL"):
+    cfg.clusterCoordinatorUrl = getEnv("METRONOME_CLUSTER_COORDINATOR_URL").strip()
+  if existsEnv("METRONOME_CLUSTER_CA_FILE"):
+    cfg.clusterCaFile = getEnv("METRONOME_CLUSTER_CA_FILE").strip()
+  if existsEnv("METRONOME_CLUSTER_RUNNER_TOKEN_FILE"):
+    cfg.clusterRunnerTokenFile = getEnv("METRONOME_CLUSTER_RUNNER_TOKEN_FILE").strip()
+  if existsEnv("METRONOME_CLUSTER_PUBLISH_TOKEN_FILE"):
+    cfg.clusterPublishTokenFile = getEnv("METRONOME_CLUSTER_PUBLISH_TOKEN_FILE").strip()
+  if existsEnv("METRONOME_CLUSTER_RUNNER_TOKEN"):
+    cfg.clusterRunnerToken = getEnv("METRONOME_CLUSTER_RUNNER_TOKEN").strip()
+  if existsEnv("METRONOME_CLUSTER_PUBLISH_TOKEN"):
+    cfg.clusterPublishToken = getEnv("METRONOME_CLUSTER_PUBLISH_TOKEN").strip()
+  if existsEnv("METRONOME_CLUSTER_POLL_INTERVAL_MS"):
+    cfg.clusterPollIntervalMs = parseStrictPositiveInt(
+      getEnv("METRONOME_CLUSTER_POLL_INTERVAL_MS"),
+      "METRONOME_CLUSTER_POLL_INTERVAL_MS", "environment")
+  if existsEnv("METRONOME_CLUSTER_MAX_BACKOFF_MS"):
+    cfg.clusterMaxBackoffMs = parseStrictPositiveInt(
+      getEnv("METRONOME_CLUSTER_MAX_BACKOFF_MS"),
+      "METRONOME_CLUSTER_MAX_BACKOFF_MS", "environment")
+  if existsEnv("METRONOME_CLUSTER_DISPATCH_WINDOW_SECONDS"):
+    cfg.clusterDispatchWindowSeconds = parseStrictPositiveInt(
+      getEnv("METRONOME_CLUSTER_DISPATCH_WINDOW_SECONDS"),
+      "METRONOME_CLUSTER_DISPATCH_WINDOW_SECONDS", "environment")
 
 proc envAppConfig*(): AppConfig =
   ## Load settings solely from environment variables and defaults, without
@@ -359,6 +481,64 @@ proc hasControlChars(value: string): bool =
   for ch in value:
     if ch in {'\x00'..'\x1f', '\x7f'}:
       return true
+
+proc resolveClusterToken*(directValue, filePath: string): string =
+  ## Resolve a cluster bearer token from an explicit environment value or a
+  ## regular file on disk. Returns empty if neither is configured.
+  if directValue.strip().len > 0:
+    return directValue.strip()
+  let path = filePath.strip()
+  if path.len == 0:
+    return ""
+  if not fileExists(path):
+    raise newException(ValueError, "Cluster credential file does not exist: " & path)
+  result = readFile(path).strip()
+  if result.len == 0:
+    raise newException(ValueError, "Cluster credential file is empty: " & path)
+
+proc validateClusterConfig*(cfg: AppConfig) =
+  if cfg.clusterPollIntervalMs notin 100..60_000:
+    raise newException(ValueError, "Cluster poll interval must be between 100 and 60000 ms")
+  if cfg.clusterMaxBackoffMs notin 1000..300_000:
+    raise newException(ValueError, "Cluster max backoff must be between 1000 and 300000 ms")
+  if cfg.clusterMaxBackoffMs < cfg.clusterPollIntervalMs:
+    raise newException(ValueError, "Cluster max backoff cannot be smaller than poll interval")
+  if cfg.clusterDispatchWindowSeconds notin 1..3600:
+    raise newException(ValueError, "Cluster dispatch window must be between 1 and 3600 seconds")
+  for pathVal in [cfg.clusterCaFile, cfg.clusterRunnerTokenFile, cfg.clusterPublishTokenFile]:
+    if pathVal.len > 1024 or pathVal.hasControlChars():
+      raise newException(ValueError, "Cluster file path contains invalid characters")
+  if not cfg.clusterEnabled:
+    return
+  let cidCheck = validateClusterId(cfg.clusterId)
+  if not cidCheck.ok:
+    raise newException(ValueError, "Cluster enabled: " & cidCheck.rejection.message)
+  let ridCheck = validateRunnerId(cfg.clusterRunnerId)
+  if not ridCheck.ok:
+    raise newException(ValueError, "Cluster enabled: " & ridCheck.rejection.message)
+  let roleCheck = parseRunnerRole(cfg.clusterRole)
+  if not roleCheck.ok:
+    raise newException(ValueError, "Cluster role must be 'primary' or 'secondary'")
+  let urlRaw = cfg.clusterCoordinatorUrl.strip()
+  if urlRaw.len == 0 or urlRaw.hasControlChars():
+    raise newException(ValueError, "Cluster coordinator URL is required when cluster mode is enabled")
+  let parsedUrl = parseUri(urlRaw)
+  if parsedUrl.hostname.len == 0 or parsedUrl.username.len > 0 or parsedUrl.password.len > 0:
+    raise newException(ValueError, "Cluster coordinator URL must be a valid host URL without embedded credentials")
+  if parsedUrl.scheme != "https" and
+      not (cfg.clusterAllowInsecureLoopback and parsedUrl.scheme == "http" and
+           parsedUrl.hostname.toLowerAscii() in ["127.0.0.1", "localhost", "::1"]):
+    raise newException(ValueError, "Cluster coordinator URL must use https://")
+  if cfg.clusterCaFile.strip().len > 0 and not fileExists(cfg.clusterCaFile.strip()):
+    raise newException(ValueError, "Cluster CA file does not exist: " & cfg.clusterCaFile.strip())
+  let runnerTok = resolveClusterToken(cfg.clusterRunnerToken, cfg.clusterRunnerTokenFile)
+  if runnerTok.len < 16:
+    raise newException(ValueError, "Cluster mode requires a runner credential (env or token file)")
+  if roleCheck.value == rrSecondary and
+      (cfg.clusterPublishToken.strip().len > 0 or cfg.clusterPublishTokenFile.strip().len > 0):
+    raise newException(ValueError, "Secondary runners must not configure a primary publish credential")
+  if roleCheck.value == rrPrimary and cfg.clusterPublishTokenFile.strip().len > 0:
+    discard resolveClusterToken(cfg.clusterPublishToken, cfg.clusterPublishTokenFile)
 
 proc validateConfigValues*(cfg: AppConfig) =
   let host = cfg.host.strip()
@@ -384,10 +564,12 @@ proc validateConfigValues*(cfg: AppConfig) =
     raise newException(ValueError, "Auth file path contains invalid characters")
   if auth.len > 0 and not fileExists(auth):
     raise newException(ValueError, "Auth file does not exist: " & auth)
+  validateClusterConfig(cfg)
 
 proc renderConfigFile*(cfg: AppConfig): string =
   ## Serialize AppConfig to clean std/parsecfg format.
-  let lines = [
+  ## Cluster credential values are NEVER serialized into metronome.cfg.
+  var lines = @[
     "# Metronome Web configuration (std/parsecfg format)",
     "# Precedence: CLI flags > environment variables > this config file > defaults",
     "",
@@ -415,6 +597,28 @@ proc renderConfigFile*(cfg: AppConfig): string =
     "file = " & escape(cfg.authFile.strip()),
     ""
   ]
+  if cfg.clusterEnabled or cfg.clusterId.len > 0 or cfg.clusterCoordinatorUrl.len > 0 or
+      cfg.clusterRunnerId.len > 0 or cfg.clusterRole.len > 0 or
+      cfg.clusterCaFile.len > 0 or cfg.clusterRunnerTokenFile.len > 0 or
+      cfg.clusterPublishTokenFile.len > 0 or
+      cfg.clusterPollIntervalMs != DefaultClusterPollIntervalMs or
+      cfg.clusterMaxBackoffMs != DefaultClusterMaxBackoffMs or
+      cfg.clusterDispatchWindowSeconds != DefaultClusterDispatchWindowSeconds:
+    lines.add([
+      "[cluster]",
+      "enabled = " & (if cfg.clusterEnabled: "true" else: "false"),
+      "cluster_id = " & escape(cfg.clusterId.strip()),
+      "role = " & escape(cfg.clusterRole.strip().toLowerAscii()),
+      "runner_id = " & escape(cfg.clusterRunnerId.strip()),
+      "coordinator_url = " & escape(cfg.clusterCoordinatorUrl.strip()),
+      "ca_file = " & escape(cfg.clusterCaFile.strip()),
+      "runner_token_file = " & escape(cfg.clusterRunnerTokenFile.strip()),
+      "publish_token_file = " & escape(cfg.clusterPublishTokenFile.strip()),
+      "poll_interval_ms = " & $cfg.clusterPollIntervalMs,
+      "max_backoff_ms = " & $cfg.clusterMaxBackoffMs,
+      "dispatch_window_seconds = " & $cfg.clusterDispatchWindowSeconds,
+      ""
+    ])
   lines.join("\n")
 
 proc writeAppConfig*(cfg: AppConfig; path = "") =
@@ -480,3 +684,28 @@ proc loadAppConfig*(args: seq[string] = @[];
     result.maxConcurrentCommands = parseRuntimeLimit(cli.maxConcurrentCommands.get(), "max_concurrent_commands")
   if cli.maxQueueSize.isSome:
     result.maxQueueSize = parseRuntimeLimit(cli.maxQueueSize.get(), "max_queue_size")
+  if cli.clusterEnabled.isSome:
+    result.clusterEnabled = parseStrictBool(cli.clusterEnabled.get(), "--cluster-enabled", "CLI")
+  if cli.clusterId.isSome:
+    result.clusterId = cli.clusterId.get().strip()
+  if cli.clusterRole.isSome:
+    result.clusterRole = cli.clusterRole.get().strip().toLowerAscii()
+  if cli.clusterRunnerId.isSome:
+    result.clusterRunnerId = cli.clusterRunnerId.get().strip()
+  if cli.clusterCoordinatorUrl.isSome:
+    result.clusterCoordinatorUrl = cli.clusterCoordinatorUrl.get().strip()
+  if cli.clusterCaFile.isSome:
+    result.clusterCaFile = cli.clusterCaFile.get().strip()
+  if cli.clusterRunnerTokenFile.isSome:
+    result.clusterRunnerTokenFile = cli.clusterRunnerTokenFile.get().strip()
+  if cli.clusterPublishTokenFile.isSome:
+    result.clusterPublishTokenFile = cli.clusterPublishTokenFile.get().strip()
+  if cli.clusterPollIntervalMs.isSome:
+    result.clusterPollIntervalMs = parseStrictPositiveInt(cli.clusterPollIntervalMs.get(),
+      "--cluster-poll-interval-ms", "CLI")
+  if cli.clusterMaxBackoffMs.isSome:
+    result.clusterMaxBackoffMs = parseStrictPositiveInt(cli.clusterMaxBackoffMs.get(),
+      "--cluster-max-backoff-ms", "CLI")
+  if cli.clusterDispatchWindowSeconds.isSome:
+    result.clusterDispatchWindowSeconds = parseStrictPositiveInt(cli.clusterDispatchWindowSeconds.get(),
+      "--cluster-dispatch-window-seconds", "CLI")

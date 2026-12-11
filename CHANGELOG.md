@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+### Multi-Site Category 06 — Local projection and execution guards
+
+- Add forward-only runner SQLite migration v8 (`CurrentSchemaVersion = 8`) in
+  `src/database.nim` adding managed job markers (`cluster_id`, `cluster_managed`,
+  `cluster_job_revision`, `placement_mode`, `target_runner_id`, `run_on_online`,
+  `cluster_retired`), `cluster_sync_state`, and `cluster_job_secret_refs`,
+  leaving existing jobs local.
+- Implement atomic `applyCatalogSnapshot` rejecting stale revisions,
+  wrong-cluster snapshots, and local ID/name collisions without overwriting
+  local jobs; retire removed managed jobs while preserving local run history,
+  and report specific local working-directory/secret/cluster blockers via
+  `localJobPrerequisiteErrors`.
+- Add opt-in `[cluster]` runner configuration to `src/config.nim` (preserving
+  CLI > env > file > defaults precedence, rejecting inconsistent settings, and
+  omitting credential plaintext from `metronome.cfg` and `/config`).
+- Add runner catalog sync and readiness polling in `src/cluster_sync.nim`
+  (default 2s healthy poll, jittered 30s max backoff, 30s default dispatch
+  window).
+- Guard local beater registration, direct triggers, lifecycle actions, bulk
+  actions, REST/UI local edits, Playground/import collisions, and workflow
+  references/execution/replay against managed jobs; add
+  `tests/test_cluster_projection.nim` (registered in `nimble test`).
+
 ### Multi-Site Category 05 — HTTPS protocol and enrollment
 
 - Upgrade coordinator storage to `CoordinatorSchemaVersion = 4` adding

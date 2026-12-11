@@ -120,7 +120,7 @@ proc executeNode(execution: ActiveWorkflow; index: int): Future[WorkflowNodeRun]
     let job = if node.kind == wnJob: getJob(node.jobId)
       else: Job(executionCommand: node.command, workingDirectory: node.workingDirectory,
         executionTimeoutMs: node.timeoutMs)
-    if node.kind == wnJob and job.id.len == 0:
+    if node.kind == wnJob and (job.id.len == 0 or job.isClusterManaged):
       result.status = wrLaunchError
     else:
       let outcome = await executeWorkflowCommand(WorkflowCommandRequest(job: job,
@@ -282,7 +282,7 @@ proc replayWorkflowRun*(runId: int; startNodeId: string): int =
   if source.isNone or source.get.completedAt.isNone:
     raise newException(ValueError, "Replay requires a retained completed workflow run")
   let graph = requiredWorkflow(source.get.workflowId)
-  validateWorkflowReferences(graph, listJobs().mapIt(it.id))
+  validateWorkflowReferences(graph, listJobs().filterIt(not it.isClusterManaged).mapIt(it.id))
   if not graph.nodes.anyIt(it.id == startNodeId):
     raise newException(ValueError, "Unknown replay node: " & startNodeId)
   var downstream = [startNodeId].toHashSet

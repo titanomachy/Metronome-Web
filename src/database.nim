@@ -4,14 +4,33 @@
 ## nim_sqlite 0.5.1's forward declarations lose GC-safety inference. The public
 ## I/O boundary asserts that effect locally: all handles, cached statements, and
 ## transaction bodies belong to this thread; no GC-managed data crosses threads.
-import std/[math, monotimes, options, os, sequtils, strutils, sysrand, times]
+import std/[json, math, monotimes, options, os, sequtils, sets, strutils, sysrand, times]
 import nim_sqlite
 
-import models, organization, workflow_models
+import cluster_models, coordinator_codec, coordinator_store, models, organization, workflow_models
 
-type JobConflictError* = object of ValueError
+type
+  JobConflictError* = object of ValueError
+
+  ClusterSyncState* = object
+    clusterId*: string
+    coordinatorId*: string
+    catalogRevision*: CatalogRevision
+    etag*: string
+    lastSyncAt*: string
+    lastError*: string
+    runners*: seq[AuthenticatedRunner]
+
+  SnapshotApplyResult* = object
+    applied*: bool
+    duplicate*: bool
+    catalogRevision*: CatalogRevision
+    upsertedJobs*: int
+    retiredJobs*: int
+    collisions*: seq[string]
 
 const
+  CurrentSchemaVersion* = 8
   DefaultDbPath = "metronome.db"
   HistoryRetentionDays* = 7 ## Maximum age of completed runs and log entries.
   MaxHistoryRows* = 10_000 ## Maximum retained rows in each history table.
@@ -527,7 +546,7 @@ proc migrateSchema(db: DbConn) =
     )
   """)
   let version = db.value("SELECT COALESCE(MAX(version), 0) FROM schema_migrations").get.fromDb(int)
-  if version > 7:
+  if version > CurrentSchemaVersion:
     raise newException(ValueError, "Database schema is newer than this application supports")
   if version < 1:
     initializeSchema(db)
@@ -578,6 +597,43 @@ proc migrateSchema(db: DbConn) =
     db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_name ON jobs(name)")
     db.exec("INSERT INTO schema_migrations(version, name, applied_at) VALUES (7, ?, ?)",
       "Separate job names from immutable IDs", timestamp())
+  if version < 8:
+    var columns: seq[string]
+    for row in db.iterate("PRAGMA table_info(jobs)"):
+      columns.add(row[1].fromDb(string))
+    for definition in [
+      "cluster_id TEXT NOT NULL DEFAULT ''",
+      "cluster_managed INTEGER NOT NULL DEFAULT 0",
+      "cluster_job_revision INTEGER NOT NULL DEFAULT 0",
+      "placement_mode TEXT NOT NULL DEFAULT 'local'",
+      "target_runner_id TEXT NOT NULL DEFAULT ''",
+      "run_on_online INTEGER NOT NULL DEFAULT 0",
+      "cluster_retired INTEGER NOT NULL DEFAULT 0"
+    ]:
+      if definition.split(' ')[0] notin columns:
+        db.exec("ALTER TABLE jobs ADD COLUMN " & definition)
+    db.exec("""
+      CREATE TABLE IF NOT EXISTS cluster_sync_state (
+        singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+        cluster_id TEXT NOT NULL DEFAULT '',
+        coordinator_id TEXT NOT NULL DEFAULT '',
+        catalog_revision INTEGER NOT NULL DEFAULT 0,
+        etag TEXT NOT NULL DEFAULT '',
+        last_sync_at TEXT NOT NULL DEFAULT '',
+        last_error TEXT NOT NULL DEFAULT '',
+        runners_json TEXT NOT NULL DEFAULT '[]'
+      )
+    """)
+    db.exec("""
+      CREATE TABLE IF NOT EXISTS cluster_job_secret_refs (
+        job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+        env_key TEXT NOT NULL,
+        secret_name TEXT NOT NULL,
+        PRIMARY KEY(job_id, env_key)
+      )
+    """)
+    db.exec("INSERT INTO schema_migrations(version, name, applied_at) VALUES (8, ?, ?)",
+      "Cluster managed job projections and sync state", timestamp())
 
 proc seedDemoData(db: DbConn) =
   let current = timestamp()
@@ -678,47 +734,62 @@ proc initDatabase*(path = ""; historyDays = 0; historyRows = 0) {.gcsafe.} =
       closeDatabase()
       raise
 
-proc rowToJob(row: ResultRow): Job =
-  let (id, name, kind, expression, intervalSeconds, asyncEnabled, throttleMs, state,
-       description, executionCommand, workingDirectory, createdAt, updatedAt,
-       executionTimeoutMs, overlapPolicy, maxRetries, retryDelayMs,
-       retryBackoff, jitterMs) = row.unpack((string, string, string, string, int, bool,
-         int, string, string, string, string, string, string, int, string,
-         int, int, string, int))
-  Job(id: id, name: name, kind: parseJobKind(kind), expression: expression,
-    intervalSeconds: intervalSeconds, asyncEnabled: asyncEnabled,
-    throttleMs: throttleMs, state: parseJobState(state), description: description,
-    executionCommand: executionCommand, workingDirectory: workingDirectory,
-    createdAt: createdAt, updatedAt: updatedAt, executionTimeoutMs: executionTimeoutMs,
-    overlapPolicy: parseOverlapPolicy(overlapPolicy), maxRetries: maxRetries,
-    retryDelayMs: retryDelayMs, retryBackoff: parseRetryBackoff(retryBackoff), jitterMs: jitterMs)
+const JobSelectColumns = """
+  id, name, job_type, expression, interval_seconds, async_enabled,
+  throttle_ms, state, description, execution_command,
+  working_directory, created_at, updated_at, execution_timeout_ms,
+  overlap_policy, max_retries, retry_delay_ms, retry_backoff, jitter_ms,
+  cluster_id, cluster_managed, cluster_job_revision, placement_mode,
+  target_runner_id, run_on_online, cluster_retired
+"""
 
-proc listJobs*(query = ""; tag = ""): seq[Job] {.gcsafe.} =
+proc rowToJob(row: ResultRow): Job =
+  Job(
+    id: row[0].fromDb(string),
+    name: row[1].fromDb(string),
+    kind: parseJobKind(row[2].fromDb(string)),
+    expression: row[3].fromDb(string),
+    intervalSeconds: row[4].fromDb(int),
+    asyncEnabled: row[5].fromDb(bool),
+    throttleMs: row[6].fromDb(int),
+    state: parseJobState(row[7].fromDb(string)),
+    description: row[8].fromDb(string),
+    executionCommand: row[9].fromDb(string),
+    workingDirectory: row[10].fromDb(string),
+    createdAt: row[11].fromDb(string),
+    updatedAt: row[12].fromDb(string),
+    executionTimeoutMs: row[13].fromDb(int),
+    overlapPolicy: parseOverlapPolicy(row[14].fromDb(string)),
+    maxRetries: row[15].fromDb(int),
+    retryDelayMs: row[16].fromDb(int),
+    retryBackoff: parseRetryBackoff(row[17].fromDb(string)),
+    jitterMs: row[18].fromDb(int),
+    clusterId: row[19].fromDb(string),
+    clusterManaged: row[20].fromDb(int) != 0,
+    clusterJobRevision: row[21].fromDb(int64),
+    placementMode: row[22].fromDb(string),
+    targetRunnerId: row[23].fromDb(string),
+    runOnOnline: row[24].fromDb(int) != 0,
+    clusterRetired: row[25].fromDb(int) != 0
+  )
+
+proc listJobs*(query = ""; tag = ""; includeRetired = false): seq[Job] {.gcsafe.} =
   {.cast(gcsafe).}:
     let db = databaseConnection()
     let pattern = "%" & query.multiReplace(("!", "!!"), ("%", "!%"), ("_", "!_")) & "%"
-    for row in db.iterate("""
-      SELECT id, name, job_type, expression, interval_seconds, async_enabled,
-             throttle_ms, state, description, execution_command,
-             working_directory, created_at, updated_at, execution_timeout_ms,
-             overlap_policy, max_retries, retry_delay_ms, retry_backoff, jitter_ms
+    for row in db.iterate("SELECT " & JobSelectColumns & """
       FROM jobs
-      WHERE (? = '' OR name LIKE ? ESCAPE '!' OR id LIKE ? ESCAPE '!' OR description LIKE ? ESCAPE '!')
+      WHERE (? = 1 OR cluster_retired = 0)
+        AND (? = '' OR name LIKE ? ESCAPE '!' OR id LIKE ? ESCAPE '!' OR description LIKE ? ESCAPE '!')
         AND (? = '' OR EXISTS (SELECT 1 FROM job_tags WHERE job_id = jobs.id AND tag = ?))
       ORDER BY CASE state WHEN 'running' THEN 0 WHEN 'paused' THEN 1 ELSE 2 END, name, id
-    """, query, pattern, pattern, pattern, tag, tag):
+    """, (if includeRetired: 1 else: 0), query, pattern, pattern, pattern, tag, tag):
       result.add rowToJob(row)
 
 proc getJob*(id: string): Job {.gcsafe.} =
   {.cast(gcsafe).}:
     let db = databaseConnection()
-    let row = db.one("""
-      SELECT id, name, job_type, expression, interval_seconds, async_enabled,
-             throttle_ms, state, description, execution_command,
-             working_directory, created_at, updated_at, execution_timeout_ms,
-             overlap_policy, max_retries, retry_delay_ms, retry_backoff, jitter_ms
-      FROM jobs WHERE id = ?
-    """, id)
+    let row = db.one("SELECT " & JobSelectColumns & " FROM jobs WHERE id = ?", id)
     if row.isSome:
       result = rowToJob(row.get)
 
@@ -1301,6 +1372,10 @@ proc jobOrganization*(jobId: string): JobOrganization {.gcsafe.} =
     for row in db.iterate("SELECT env_key, secret_name FROM job_secret_refs WHERE job_id = ? ORDER BY env_key", jobId):
       let (key, name) = row.unpack((string, string))
       result.secretRefs.add(SecretRef(envKey: key, secretName: name))
+    for row in db.iterate("SELECT env_key, secret_name FROM cluster_job_secret_refs WHERE job_id = ? ORDER BY env_key", jobId):
+      let (key, name) = row.unpack((string, string))
+      if not result.secretRefs.anyIt(it.envKey == key):
+        result.secretRefs.add(SecretRef(envKey: key, secretName: name))
 
 proc validateJobOrganization*(organization: JobOrganization) {.gcsafe.} =
   validateOrganization(organization)
@@ -1380,7 +1455,7 @@ proc saveWorkflowGraph*(workflow: Workflow) {.gcsafe.} =
     let db = databaseConnection()
     db.transaction(TransactionMode.immediate):
       var jobIds: seq[string]
-      for row in db.iterate("SELECT id FROM jobs"):
+      for row in db.iterate("SELECT id FROM jobs WHERE cluster_managed = 0"):
         jobIds.add row[0].fromDb(string)
       validateWorkflowReferences(workflow, jobIds)
       let current = timestamp()
@@ -1705,14 +1780,19 @@ proc validateDefinitions*(jobs: seq[ConfiguredJob]; workflows: seq[Workflow]) {.
   ## New-only import: validate the whole selection before any persistence/runtime
   ## changes. Incoming graphs may reference incoming jobs in the same bundle.
   {.cast(gcsafe).}:
-    var jobIds, jobNames, workflowIds: seq[string]
-    for existing in listJobs():
+    var jobIds, jobNames, workflowIds, localJobIds: seq[string]
+    for existing in listJobs(includeRetired = true):
       jobIds.add(existing.id)
       jobNames.add(existing.name)
+      if not existing.isClusterManaged:
+        localJobIds.add(existing.id)
     for definition in jobs:
       let id = definition.job.id
       if id in jobIds: raise newException(ValueError, "Import contains an existing or duplicate job ID")
+      if definition.job.isClusterManaged:
+        raise newException(ValueError, "Cluster-managed jobs cannot be imported directly as executable local jobs")
       jobIds.add(id)
+      localJobIds.add(id)
       let name = definition.job.displayName
       if name in jobNames: raise newException(ValueError, "Import contains an existing or duplicate job name")
       jobNames.add(name)
@@ -1722,7 +1802,7 @@ proc validateDefinitions*(jobs: seq[ConfiguredJob]; workflows: seq[Workflow]) {.
       if graph.id in workflowIds or getWorkflow(graph.id).isSome:
         raise newException(ValueError, "Import contains an existing or duplicate workflow ID")
       workflowIds.add(graph.id)
-      validateWorkflowReferences(graph, jobIds)
+      validateWorkflowReferences(graph, localJobIds)
 
 proc importDefinitions*(jobs: seq[ConfiguredJob]; workflows: seq[Workflow]) {.gcsafe.} =
   ## All-or-nothing insertion using synchronous nested savepoints. Register live
@@ -1734,3 +1814,264 @@ proc importDefinitions*(jobs: seq[ConfiguredJob]; workflows: seq[Workflow]) {.gc
       for definition in jobs:
         insertConfiguredJob(definition.job, definition.hooks, definition.organization)
       for graph in workflows: saveWorkflowGraph(graph)
+
+proc getClusterSyncState*(): ClusterSyncState {.gcsafe.} =
+  {.cast(gcsafe).}:
+    let db = databaseConnection()
+    let rowOpt = db.one("""
+      SELECT cluster_id, coordinator_id, catalog_revision, etag,
+             last_sync_at, last_error, runners_json
+      FROM cluster_sync_state WHERE singleton = 1
+    """)
+    if rowOpt.isNone:
+      return ClusterSyncState()
+    let row = rowOpt.get
+    result = ClusterSyncState(
+      clusterId: row[0].fromDb(string),
+      coordinatorId: row[1].fromDb(string),
+      catalogRevision: CatalogRevision(row[2].fromDb(int64)),
+      etag: row[3].fromDb(string),
+      lastSyncAt: row[4].fromDb(string),
+      lastError: row[5].fromDb(string)
+    )
+    let rawRunners = row[6].fromDb(string)
+    if rawRunners.len > 0:
+      try:
+        for item in parseJson(rawRunners):
+          result.runners.add(parseRunnerJson(item))
+      except CatchableError:
+        discard
+
+proc setClusterSyncError*(clusterId, message: string; atTime = timestamp()) {.gcsafe.} =
+  {.cast(gcsafe).}:
+    let db = databaseConnection()
+    db.transaction(TransactionMode.immediate):
+      db.exec("""
+        INSERT INTO cluster_sync_state(
+          singleton, cluster_id, coordinator_id, catalog_revision, etag,
+          last_sync_at, last_error, runners_json
+        ) VALUES (1, ?, '', 0, '', ?, ?, '[]')
+        ON CONFLICT(singleton) DO UPDATE SET
+          last_error = excluded.last_error
+      """, clusterId, atTime, message)
+
+proc applyCatalogSnapshot*(snapshot: CatalogSnapshot; expectedClusterId: string;
+    syncedAt = timestamp()): SnapshotApplyResult {.gcsafe.} =
+  ## Validate an entire coordinator catalog snapshot before applying it in one
+  ## synchronous transaction. Rejects wrong-cluster snapshots, stale catalog
+  ## revisions, and local ID/name collisions without overwriting local jobs.
+  ## Deletions retire managed projections while preserving local run history.
+  {.cast(gcsafe).}:
+    let cidCheck = validateClusterId(expectedClusterId)
+    if not cidCheck.ok:
+      raise newException(ValueError, cidCheck.rejection.message)
+    if snapshot.schemaVersion != ClusterCatalogSchemaVersion:
+      raise newException(ValueError, "Unsupported catalog snapshot schemaVersion")
+    if snapshot.clusterId != expectedClusterId:
+      raise newException(ValueError,
+        "Snapshot cluster '" & snapshot.clusterId & "' does not match configured cluster '" &
+        expectedClusterId & "'")
+
+    var incomingIds = initHashSet[string]()
+    var incomingNames = initHashSet[string]()
+    for def in snapshot.jobs:
+      let idErr = jobIdentityError(def.job.id)
+      if idErr.len > 0: raise newException(ValueError, idErr)
+      let nameErr = jobNameError(def.job.displayName)
+      if nameErr.len > 0: raise newException(ValueError, nameErr)
+      let execErr = structuralExecutionConfigurationError(def.job)
+      if execErr.len > 0: raise newException(ValueError, execErr)
+      let sharedCheck = validateSharedJobConstraints(def.job, def.placement)
+      if not sharedCheck.ok: raise newException(ValueError, sharedCheck.rejection.message)
+      if not def.placement.isManaged:
+        raise newException(ValueError, "Snapshot contains non-managed placement for job " & def.job.id)
+      if def.job.id in incomingIds:
+        raise newException(ValueError, "Snapshot contains duplicate job ID: " & def.job.id)
+      if def.job.displayName in incomingNames:
+        raise newException(ValueError, "Snapshot contains duplicate job name: " & def.job.displayName)
+      incomingIds.incl(def.job.id)
+      incomingNames.incl(def.job.displayName)
+
+    var runnersArr = newJArray()
+    for r in snapshot.runners:
+      runnersArr.add(runnerToJson(r))
+    let runnersJson = $runnersArr
+
+    let db = databaseConnection()
+    db.transaction(TransactionMode.immediate):
+      let syncRow = db.one("""
+        SELECT cluster_id, catalog_revision FROM cluster_sync_state WHERE singleton = 1
+      """)
+      if syncRow.isSome:
+        let prevCluster = syncRow.get[0].fromDb(string)
+        let prevRev = CatalogRevision(syncRow.get[1].fromDb(int64))
+        if prevCluster.len > 0 and prevCluster != expectedClusterId:
+          raise newException(ValueError,
+            "Database is already bound to cluster '" & prevCluster &
+            "', cannot apply snapshot for '" & expectedClusterId & "'")
+        if snapshot.catalogRevision < prevRev:
+          raise newException(ValueError,
+            "Stale catalog snapshot revision " & $snapshot.catalogRevision &
+            " is older than applied revision " & $prevRev)
+        if snapshot.catalogRevision == prevRev and prevCluster == expectedClusterId:
+          db.exec("""
+            UPDATE cluster_sync_state
+            SET last_sync_at = ?, last_error = '', runners_json = ?, etag = ?
+            WHERE singleton = 1
+          """, syncedAt, runnersJson, snapshot.etag)
+          return SnapshotApplyResult(
+            applied: false,
+            duplicate: true,
+            catalogRevision: snapshot.catalogRevision
+          )
+
+      # Detect collisions with non-managed local jobs or jobs from another cluster.
+      var collisions: seq[string]
+      for def in snapshot.jobs:
+        let idRow = db.one("""
+          SELECT cluster_managed, cluster_id, name FROM jobs WHERE id = ?
+        """, def.job.id)
+        if idRow.isSome:
+          let managed = idRow.get[0].fromDb(int) != 0
+          let rowCluster = idRow.get[1].fromDb(string)
+          if not managed or rowCluster != expectedClusterId:
+            collisions.add("Local job ID collision on '" & def.job.id & "'")
+        let nameRow = db.one("""
+          SELECT id, cluster_managed, cluster_id FROM jobs WHERE name = ? AND id != ?
+        """, def.job.displayName, def.job.id)
+        if nameRow.isSome:
+          let managed = nameRow.get[1].fromDb(int) != 0
+          let rowCluster = nameRow.get[2].fromDb(string)
+          if not managed or rowCluster != expectedClusterId:
+            collisions.add("Local job name collision on '" & def.job.displayName & "'")
+
+      if collisions.len > 0:
+        raise newException(JobConflictError, collisions.join("; "))
+
+      # Retire managed projections that were deleted on the coordinator while
+      # preserving local run history, aggregates, rollups, and logs.
+      var retiredCount = 0
+      for row in db.iterate("""
+        SELECT id, name FROM jobs
+        WHERE cluster_managed = 1 AND cluster_id = ? AND cluster_retired = 0
+      """, expectedClusterId):
+        let existingId = row[0].fromDb(string)
+        let existingName = row[1].fromDb(string)
+        if existingId notin incomingIds:
+          let suffix = " [retired:" & existingId[0 ..< min(8, existingId.len)] & "]"
+          let retiredName = if existingName.endsWith(suffix): existingName else: existingName & suffix
+          db.exec("""
+            UPDATE jobs
+            SET state = 'stopped', cluster_retired = 1, name = ?, updated_at = ?
+            WHERE id = ?
+          """, retiredName, syncedAt, existingId)
+          inc retiredCount
+
+      # Temporarily disambiguate managed names during swaps/renames inside this transaction.
+      for def in snapshot.jobs:
+        let clash = db.one("""
+          SELECT id FROM jobs
+          WHERE name = ? AND id != ? AND cluster_managed = 1 AND cluster_id = ?
+        """, def.job.displayName, def.job.id, expectedClusterId)
+        if clash.isSome:
+          let otherId = clash.get[0].fromDb(string)
+          db.exec("UPDATE jobs SET name = ? WHERE id = ?",
+            "__swap_" & otherId, otherId)
+
+      # Upsert all managed definitions in the snapshot.
+      for def in snapshot.jobs:
+        let job = def.job
+        let existing = db.one("SELECT created_at FROM jobs WHERE id = ?", job.id)
+        if existing.isSome:
+          db.exec("""
+            UPDATE jobs
+            SET name = ?, job_type = ?, expression = ?, interval_seconds = ?,
+                async_enabled = ?, throttle_ms = ?, state = ?, description = ?,
+                execution_command = ?, working_directory = ?, updated_at = ?,
+                execution_timeout_ms = ?, overlap_policy = ?, max_retries = ?,
+                retry_delay_ms = ?, retry_backoff = ?, jitter_ms = ?,
+                cluster_id = ?, cluster_managed = 1, cluster_job_revision = ?,
+                placement_mode = ?, target_runner_id = ?, run_on_online = ?,
+                cluster_retired = 0
+            WHERE id = ?
+          """, job.displayName, $job.kind, job.expression, job.intervalSeconds,
+            int(job.asyncEnabled), job.throttleMs, $job.state, job.description,
+            job.executionCommand, job.workingDirectory, syncedAt,
+            job.executionTimeoutMs, $job.overlapPolicy, job.maxRetries,
+            job.retryDelayMs, $job.retryBackoff, job.jitterMs,
+            expectedClusterId, int64(def.jobRevision), $def.placement.mode,
+            def.placement.targetRunnerId, int(def.placement.runOnOnline), job.id)
+        else:
+          db.exec("""
+            INSERT INTO jobs(
+              id, name, job_type, expression, interval_seconds, async_enabled,
+              throttle_ms, state, description, execution_command, working_directory,
+              created_at, updated_at, execution_timeout_ms, overlap_policy,
+              max_retries, retry_delay_ms, retry_backoff, jitter_ms,
+              cluster_id, cluster_managed, cluster_job_revision, placement_mode,
+              target_runner_id, run_on_online, cluster_retired
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, 0)
+          """, job.id, job.displayName, $job.kind, job.expression, job.intervalSeconds,
+            int(job.asyncEnabled), job.throttleMs, $job.state, job.description,
+            job.executionCommand, job.workingDirectory, syncedAt, syncedAt,
+            job.executionTimeoutMs, $job.overlapPolicy, job.maxRetries,
+            job.retryDelayMs, $job.retryBackoff, job.jitterMs,
+            expectedClusterId, int64(def.jobRevision), $def.placement.mode,
+            def.placement.targetRunnerId, int(def.placement.runOnOnline))
+
+        # Replicate tags, plain env bindings, and secret ref names (without FK failure on missing local secrets).
+        db.exec("DELETE FROM job_tags WHERE job_id = ?", job.id)
+        for tag in def.organization.tags:
+          db.exec("INSERT INTO job_tags VALUES (?, ?)", job.id, tag)
+        db.exec("DELETE FROM job_env WHERE job_id = ?", job.id)
+        for binding in def.organization.environment:
+          db.exec("INSERT INTO job_env VALUES (?, ?, ?)", job.id, binding.key, binding.value)
+        db.exec("DELETE FROM cluster_job_secret_refs WHERE job_id = ?", job.id)
+        for reference in def.organization.secretRefs:
+          db.exec("INSERT INTO cluster_job_secret_refs(job_id, env_key, secret_name) VALUES (?, ?, ?)",
+            job.id, reference.envKey, reference.secretName)
+
+      db.exec("""
+        INSERT INTO cluster_sync_state(
+          singleton, cluster_id, coordinator_id, catalog_revision, etag,
+          last_sync_at, last_error, runners_json
+        ) VALUES (1, ?, ?, ?, ?, ?, '', ?)
+        ON CONFLICT(singleton) DO UPDATE SET
+          cluster_id = excluded.cluster_id,
+          coordinator_id = excluded.coordinator_id,
+          catalog_revision = excluded.catalog_revision,
+          etag = excluded.etag,
+          last_sync_at = excluded.last_sync_at,
+          last_error = '',
+          runners_json = excluded.runners_json
+      """, expectedClusterId, snapshot.coordinatorId, int64(snapshot.catalogRevision),
+        snapshot.etag, syncedAt, runnersJson)
+
+      result = SnapshotApplyResult(
+        applied: true,
+        duplicate: false,
+        catalogRevision: snapshot.catalogRevision,
+        upsertedJobs: snapshot.jobs.len,
+        retiredJobs: retiredCount
+      )
+
+proc localJobPrerequisiteErrors*(job: Job; activeClusterId = "";
+    clusterEnabled = false): seq[string] {.gcsafe.} =
+  ## Inspect local runner prerequisites and cluster-state mismatches blocking
+  ## execution of a managed job. Returns empty when this runner can execute it.
+  {.cast(gcsafe).}:
+    if job.clusterRetired:
+      result.add("Job was retired from the cluster catalog")
+    if job.isClusterManaged:
+      if not clusterEnabled:
+        result.add("Cluster participation is disabled on this instance")
+      elif activeClusterId.len > 0 and job.clusterId != activeClusterId:
+        result.add("Job belongs to cluster '" & job.clusterId &
+          "', not configured cluster '" & activeClusterId & "'")
+    let dirErr = localExecutionConfigurationError(job)
+    if dirErr.len > 0:
+      result.add(dirErr)
+    let org = jobOrganization(job.id)
+    for reference in org.secretRefs:
+      if getEncryptedSecret(reference.secretName).isNone:
+        result.add("Missing local secret: " & reference.secretName)

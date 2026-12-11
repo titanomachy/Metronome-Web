@@ -345,6 +345,11 @@ proc saveJobChanges(ctx: Context) {.async, gcsafe.} =
     return
 
   existing.state = runtimeState(existing)
+  if existing.isClusterManaged:
+    resp htmlResponse(editJobPage(existing,
+      "Cluster-managed jobs cannot be overwritten locally.", ctx.csrfToken(),
+      ctx.submittedEditorFields(), ctx.requestUser()), Http409)
+    return
   var error = ""
   var job = jobFromForm(ctx, existing, error)
   # The editor may display the same interval using a different unit.

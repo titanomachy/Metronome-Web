@@ -249,6 +249,8 @@ proc executeWorkflowCommand*(request: WorkflowCommandRequest): Future[tuple[run:
   ## through the caller-owned control, including queued and retrying nodes.
   if request.control.cancelled:
     return (Run(status: "cancelled"), false)
+  if request.job.isClusterManaged:
+    return (Run(status: "failed", message: "Cluster-managed jobs cannot execute inside local workflows"), true)
   let admitted = enqueueOrLaunch(request.job)
   if admitted.isNone:
     return (Run(status: "skipped"), false)
@@ -277,6 +279,8 @@ proc executeWorkflowCommand*(request: WorkflowCommandRequest): Future[tuple[run:
 proc executeWithJitter(jobId: string; jitterMs: int; source = esManual): Future[void] {.async.} =
   let job = getJob(jobId)
   if job.id.len == 0: raise newException(ValueError, "Unknown job: " & jobId)
+  if job.isClusterManaged:
+    raise newException(ValueError, "Cluster-managed job '" & job.id & "' cannot execute through local triggers")
   if source == esScheduled and maintenancePolicy(jobId).suppressRuns:
     addLog(jobId, "info", "Scheduled execution suppressed by maintenance")
     emitJobEvent(jobId, heSkipped)
@@ -323,7 +327,7 @@ proc startBeater(beater: Beater) =
 
 proc registerJob*(job: Job; startImmediately = false) {.gcsafe.} =
   {.cast(gcsafe).}:
-    if job.id.len == 0 or beaters.hasKey(job.id):
+    if job.id.len == 0 or job.isClusterManaged or beaters.hasKey(job.id):
       return
     let beater = buildBeater(job)
     beaters[job.id] = beater
@@ -335,6 +339,12 @@ proc registerJob*(job: Job; startImmediately = false) {.gcsafe.} =
 proc replaceJob*(job: Job) {.gcsafe.} =
   ## Replace the registered beater while its stopped loop drains.
   {.cast(gcsafe).}:
+    if job.isClusterManaged:
+      if beaters.hasKey(job.id):
+        beaters[job.id].stop()
+        beaters.del(job.id)
+      cancelCommands(job.id)
+      return
     let replacement = buildBeater(job)
     if beaters.hasKey(job.id):
       beaters[job.id].stop()
@@ -425,6 +435,8 @@ proc jobLogLabel(id: string): string =
 proc pauseJob*(id: string): bool =
   ## Pause future launches without cancelling an active command. A stopped
   ## beater cannot be paused; return false without changing storage or logs.
+  if getJob(id).isClusterManaged:
+    return false
   result = beaters.hasKey(id) and beaters[id].state != bsStopped
   if result:
     beaters[id].pause()
@@ -434,6 +446,8 @@ proc pauseJob*(id: string): bool =
 
 proc resumeJob*(id: string): bool =
   ## Resume a paused beater. Stopped beaters require a saved replacement.
+  if getJob(id).isClusterManaged:
+    return false
   result = beaters.hasKey(id) and beaters[id].state != bsStopped
   if result:
     beaters[id].resume()
@@ -444,6 +458,8 @@ proc resumeJob*(id: string): bool =
 proc stopJob*(id: string): bool =
   ## Persist stopped state and request cancellation of commands and delays.
   ## Use stopRuntime to await all cancellations before tearing down services.
+  if getJob(id).isClusterManaged:
+    return false
   result = beaters.hasKey(id)
   if result:
     beaters[id].stop()
@@ -455,6 +471,8 @@ proc stopJob*(id: string): bool =
 proc deleteJob*(id: string): bool =
   ## Commit the cascade before changing runtime state. No dispatcher suspension
   ## occurs before the beater is detached and its active command cancelled.
+  if getJob(id).isClusterManaged:
+    raise newException(ValueError, "Cluster-managed jobs cannot be deleted locally.")
   if not deleteJobData(id):
     return false
   cancelJobHooks(id)
@@ -470,7 +488,8 @@ proc deleteJob*(id: string): bool =
 proc triggerJob*(id: string): bool =
   ## Admit atomically before returning; false means HTTP 409 with no launch.
   let job = getJob(id)
-  if job.id.len == 0 or (beaters.hasKey(id) and beaters[id].state == bsStopped): return false
+  if job.id.len == 0 or job.isClusterManaged or
+      (beaters.hasKey(id) and beaters[id].state == bsStopped): return false
   let admitted = enqueueOrLaunch(job)
   if admitted.isNone:
     emitJobEvent(id, heSkipped)

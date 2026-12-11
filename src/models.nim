@@ -50,6 +50,13 @@ type
     jitterMs*: int
     createdAt*: string
     updatedAt*: string
+    clusterId*: string
+    clusterManaged*: bool
+    clusterJobRevision*: int64
+    placementMode*: string = "local"
+    targetRunnerId*: string
+    runOnOnline*: bool
+    clusterRetired*: bool
 
   Run* = object
     id*: int
@@ -235,6 +242,10 @@ proc jobNameError*(name: string): string =
 
 proc displayName*(job: Job): string =
   if job.name.len > 0: job.name else: job.id
+
+proc isClusterManaged*(job: Job): bool =
+  job.clusterManaged or job.clusterId.len > 0 or
+    (job.placementMode.len > 0 and job.placementMode != "local")
 
 proc isJobRename*(existing, updated: Job): bool =
   if existing.name == updated.name:

@@ -61,6 +61,9 @@ proc updateJob(ctx: Context) {.async, gcsafe.} =
   if existing.job.id.len == 0:
     resp jsonResponse(%*{"error": "Job not found"}, Http404)
     return
+  if existing.job.isClusterManaged:
+    resp jsonResponse(%*{"error": "Cluster-managed jobs must be edited through the primary coordinator path"}, Http409)
+    return
   let definition = parseJobDefinition(ctx.payload(), existing.job)
   if definition.job.id != id: raise newException(ValueError, "Job ID must match URL")
   if isJobRename(existing.job, definition.job) and
@@ -78,8 +81,8 @@ proc removeJob(ctx: Context) {.async, gcsafe.} =
       resp jsonResponse(%*{"deleted": true})
     else:
       resp jsonResponse(%*{"error": "Job not found"}, Http404)
-  except ValueError:
-    resp jsonResponse(%*{"error": "Job is referenced by a workflow"}, Http409)
+  except ValueError as exc:
+    resp jsonResponse(%*{"error": exc.msg}, Http409)
 
 proc trigger(ctx: Context) {.async, gcsafe.} =
   let id = ctx.getPathParams("id")
