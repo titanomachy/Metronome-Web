@@ -85,10 +85,13 @@ Then open <http://127.0.0.1:8080>.
 ## Useful commands
 
 ```bash
-npm run watch:css  # rebuild Tailwind while editing
-nimble typecheck   # compile-check the application
-nimble test        # run domain, persistence, runtime, UI, security, config, and HTTP tests
-nimble testBrowser # verify real HTMX and browser interactions in Chromium
+npm run watch:css        # rebuild Tailwind while editing
+nimble typecheck         # compile-check the dashboard application
+nimble test              # run domain, persistence, runtime, UI, security, config, and HTTP tests
+nimble testBrowser       # verify real HTMX and browser interactions in Chromium
+nimble --features:coordinator install -d # install optional coordinator dependencies
+nimble buildCoordinator  # build build/metronome_coordinator (MummyNG + Sarcophagus + nim-confutils)
+nimble testCoordinator   # run coordinator config and loopback HTTP smoke tests
 ```
 
 ## Configuration
@@ -1200,6 +1203,8 @@ These paths are ignored by Git; tests do not compile executables into `tests/`.
 
 | Suite | Coverage |
 | --- | --- |
+| [`test_cluster_models.nim`](tests/test_cluster_models.nim) | Pure cluster placement, 1–4 runner roster/eligibility, claim/settlement/fencing policies, strict version/enum parsing, and structural vs. local definition checks |
+| [`test_coordinator.nim`](tests/test_coordinator.nim) | Optional coordinator target (`nimble testCoordinator`): `nim-confutils` + TOML config precedence/validation and MummyNG/Sarcophagus loopback JSON routes |
 | [`test_workflow.nim`](tests/test_workflow.nim) | Pure DAG/JSON validation, v5 migration rollback, atomic graphs, run snapshots, references, cascades and retention |
 | [`test_workflow_browser.mjs`](tests/test_workflow_browser.mjs) | HTML/SVG canvas coordinates, trusted pointer capture, cancelled gestures, bound edges, history, save/reload and live output/replay |
 | [`test_workflow_runtime.nim`](tests/test_workflow_runtime.nim) | Async DAG branches/joins, shared admission, context/secrets, cancellation, schedules, hooks, restart and atomic replay |

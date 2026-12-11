@@ -2,7 +2,7 @@
 ## uploaded Nim. JSON is lossless; DSL bundles include canonical JSON metadata
 ## because Metronome has no native workflow/resilience/environment declarations.
 import std/[json, strutils]
-import models, organization, playground, runtime, workflow_models, workflow_runtime
+import models, organization, playground, schedule, workflow_models, workflow_runtime
 
 type DefinitionBundle* = object
   jobs*: seq[ConfiguredJob]
@@ -53,17 +53,30 @@ proc jobToJson*(definition: ConfiguredJob): JsonNode =
       "onTimeout": hook.onTimeout, "onSkip": hook.onSkip, "onRecovery": hook.onRecovery,
       "failureThreshold": hook.failureThreshold}
 
-proc validateDefinition*(definition: ConfiguredJob) =
+proc validateDefinitionStructure*(definition: ConfiguredJob) =
+  ## Validate job fields, organization syntax, and Metronome schedule without
+  ## inspecting runner-local filesystem paths or local secret storage.
   let job = definition.job
   let identityError = if job.id.len > 0: jobIdentityError(job.id) else: ""
-  for error in [identityError, jobNameError(job.displayName), executionConfigurationError(job)]:
+  for error in [identityError, jobNameError(job.displayName),
+      structuralExecutionConfigurationError(job)]:
     if error.len > 0: raise newException(ValueError, error)
   if job.throttleMs notin 0..MaxCommandTimeoutMs:
     raise newException(ValueError, "Pre-run delay must be between 0 and 86400000 milliseconds")
   if job.kind == jkInterval and job.intervalSeconds notin 1..MaxIntervalSeconds:
     raise newException(ValueError, "Interval must be between 1 second and 365 days")
   validateOrganization(definition.organization)
-  validateJob(job)
+  validateJobSchedule(job)
+
+proc validateLocalDefinitionPrerequisites*(definition: ConfiguredJob) =
+  ## Validate runner-local prerequisites such as working-directory existence.
+  let localError = localExecutionConfigurationError(definition.job)
+  if localError.len > 0:
+    raise newException(ValueError, localError)
+
+proc validateDefinition*(definition: ConfiguredJob) =
+  validateDefinitionStructure(definition)
+  validateLocalDefinitionPrerequisites(definition)
 
 proc parseJobDefinition*(node: JsonNode; existing = Job()): ConfiguredJob =
   discard objectField(node, "executionCommand", JString)

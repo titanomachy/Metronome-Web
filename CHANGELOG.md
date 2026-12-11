@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+### Multi-Site Category 01 — Cluster types and Nim build
+
+- Add pure cluster domain types, strict version/enum/identity parsers, placement
+  JSON codec, and HTTP/SQLite/process-independent policy evaluators in
+  `src/cluster_models.nim` with explicit `PolicyResult[T]` rejections covering
+  1–4 enrolled runners, standalone local defaults, claims, settlement, fencing,
+  and pinned-runner online triggers.
+- Extract pure Metronome schedule validation and beater construction into
+  `src/schedule.nim` (re-exported by `src/runtime.nim`) and separate structural
+  execution/definition checks from runner-local working-directory checks in
+  `src/models.nim` and `src/exchange.nim` while preserving standalone JSON/DSL
+  import and lifecycle behavior.
+- Add an opt-in `feature "coordinator"` target in `metronome_web.nimble` pinning
+  MummyNG, Sarcophagus, `nim-confutils`, and `nim-toml-serialization` on Nim 2.x
+  ORC, with `src/coordinator_config.nim`, `src/coordinator.nim`
+  (`build/metronome_coordinator`), and a loopback HTTP smoke test
+  (`nimble testCoordinator`).
+
 ### Roadmap Category 10 — Host telemetry, PWA, and deployment
 
 - Add Linux memory usage and database/root filesystem usage beside load averages,

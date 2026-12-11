@@ -16,14 +16,26 @@ requires "metronome >= 0.5.2"
 requires "nimcrypto >= 0.7.3"
 requires "htmlparser >= 0.1.0"
 
+feature "coordinator":
+  requires "https://github.com/elcritch/MummyNG#f6dd1515efdddea50cb3791e56f31ff86099ff39"
+  requires "https://github.com/elcritch/sarcophagus#a644ff0a043e2151991ce829b737bdeeaee027c0"
+  requires "https://github.com/status-im/nim-confutils#db231921dad0ff8675f97243f592347f32720e02"
+  requires "https://github.com/status-im/nim-toml-serialization#9dbd2ccc5a3ac28b6ce332bdbd9a118b38991c2e"
+
 task dev, "Run the dashboard in development mode":
   exec "nimble c -r src/metronome_web.nim"
 
 task typecheck, "Compile-check the application":
   exec "nimble c --compileOnly src/metronome_web.nim"
 
+task typecheckCoordinator, "Compile-check the multi-site coordinator":
+  exec "nimble --features:coordinator c --compileOnly src/coordinator.nim"
+
+task buildCoordinator, "Build the multi-site coordinator binary under build/":
+  exec "nimble --features:coordinator c --out:build/metronome_coordinator src/coordinator.nim"
+
 proc runTests(coverage = false) =
-  for suite in ["test_workflow", "test_workflow_runtime", "test_secrets",
+  for suite in ["test_cluster_models", "test_workflow", "test_workflow_runtime", "test_secrets",
       "test_organization", "test_notifications", "test_system_metrics",
       "test_database", "test_runtime", "test_ui", "test_dsl", "test_security",
       "test_config", "test_http"]:
@@ -38,6 +50,9 @@ proc runTests(coverage = false) =
 
 task test, "Run domain, host metrics, persistence, runtime, UI, DSL, security, config, and HTTP tests":
   runTests()
+
+task testCoordinator, "Run coordinator configuration and loopback HTTP smoke tests":
+  exec "nimble --features:coordinator c -r --out:build/tests/test_coordinator tests/test_coordinator.nim"
 
 task testCoverage, "Run the Nim tests with GCC coverage instrumentation":
   if dirExists("build/coverage/nimcache"):

@@ -245,7 +245,8 @@ proc isJobRename*(existing, updated: Job): bool =
   settings.updatedAt = existing.updatedAt
   settings == existing
 
-proc executionConfigurationError*(job: Job): string =
+proc structuralExecutionConfigurationError*(job: Job): string =
+  ## Pure execution field validation with no host filesystem checks.
   let resilienceError = resilienceConfigurationError(job)
   if resilienceError.len > 0: return resilienceError
   if job.executionTimeoutMs notin 1..MaxCommandTimeoutMs:
@@ -256,8 +257,16 @@ proc executionConfigurationError*(job: Job): string =
     return "Use a command of at most 4096 characters without NUL bytes."
   if job.workingDirectory.len > 1024 or '\0' in job.workingDirectory:
     return "Use a working directory of at most 1024 characters without NUL bytes."
+
+proc localExecutionConfigurationError*(job: Job): string =
+  ## Runner-local execution prerequisite check against the local filesystem.
   if job.workingDirectory.len > 0 and not dirExists(job.workingDirectory):
     return "The configured working directory does not exist on this server."
+
+proc executionConfigurationError*(job: Job): string =
+  let structuralError = structuralExecutionConfigurationError(job)
+  if structuralError.len > 0: return structuralError
+  localExecutionConfigurationError(job)
 
 proc intervalAmount*(value, unit: string): tuple[amount, seconds: int] =
   let multiplier = case unit
