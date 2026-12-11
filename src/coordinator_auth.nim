@@ -3,7 +3,10 @@
 import std/[options, strutils, sysrand, times]
 import nimcrypto/sha2
 import nim_sqlite
-import cluster_models, coordinator_grants, coordinator_store
+import cluster_models, coordinator_grants, coordinator_store, models
+
+const
+  DefaultSustainedDisconnectSeconds* = 60
 
 type
   CoordinatorCapability* = enum
@@ -242,11 +245,31 @@ proc enrollRunner*(store: CoordinatorStore; req: EnrollRunnerRequest;
           "Runner identity, name, or primary role already enrolled: " & exc.msg)
       raise
 
+proc parseUtcOrZero(raw: string): Option[DateTime] =
+  if raw.len == 0:
+    return none(DateTime)
+  try:
+    some(parse(raw, "yyyy-MM-dd'T'HH:mm:ss'Z'", utc()))
+  except TimeParseError:
+    none(DateTime)
+
+proc runnerOnlineTransitionSeq*(store: CoordinatorStore; runnerId: string): int64 {.gcsafe.} =
+  {.cast(gcsafe).}:
+    let rowOpt = store.db.one("""
+      SELECT online_transition_seq FROM runner_online_state WHERE runner_id = ?
+    """, runnerId)
+    if rowOpt.isSome: rowOpt.get[0].fromDb(int64) else: 0'i64
+
 proc reportRunnerReadiness*(store: CoordinatorStore; runnerId, bootSessionId: string;
     appliedCatalogRevision: CatalogRevision; ready: bool;
-    nowTime = now()): AuthenticatedRunner {.gcsafe.} =
+    nowTime = now();
+    sustainedDisconnectSeconds = DefaultSustainedDisconnectSeconds;
+    dispatchWindowSeconds = DefaultDispatchWindowSeconds): AuthenticatedRunner {.gcsafe.} =
   ## Record an authenticated runner's boot session, applied catalog revision,
-  ## and local readiness state. Rejects retired runners and fenced sessions.
+  ## and local readiness state. Detects and persists online transitions on new
+  ## ready sessions or recovery after sustained loss of contact, deduplicating
+  ## brief reconnects and repeated heartbeats, and enqueues bounded `online`
+  ## occurrences for matching pinned jobs with skip-on-overlap.
   {.cast(gcsafe).}:
     let idCheck = validateRunnerId(runnerId)
     if not idCheck.ok:
@@ -256,8 +279,14 @@ proc reportRunnerReadiness*(store: CoordinatorStore; runnerId, bootSessionId: st
       raise newException(CoordinatorValidationError, bootCheck.rejection.message)
     if int64(appliedCatalogRevision) < 0:
       raise newException(CoordinatorValidationError, "Applied catalog revision must be non-negative")
-    let stamp = utcNow(nowTime)
+    let nowUtc = nowTime.utc
+    let stamp = utcNow(nowUtc)
+    let expiresStamp = utcNow(nowUtc + initDuration(seconds = clamp(
+      dispatchWindowSeconds, MinDispatchWindowSeconds, MaxDispatchWindowSeconds)))
+    let disconnectThreshold = max(1, sustainedDisconnectSeconds)
+
     store.db.transaction(TransactionMode.immediate):
+      discard expirePendingOccurrencesTx(store.db, stamp)
       if store.isSessionFenced(runnerId, bootSessionId):
         raise newException(CoordinatorConflictError,
           "Boot session '" & bootSessionId & "' is fenced and cannot report readiness")
@@ -292,6 +321,80 @@ proc reportRunnerReadiness*(store: CoordinatorStore; runnerId, bootSessionId: st
         appliedCatalogRevision: appliedCatalogRevision,
         ready: ready
       )
+
+      let currentCatRev = CatalogRevision(
+        store.db.value("SELECT catalog_revision FROM coordinator_identity WHERE singleton = 1").get.fromDb(int64)
+      )
+      let isFullyReady = ready and
+        (appliedCatalogRevision == currentCatRev) and
+        (statusRes.value == rsEnrolled)
+
+      let prevState = store.db.one("""
+        SELECT last_ready_boot_session_id, last_ready_at_utc, last_contact_at_utc,
+               online_transition_seq, currently_online
+        FROM runner_online_state WHERE runner_id = ?
+      """, runnerId)
+
+      var lastReadyBoot = ""
+      var lastReadyAt = ""
+      var lastContactAt = ""
+      var seqNum = 0'i64
+      if prevState.isSome:
+        lastReadyBoot = prevState.get[0].fromDb(string)
+        lastReadyAt = prevState.get[1].fromDb(string)
+        lastContactAt = prevState.get[2].fromDb(string)
+        seqNum = prevState.get[3].fromDb(int64)
+
+      var sustainedGap = false
+      if lastContactAt.len > 0:
+        let prevContact = parseUtcOrZero(lastContactAt)
+        if prevContact.isSome:
+          let gapSec = (nowUtc.toTime - prevContact.get.toTime).inSeconds
+          if gapSec >= int64(disconnectThreshold):
+            sustainedGap = true
+
+      let isNewOnlineTransition = isFullyReady and (
+        lastReadyBoot.len == 0 or
+        lastReadyBoot != bootSessionId or
+        sustainedGap
+      )
+
+      if isNewOnlineTransition:
+        inc seqNum
+        lastReadyBoot = bootSessionId
+        lastReadyAt = stamp
+        for def in readSharedJobsTx(store.db):
+          if def.job.state != jsRunning:
+            continue
+          if not shouldTriggerOnOnline(def.placement, result):
+            continue
+          if jobHasBlockingOccurrenceTx(store.db, def.job.id):
+            continue
+          let sourceKey = "online:" & runnerId & ":" & bootSessionId & ":" & $seqNum
+          let occId = occurrenceIdForSource(def.job.id, sourceKey)
+          store.db.exec("""
+            INSERT OR IGNORE INTO occurrences(
+              id, cluster_id, job_id, job_revision, catalog_revision,
+              trigger_kind, source_key, state, scheduled_at_utc, expires_at_utc,
+              created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, 'online', ?, 'pending', ?, ?, ?, ?)
+          """, occId, store.clusterId, def.job.id, int64(def.jobRevision),
+            int64(currentCatRev), sourceKey, stamp, expiresStamp, stamp, stamp)
+
+      store.db.exec("""
+        INSERT INTO runner_online_state(
+          runner_id, last_ready_boot_session_id, last_ready_at_utc,
+          last_contact_at_utc, online_transition_seq, currently_online, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(runner_id) DO UPDATE SET
+          last_ready_boot_session_id = excluded.last_ready_boot_session_id,
+          last_ready_at_utc = excluded.last_ready_at_utc,
+          last_contact_at_utc = excluded.last_contact_at_utc,
+          online_transition_seq = excluded.online_transition_seq,
+          currently_online = excluded.currently_online,
+          updated_at = excluded.updated_at
+      """, runnerId, lastReadyBoot, lastReadyAt, stamp, seqNum,
+        (if isFullyReady: 1 else: 0), stamp)
 
 proc drainRunner*(store: CoordinatorStore; runnerId: string;
     nowTime = now()): CatalogRevision {.gcsafe.} =

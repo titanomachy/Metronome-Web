@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+### Multi-Site Category 08 — Pinned-runner online triggers
+
+- Upgrade coordinator SQLite schema to v5 (`CoordinatorSchemaVersion = 5`)
+  adding `runner_online_state` to persist per-runner ready transition sequences,
+  boot sessions, and last-ready instants across coordinator restarts.
+- Add shared placement validation helper (`placementValidationError`) in
+  `src/cluster_models.nim` enforcing `run_on_online` only on `primary_only` and
+  `named_runner` definitions for both coordinator API and editor validation.
+- Update `reportRunnerReadiness` in `src/coordinator_auth.nim` to require
+  current catalog acknowledgement (`appliedCatalogRevision == currentCatalogRevision`)
+  and `ready == true` before persisting an online transition, deduplicating
+  brief reconnects/flapping while triggering on initial startup, new boot
+  sessions, or recovery after sustained loss of contact (`>= 60s` default).
+- Enqueue one bounded `otOnline` occurrence per ready transition through the
+  same occurrence/grant pipeline and skip-on-overlap rules while keeping
+  ordinary schedules independent; add `tests/test_online_triggers.nim`
+  (registered in `nimble test`).
+
 ### Multi-Site Category 07 — Granted execution and completion reporting
 
 - Upgrade runner SQLite schema to v9 (`CurrentSchemaVersion = 9`, `PRAGMA

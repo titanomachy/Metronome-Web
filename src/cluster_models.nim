@@ -516,6 +516,22 @@ proc placementToJson*(placement: JobPlacement): JsonNode =
     "runOnOnline": placement.runOnOnline
   }
 
+proc placementValidationError*(modeRaw, targetRunnerId: string;
+    runOnOnline: bool; enrolledRunners: openArray[AuthenticatedRunner] = @[]): string =
+  ## Editor-friendly validation helper for placement mode, target runner ID,
+  ## and optional pinned-runner online triggers.
+  let modeRes = parsePlacementMode(modeRaw)
+  if not modeRes.ok:
+    return modeRes.rejection.message
+  let checkRes = validatePlacement(JobPlacement(
+    mode: modeRes.value,
+    targetRunnerId: targetRunnerId.strip(),
+    runOnOnline: runOnOnline
+  ), enrolledRunners)
+  if not checkRes.ok:
+    return checkRes.rejection.message
+  ""
+
 proc parsePlacementJson*(node: JsonNode): PolicyResult[JobPlacement] =
   if node.kind != JObject:
     return rejectResult[JobPlacement](prInvalidPlacement, "Placement must be a JSON object.")

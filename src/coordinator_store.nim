@@ -7,7 +7,7 @@ import nim_sqlite
 import cluster_models, models, organization, schedule
 
 const
-  CoordinatorSchemaVersion* = 4
+  CoordinatorSchemaVersion* = 5
   MaxSharedJobs* = 1000
   MaxCatalogRunners* = 128
   MaxSharedJobDescriptionLen* = 2048
@@ -320,6 +320,19 @@ proc applyCoordinatorV4(db: DbConn) =
     ON coordinator_credentials(runner_id, revoked_at)
   """)
 
+proc applyCoordinatorV5(db: DbConn) =
+  db.exec("""
+    CREATE TABLE IF NOT EXISTS runner_online_state (
+      runner_id TEXT PRIMARY KEY REFERENCES runners(id),
+      last_ready_boot_session_id TEXT NOT NULL DEFAULT '',
+      last_ready_at_utc TEXT NOT NULL DEFAULT '',
+      last_contact_at_utc TEXT NOT NULL DEFAULT '',
+      online_transition_seq INTEGER NOT NULL DEFAULT 0,
+      currently_online INTEGER NOT NULL DEFAULT 0 CHECK (currently_online IN (0, 1)),
+      updated_at TEXT NOT NULL
+    )
+  """)
+
 proc migrateCoordinatorSchema(db: DbConn; appliedAt: string) =
   db.exec("""
     CREATE TABLE IF NOT EXISTS coordinator_schema_migrations (
@@ -357,6 +370,12 @@ proc migrateCoordinatorSchema(db: DbConn; appliedAt: string) =
       INSERT INTO coordinator_schema_migrations(version, name, applied_at)
       VALUES (4, ?, ?)
     """, "Digest-only coordinator credentials and runner lifecycle", appliedAt)
+  if version < 5:
+    applyCoordinatorV5(db)
+    db.exec("""
+      INSERT INTO coordinator_schema_migrations(version, name, applied_at)
+      VALUES (5, ?, ?)
+    """, "Pinned-runner online transition tracking", appliedAt)
 
 proc readIdentityRow(db: DbConn): Option[CoordinatorIdentity] =
   let rowOpt = db.one("""
