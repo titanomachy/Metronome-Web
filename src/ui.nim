@@ -1519,10 +1519,10 @@ proc jobPage*(job: Job; csrf = ""; role = admin; user = ""; runPage = 1): string
       metricCard("error", "FAILURES", $totals.failed, "metric-red")
       metricCard("history", "TOTAL RUNS", $totals.total, "")
     section(class = "detail-top-grid"):
+      configCard(job, role)
       tdiv(class = "detail-main-stack"):
         predictedTimeline(job)
         runTrends(job.id)
-      configCard(job, role)
     runHistory(job.id, runPage)
     logsPanel(job.id)
   document(job.displayName, "jobs", body, false, includeCharts = true, role = role, csrf = csrf, user = user)

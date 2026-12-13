@@ -568,15 +568,15 @@ suite "Metronome dashboard UI":
     check emptyAdmin.findAll("dialog").filterIt(it.attr("id") == "batch-delete-dialog").len == 0
     check emptyAdmin.findAll("td").anyIt(it.attr("class") == "inventory-empty" and it.attr("colspan") == "7")
 
-  test "job detail places KPI metrics above the fold and pairs forecast, trends, and config":
+  test "job detail puts metrics first and configuration before forecast and trends":
     let html = jobPage(getJob("tick"))
     let metricsPos = html.find("class=\"metrics-grid\"")
     let workspacePos = html.find("class=\"detail-top-grid\"")
+    let configPos = html.find("class=\"panel config-card\"")
     let timelinePos = html.find("class=\"panel timeline-card\"")
     let trendsPos = html.find("class=\"panel run-trends\"")
-    let configPos = html.find("class=\"panel config-card\"")
     check metricsPos > 0 and workspacePos > metricsPos
-    check timelinePos > workspacePos and trendsPos > timelinePos and configPos > trendsPos
+    check configPos > workspacePos and timelinePos > configPos and trendsPos > timelinePos
     let page = parseHtml(html)
     let items = page.findAll("div").filterIt(it.attr("class").contains("timeline-item"))
     check items.len == 5
