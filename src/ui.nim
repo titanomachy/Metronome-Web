@@ -10,10 +10,11 @@ const
   VersionLabel = MetronomeVersionLabel
   TelemetryPollInterval = "every 5s"
   TelemetryRequestOptions = """{"timeout": 5000}"""
+  InventoryPollInterval = "every 10s"
   # Keep the normal inventory on one page while retaining pagination for
   # larger installations. This also prevents state-grouped running jobs from
   # hiding the paused/failed rows in the default All view.
-  JobsPerPage = 25
+  JobsPerPage* = 25
 
 proc setAttrs(node: VNode; attrs: openArray[(string, string)]): VNode =
   for (key, value) in attrs:
@@ -647,54 +648,73 @@ proc jobKindName(kind: JobKind): string =
   of jkTimer: "Timer"
   of jkOneShot: "One-shot"
 
-proc inventoryCategory(job: Job; latest: Table[string, Run]): string =
-  case runtimeState(job)
+proc inventoryCategory(state: JobState; lastRunStatus: string): string =
+  case state
   of jsPaused: "paused"
   of jsStopped: "stopped"
   of jsRunning:
-    if latest.hasKey(job.id) and latest[job.id].status in ["failed", "timeout"]:
-      "failed"
-    else:
-      "running"
+    if lastRunStatus in ["failed", "timeout"]: "failed" else: "running"
 
-proc inventoryResult(job: Job; latest: Table[string, Run]): tuple[
+proc inventoryResult(state: JobState; lastRunStatus: string): tuple[
     tone, iconName, label: string] =
-  case runtimeState(job)
+  case state
   of jsPaused:
     ("inventory-result-paused", "pause_circle", "Paused")
   of jsStopped:
     ("inventory-result-neutral", "stop_circle", "Stopped")
   of jsRunning:
-    if not latest.hasKey(job.id):
+    case lastRunStatus
+    of "success":
+      ("inventory-result-success", "check_circle", "Success")
+    of "failed", "timeout":
+      ("inventory-result-failed", "error", lastRunStatus.capitalizeAscii())
+    of "cancelled":
+      ("inventory-result-paused", "stop_circle", "Cancelled")
+    of "paused":
+      ("inventory-result-paused", "pause_circle", "Paused")
+    else:
       ("inventory-result-neutral", "schedule", "Pending")
-    else:
-      case latest[job.id].status
-      of "success":
-        ("inventory-result-success", "check_circle", "Success")
-      of "failed", "timeout":
-        ("inventory-result-failed", "error", latest[job.id].status.capitalizeAscii())
-      of "cancelled":
-        ("inventory-result-paused", "stop_circle", "Cancelled")
-      of "paused":
-        ("inventory-result-paused", "pause_circle", "Paused")
-      else:
-        ("inventory-result-neutral", "schedule", "Pending")
 
-proc displayInventoryNextRun(job: Job): string =
-  let candidate = runtime.nextRun(job.id)
-  if candidate.isSome:
-    let seconds = max(0'i64, (candidate.get() - now()).inSeconds)
-    let hours = seconds div 3600
-    let minutes = (seconds mod 3600) div 60
-    let remaining = seconds mod 60
-    if hours > 0:
-      &"in {hours:02d}h {minutes:02d}m {remaining:02d}s"
-    else:
-      &"in {minutes:02d}m {remaining:02d}s"
-  elif runtimeState(job) in {jsPaused, jsStopped}:
-    "-"
+proc inventoryCountdown(milliseconds: int64): string =
+  let seconds = milliseconds div 1000
+  let hours = seconds div 3600
+  let minutes = (seconds mod 3600) div 60
+  let remaining = seconds mod 60
+  if hours > 0:
+    &"in {hours:02d}h {minutes:02d}m {remaining:02d}s"
   else:
-    "Pending"
+    &"in {minutes:02d}m {remaining:02d}s"
+
+proc inventoryNextRun(jobId: string; state: JobState; observedAt: DateTime): VNode =
+  let candidate = runtime.nextRun(jobId)
+  let milliseconds =
+    if candidate.isSome: max(0'i64, (candidate.get() - observedAt).inMilliseconds)
+    else: 0'i64
+  result = buildHtml(span(id = "inventory-next-" & jobId, `data-inventory-runtime` = "")):
+    if candidate.isSome:
+      text inventoryCountdown(milliseconds)
+    elif state == jsRunning:
+      text "Pending"
+    else:
+      text "-"
+  if candidate.isSome:
+    result.setAttr("data-inventory-next-ms", $milliseconds)
+
+proc inventoryRunStatus(jobId: string; state: JobState; lastRunStatus: string): VNode =
+  let tone = inventoryResult(state, lastRunStatus)
+  buildHtml(span(id = "inventory-status-" & jobId, class = "inventory-result " & tone.tone,
+      `data-inventory-runtime` = "", `data-inventory-category` = inventoryCategory(state, lastRunStatus))):
+    icon(tone.iconName)
+    text tone.label
+
+proc inventoryRuntimeUpdates*(jobIds: openArray[string]): string =
+  let observedAt = now()
+  for entry in jobRunStates(jobIds):
+    let state = runtimeState(entry.id, entry.state)
+    for node in [inventoryNextRun(entry.id, state, observedAt),
+        inventoryRunStatus(entry.id, state, entry.lastRunStatus)]:
+      node.setAttr("hx-swap-oob", "outerHTML")
+      result.add($node)
 
 proc inventoryQuery(query, statusFilter, kindFilter: string; page: int; tag = ""): string =
   result = encodeQuery([("q", query), ("status", statusFilter),
@@ -968,7 +988,8 @@ proc jobsInventory*(query = ""; statusFilter = "all"; kindFilter = "all";
   let latest = latestByJob(latestRuns())
   var filtered: seq[Job]
   for job in listJobs(query, tag):
-    if selectedStatus != "all" and inventoryCategory(job, latest) != selectedStatus:
+    if selectedStatus != "all" and
+        inventoryCategory(runtimeState(job), latest.getOrDefault(job.id).status) != selectedStatus:
       continue
     if selectedKind != "all" and $job.kind != selectedKind:
       continue
@@ -988,11 +1009,14 @@ proc jobsInventory*(query = ""; statusFilter = "all"; kindFilter = "all";
   let showSelection = role == admin
   let showActions = role >= operator
   let colCount = 5 + (if showSelection: 1 else: 0) + (if showActions: 1 else: 0)
+  let observedAt = now()
+  var visibleIds: seq[string]
   var deletableCount = 0
-  if showSelection:
-    for index in startIndex ..< endIndex:
-      if canDeleteInInventory(filtered[index], cfg):
-        inc deletableCount
+  for index in startIndex ..< endIndex:
+    let job = filtered[index]
+    visibleIds.add(job.id)
+    if showSelection and canDeleteInInventory(job, cfg):
+      inc deletableCount
 
   result = buildHtml(tdiv(class = "page-canvas jobs-page", id = "jobs-inventory-data")):
     section(class = "jobs-overview-header"):
@@ -1034,6 +1058,11 @@ proc jobsInventory*(query = ""; statusFilter = "all"; kindFilter = "all";
             button(class = "ghost-button", `type` = "submit"):
               text action.capitalizeAscii() & " tag"
     section(class = "inventory-panel"):
+      if visibleIds.len > 0:
+        # Keep a single poll outside the table so only the live fields swap.
+        tdiv(id = "jobs-runtime-poll", hidden = "",
+          `hx-get` = "/partials/jobs/runtime?" & encodeQuery([("ids", visibleIds.join(","))]),
+          `hx-trigger` = InventoryPollInterval, `hx-swap` = "none", `hx-request` = TelemetryRequestOptions)
       if showSelection and filtered.len > 0:
         batchDeleteBar(returnQuery, csrf, deletableCount)
       tdiv(class = "inventory-table-scroll", tabindex = "0", role = "region", `aria-label` = "Jobs inventory"):
@@ -1059,8 +1088,9 @@ proc jobsInventory*(query = ""; statusFilter = "all"; kindFilter = "all";
             else:
               for index in startIndex ..< endIndex:
                 let job = filtered[index]
-                let category = inventoryCategory(job, latest)
-                let resultTone = inventoryResult(job, latest)
+                let state = runtimeState(job)
+                let lastRunStatus = latest.getOrDefault(job.id).status
+                let category = inventoryCategory(state, lastRunStatus)
                 let deletable = canDeleteInInventory(job, cfg)
                 tr(class = "inventory-row inventory-row-" & category):
                   if showSelection:
@@ -1104,11 +1134,9 @@ proc jobsInventory*(query = ""; statusFilter = "all"; kindFilter = "all";
                     code(class = "inventory-schedule"):
                       text job.expression
                   td(class = "inventory-cell-next inventory-next-run"):
-                    text displayInventoryNextRun(job)
+                    inventoryNextRun(job.id, state, observedAt)
                   td(class = "inventory-cell-status"):
-                    span(class = "inventory-result " & resultTone.tone):
-                      icon(resultTone.iconName)
-                      text resultTone.label
+                    inventoryRunStatus(job.id, state, lastRunStatus)
                   if showActions:
                     td(class = "inventory-cell-actions"):
                       inventoryActions(job, csrf, returnQuery, role)

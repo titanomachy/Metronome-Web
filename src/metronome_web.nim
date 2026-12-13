@@ -934,6 +934,18 @@ proc batchDeleteJobs(ctx: Context) {.async, gcsafe.} =
 proc activityPartial(ctx: Context) {.async, gcsafe.} =
   resp htmlResponse($activityRows(ctx.queryParam("q", "").strip()))
 
+proc inventoryRuntimePartial(ctx: Context) {.async, gcsafe.} =
+  let ids = ctx.queryParam("ids").split(',', maxsplit = JobsPerPage)
+  if ids.len > JobsPerPage:
+    resp plainTextResponse("Too many jobs requested", Http400)
+    return
+  for id in ids:
+    let error = jobIdentityError(id)
+    if error.len > 0:
+      resp plainTextResponse(error, Http400)
+      return
+  resp htmlResponse(inventoryRuntimeUpdates(ids))
+
 proc logsPartial(ctx: Context) {.async, gcsafe.} =
   try:
     let filter = ctx.logFilterFromQuery()
@@ -1667,6 +1679,7 @@ proc newDashboardApp*(cfg: AppConfig; installShutdownHook = true): Prologue =
   app.addRoute("/jobs/{id}", saveJobChanges, HttpPost, middlewares = [requireRole(admin)])
   app.addRoute("/jobs/{id}/action", jobAction, HttpPost, middlewares = [requireRole(operator)])
   app.addRoute("/partials/activity", activityPartial, HttpGet)
+  app.addRoute("/partials/jobs/runtime", inventoryRuntimePartial, HttpGet)
   app.addRoute("/partials/logs", logsPartial, HttpGet)
   app.addRoute("/partials/runs/{id}", runOutputPartial, HttpGet)
   app.addRoute("/partials/server-status", serverStatusPartial, HttpGet)

@@ -1,8 +1,8 @@
-## Offline fixtures for browser polling/UTC checks; never starts the scheduler.
-import std/[options, os, strutils]
+## Offline fixtures for browser polling/UTC checks.
+import std/[asyncdispatch, options, os, strutils]
 import prologue
 import prologue/mocking
-import ../src/[database, metronome_web, models, secrets]
+import ../src/[database, metronome_web, models, runtime, secrets]
 import http_helpers
 
 proc main() =
@@ -28,6 +28,17 @@ proc main() =
   replaceJobOrganization("tick", JobOrganization(tags: @["ops"],
     environment: @[EnvBinding(key: "REGION", value: "eu=west")],
     secretRefs: @[SecretRef(envKey: "TOKEN", secretName: "browser-token")]))
+
+  let jobsUpdated = paramCount() > 1 and paramStr(2) == "jobs-updated"
+  if jobsUpdated:
+    for job in listJobs():
+      if job.id != "tick":
+        updateJobState(job.id, jsPaused)
+    initRuntime()
+    addRun("tick", "success", "Polled result", timestamp(), 0)
+  defer:
+    if jobsUpdated:
+      waitFor stopRuntime()
 
   let path = if paramCount() > 0: paramStr(1) else: "/"
   let app = newDashboardApp(installShutdownHook = false)

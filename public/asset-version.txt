@@ -1,1 +1,1 @@
-batch-job-delete-v1
+jobs-inventory-live-v1

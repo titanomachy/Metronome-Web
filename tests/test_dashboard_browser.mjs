@@ -24,6 +24,10 @@ const paths = ['/secrets', '/jobs', '/jobs?tag=ops', '/notifications', '/mainten
   ...telemetryPaths];
 const pages = Object.fromEntries(await Promise.all(paths.map(async (path) =>
   [pathKey(path), (await execute('./build/tests/dashboard_fixture', [path])).stdout])));
+const jobRuntimeUpdates = Object.fromEntries(await Promise.all(['/jobs', '/jobs?tag=ops'].map(async (path) => {
+  const poll = pages[path].match(/hx-get="(\/partials\/jobs\/runtime\?[^"]+)"/)[1];
+  return [pathKey(poll), (await execute('./build/tests/dashboard_fixture', [poll, 'jobs-updated'])).stdout];
+})));
 const scripts = Object.fromEntries(await Promise.all(Object.entries({
   '/app.js': 'public/app.js',
   '/htmx.min.js': 'node_modules/htmx.org/dist/htmx.min.js',
@@ -52,6 +56,9 @@ const server = createServer((request, response) => {
   } else if (telemetryPaths.includes(request.url) && !failedPolls.has(request.url)) {
     failedPolls.add(request.url);
     response.writeHead(503).end();
+  } else if (jobRuntimeUpdates[route]) {
+    response.setHeader('Content-Type', 'text/html');
+    response.end(jobRuntimeUpdates[route]);
   } else if (request.url.startsWith('/api/jobs/') || request.url.startsWith('/logs/export')) {
     response.setHeader('Content-Type', 'application/json');
     response.end(pages[route]);
@@ -79,7 +86,8 @@ try {
     const { stdout } = await execute(process.env.CHROMIUM || 'chromium', [
       '--headless', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage',
       '--no-first-run', '--no-default-browser-check', `--user-data-dir=${profile}`,
-      '--dump-dom', '--virtual-time-budget=12000',
+      '--dump-dom', path.startsWith('/jobs?') || path === '/jobs'
+        ? '--virtual-time-budget=16000' : '--virtual-time-budget=12000',
       `http://127.0.0.1:${server.address().port}${path}`,
     ], { env: { ...process.env, TZ: 'Pacific/Honolulu' }, timeout: 25000,
       maxBuffer: 2 * 1024 * 1024 });

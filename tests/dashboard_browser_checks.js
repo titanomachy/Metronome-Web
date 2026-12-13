@@ -29,6 +29,22 @@ document.addEventListener('DOMContentLoaded', async () => {
       const batchForm = document.getElementById('jobs-batch-delete-form');
       check(batchForm && new FormData(batchForm).get('csrf_token'), 'Batch delete form missing CSRF token');
       check(new FormData(batchForm).get('confirm') === 'batch-delete', 'Batch delete confirm token missing');
+      const tickRow = document.getElementById('inventory-status-tick').closest('.inventory-row');
+      check(document.getElementById('jobs-runtime-poll').getAttribute('hx-trigger') === 'every 10s',
+        'Inventory polling interval changed');
+      check(tickRow.querySelector('.inventory-result').textContent.includes('Failed'), 'Initial run status missing');
+      check(tickRow.querySelector('.inventory-next-run').textContent.trim() === 'Pending', 'Initial fire time missing');
+      const checkLiveUpdate = async () => {
+        await until(() => tickRow.querySelector('.inventory-result').textContent.includes('Success') &&
+          tickRow.querySelector('.inventory-next-run').textContent.trim().startsWith('in '));
+        check(tickRow.isConnected, 'Polling replaced the inventory row');
+        check(tickRow.classList.contains('inventory-row-running') &&
+          tickRow.querySelector('.inventory-state-running'), 'Polling left the failure styling behind');
+        const clock = document.getElementById('inventory-next-tick');
+        const countdown = clock.textContent;
+        await until(() => clock.textContent !== countdown);
+        check(clock.isConnected, 'Countdown waited for another poll');
+      };
       if (location.search.includes('tag=ops')) {
         check(document.querySelector('input[name="tag"]').value === 'ops', 'Exact tag filter lost');
         const rows = [...document.querySelectorAll('.inventory-row')];
@@ -38,6 +54,8 @@ document.addEventListener('DOMContentLoaded', async () => {
           check(new URL(form.action).searchParams.get('tag') === 'ops', 'Action lost tag filter');
           check(new FormData(form).get('csrf_token'), 'Bulk action lost CSRF token');
         }
+        await checkLiveUpdate();
+        check(document.querySelectorAll('.inventory-row').length === 1, 'Polling lost the tag filter');
         result.textContent = 'PASS';
         return;
       }
@@ -69,6 +87,10 @@ document.addEventListener('DOMContentLoaded', async () => {
       check(dialog.open === true && dialog.matches(':modal'), 'Native modal dialog did not open');
       const previewItems = [...document.querySelectorAll('#batch-delete-dialog-list li')];
       check(previewItems.length === boxes.length, 'Dialog preview list count mismatch');
+      const focused = document.activeElement;
+      await checkLiveUpdate();
+      check(dialog.open && document.activeElement === focused, 'Polling dismissed the dialog or changed focus');
+      check(boxes.every((cb) => cb.isConnected && cb.checked), 'Polling cleared selected rows');
       dialog.querySelector('button[value="cancel"]').click();
       check(dialog.open === false && dialog.returnValue === 'cancel', 'Cancel did not close dialog');
 

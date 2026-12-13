@@ -901,9 +901,33 @@
     });
   };
 
+  const initializeInventoryCountdowns = () => {
+    const poll = document.getElementById('jobs-runtime-poll');
+    const inventory = document.getElementById('jobs-inventory-data');
+    if (!poll || !inventory) return;
+    const deadlines = new WeakMap();
+    const pad = (value) => String(value).padStart(2, '0');
+    const update = () => {
+      const now = performance.now();
+      for (const clock of inventory.querySelectorAll('[data-inventory-next-ms]')) {
+        // The server provides a duration so the countdown is independent of clock skew.
+        if (!deadlines.has(clock)) deadlines.set(clock, now + Number(clock.dataset.inventoryNextMs));
+        const seconds = Math.max(0, Math.floor((deadlines.get(clock) - now) / 1000));
+        const hours = Math.floor(seconds / 3600);
+        const minutes = Math.floor(seconds / 60) % 60;
+        const label = `in ${hours > 0 ? pad(hours) + 'h ' : ''}${pad(minutes)}m ${pad(seconds % 60)}s`;
+        if (clock.textContent !== label) clock.textContent = label;
+      }
+    };
+    update();
+    poll.addEventListener('htmx:afterSwap', update);
+    window.setInterval(update, 1000);
+  };
+
   const initializeUi = () => {
     initializeNavigationDrawer();
     initializeMobileSearch();
+    initializeInventoryCountdowns();
     refreshFormUi();
   };
 
@@ -913,6 +937,22 @@
   document.addEventListener('change', refreshFormUi, true);
   document.addEventListener('submit', refreshFormUi, true);
   document.addEventListener('htmx:afterSwap', refreshFormUi);
+  document.addEventListener('htmx:oobBeforeSwap', (event) => {
+    const current = event.target;
+    if (!current.hasAttribute('data-inventory-runtime')) return;
+    const updated = event.detail.fragment.firstElementChild;
+    if (!updated || current.isEqualNode(updated)) {
+      event.preventDefault();
+      return;
+    }
+    const previous = current.dataset.inventoryCategory;
+    const category = updated.dataset.inventoryCategory;
+    if (!category || category === previous) return;
+    const row = current.closest('.inventory-row');
+    row.classList.replace(`inventory-row-${previous}`, `inventory-row-${category}`);
+    row.querySelector('.inventory-state-dot').classList.replace(
+      `inventory-state-${previous}`, `inventory-state-${category}`);
+  });
   document.addEventListener('htmx:beforeSwap', ({ detail }) => {
     const { target, xhr } = detail;
     const expectedErrors = target?.id === 'playground-result' ? [400, 409] :

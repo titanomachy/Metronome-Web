@@ -620,6 +620,38 @@ suite "Production HTTP routes and handlers":
     check latency[0 ..< latency.len - 3].parseFloat() >= 0
     check html.contains("SQLITE AVAILABLE")
 
+  test "inventory polling reports current results and fire times for the requested jobs":
+    let path = "/partials/jobs/runtime?ids=tick%2Cindex-sweep"
+    proc poll(): string =
+      let response = app.request(HttpGet, path, session.cookie, headers = [("HX-Request", "true")])
+      require response.response.code == Http200
+      check response.response.headers["cache-control"] == @["no-store"]
+      response.response.body
+
+    let initial = poll()
+    check elementById(initial, "inventory-next-tick").innerText == "-"
+    check elementById(initial, "inventory-status-tick").innerText.endsWith("Paused")
+    check elementById(initial, "inventory-status-index-sweep").attr("hx-swap-oob") == "outerHTML"
+    check not initial.contains("inventory-status-atick")
+
+    require resumeJob("tick")
+    for _ in 0 ..< 20:
+      if nextRun("tick").isSome:
+        break
+      waitFor sleepAsync(25)
+    require nextRun("tick").isSome
+    addRun("tick", "failed", "internal output stays private", timestamp(), 0)
+    let failed = poll()
+    check elementById(failed, "inventory-next-tick").innerText.startsWith("in ")
+    check elementById(failed, "inventory-status-tick").attr("data-inventory-category") == "failed"
+    check elementById(failed, "inventory-status-tick").innerText.endsWith("Failed")
+    check not failed.contains("internal output stays private")
+    addRun("tick", "success", "Finished", timestamp(), 0)
+    check elementById(poll(), "inventory-status-tick").innerText.endsWith("Success")
+
+    let tooMany = repeat("tick,", JobsPerPage) & "tick"
+    check app.request(HttpGet, "/partials/jobs/runtime?ids=" & tooMany, session.cookie).response.code == Http400
+
   test "runtime telemetry follows occupied execution slots and scheduler shutdown":
     proc runtimeFragment(): string =
       let response = app.request(HttpGet, "/partials/scheduler-runtime", session.cookie)

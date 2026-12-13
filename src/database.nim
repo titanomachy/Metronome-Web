@@ -1076,6 +1076,22 @@ proc latestRuns*(): seq[Run] {.gcsafe.} =
     """):
       result.add rowToRun(row)
 
+proc jobRunStates*(jobIds: openArray[string]): seq[tuple[
+    id: string, state: JobState, lastRunStatus: string]] {.gcsafe.} =
+  ## Read just the latest status for each visible job, using the job/run index.
+  if jobIds.len == 0:
+    return
+  {.cast(gcsafe).}:
+    let placeholders = repeat("?,", jobIds.len - 1) & "?"
+    for row in databaseConnection().iterate("""
+      SELECT j.id, j.state, COALESCE((
+        SELECT r.status FROM runs r WHERE r.job_id = j.id ORDER BY r.id DESC LIMIT 1
+      ), '')
+      FROM jobs j WHERE j.cluster_retired = 0 AND j.id IN (""" & placeholders & ")",
+      jobIds.mapIt(it.toDb())):
+      let (id, state, status) = row.unpack((string, string, string))
+      result.add((id, parseJobState(state), status))
+
 proc validateLogFilter*(filter: LogFilter) =
   ## Reject invalid levels/dates rather than silently dropping a requested filter.
   if filter.level notin ["", "debug", "info", "warn", "error"]:

@@ -555,13 +555,16 @@ proc schedulerStatus*(): tuple[running: bool; occupiedSlots, queuedCount, maxSlo
   let cfg = activeAppConfig()
   (runtimeStarted, occupiedSlots(), queuedCount(), cfg.maxConcurrentCommands, cfg.maxQueueSize)
 
-proc runtimeState*(job: Job): JobState =
-  if not beaters.hasKey(job.id):
-    return job.state
-  case beaters[job.id].state
+proc runtimeState*(jobId: string; savedState: JobState): JobState =
+  if not beaters.hasKey(jobId):
+    return savedState
+  case beaters[jobId].state
   of bsPaused: jsPaused
   of bsStopped: jsStopped
   of bsRunning: jsRunning
+
+proc runtimeState*(job: Job): JobState =
+  runtimeState(job.id, job.state)
 
 proc nextRun*(jobId: string): Option[DateTime] =
   if not beaters.hasKey(jobId):
