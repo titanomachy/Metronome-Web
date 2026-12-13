@@ -184,9 +184,10 @@ Starting in Category 01, `src/database.nim` tracks applied integer versions in `
   caches. All authenticated HTML, API JSON, navigation and mutations remain on
   network. There is deliberately no offline authenticated application shell.
 - Preserve the existing icons and local asset paths. `npm run build:css` and
-  `watch:css` use `build/tailwindcss` (standalone CLI), while npm installs runtime
-  HTMX/ECharts only. Deployment uses loopback Prologue behind Caddy with preserved
-  Host/overwritten scheme, and a systemd unit with persistent writable state.
+  `npm run watch:css` cache the standalone Tailwind CLI by version and platform
+  in `build/`, while npm installs runtime HTMX/ECharts only. Deployment uses
+  loopback Prologue behind Caddy with preserved Host/overwritten scheme, and a
+  systemd unit with persistent writable state.
 
 ### Category 09 interchange contract and implementation decisions
 

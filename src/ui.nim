@@ -2487,7 +2487,7 @@ proc configPage*(activeCfg, formCfg: AppConfig; targetPath: string;
                 min = "0", max = "1024", required = "")
             small:
               text "Defaults: 8 slots and 64 queue entries. Set queue size to 0 to reject waiting work. Restart to apply saved changes."
-          section(class = "execution-panel"):
+          section(class = "execution-panel", id = "secret-key-settings"):
             h3:
               text "Secrets [secrets]"
             label(class = "field-label"):
@@ -2671,16 +2671,24 @@ proc maintenancePage*(csrf = ""; user = ""; error = "";
             hookPostButton("/maintenance/" & window.id & "/delete", "Delete window", csrf)
   document("Maintenance", "maintenance", body, false, csrf = csrf, user = user)
 
-proc secretsPage*(csrf = ""; user = ""; error = ""): string =
+proc secretsPage*(csrf = ""; user = ""; error = ""; keyError = false): string =
   ## Write-only management: renderer accepts names and diagnostics, never values.
   let body = buildHtml(tdiv(class = "hook-page")):
     h1:
       text "Secrets"
     p:
-      text "Create or replace a secret by name. Saved values cannot be displayed."
+      text "Store credentials such as API tokens for jobs. Use Secret references in the Job Editor to pass them to your command. Saving an existing name replaces its value. Saved values stay hidden."
+    p:
+      a(class = "ghost-button", href = "https://github.com/titanomachy/Metronome-Web#tags-scoped-environment-and-secrets"):
+        text "Secrets setup and usage guide"
     if error.len > 0:
-      p(class = "form-error", role = "alert"):
-        text error
+      tdiv(class = "form-error", role = "alert"):
+        tdiv:
+          p: text error
+          if keyError:
+            p: text "To use a key file, enter its path in Configuration, then save and restart Metronome Web."
+            a(class = "ghost-button", href = "/config#secret-key-settings"):
+              text "Open encryption key settings"
     form(`method` = "post", action = "/secrets", class = "hook-card"):
       csrfField(csrf)
       label(class = "field-label"):

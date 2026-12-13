@@ -1347,6 +1347,8 @@ proc saveSecret(ctx: Context) {.async, gcsafe.} =
     validateSecretName(name)
     saveEncryptedSecret(encryptSecret(name, ctx.getFormParams("value")))
     resp redirect("/secrets", Http303)
+  except SecretKeyConfigError as exc:
+    resp htmlResponse(secretsPage(ctx.csrfToken(), ctx.requestUser(), error = exc.msg, keyError = true), Http400)
   except CatchableError as exc:
     # The value is intentionally never passed to a renderer, including errors.
     resp htmlResponse(secretsPage(ctx.csrfToken(), ctx.requestUser(), error = exc.msg), Http400)

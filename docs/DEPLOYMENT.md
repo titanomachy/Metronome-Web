@@ -7,17 +7,15 @@ only the filesystem and network access its jobs need.
 
 ## Build and stage the release
 
-Build with Nim 2.2.10+, a C compiler, npm and the standalone Tailwind CLI. Runtime
-hosts need `getent`, OpenSSL and system CA certificates for webhook delivery;
-Node.js and Nim are only build/test dependencies. From the repository root:
+Build with Nim 2.2.10+, a C compiler, Node.js, npm, and curl. The CSS build
+downloads the standalone Tailwind CLI for the build host (glibc Linux on ARM64
+or x86-64) on first use. Runtime hosts need `getent`, OpenSSL, and system CA
+certificates for webhook delivery. Node.js and Nim are only build/test
+dependencies. From the repository root:
 
 ```sh
 nimble install -d
 npm ci
-mkdir -p build
-# Linux x86-64; select the matching release asset for other architectures.
-curl -fL https://github.com/tailwindlabs/tailwindcss/releases/download/v4.3.2/tailwindcss-linux-x64 -o build/tailwindcss
-chmod +x build/tailwindcss
 npm run build:css
 nimble build -d:release
 ```

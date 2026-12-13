@@ -367,23 +367,49 @@ suite "Production HTTP routes and handlers":
   test "secrets management is write-only including errors and restricted deletion":
     let previousKey = getEnv("METRONOME_SECRET_KEY")
     let hadKey = existsEnv("METRONOME_SECRET_KEY")
-    putEnv("METRONOME_SECRET_KEY", repeat("ab", 32))
+    let previousConfig = activeAppConfig()
+    var configWithoutKey = previousConfig
+    configWithoutKey.secretKeyFile = ""
+    setActiveConfig(configWithoutKey)
     defer:
+      setActiveConfig(previousConfig)
       if hadKey: putEnv("METRONOME_SECRET_KEY", previousKey)
       else: delEnv("METRONOME_SECRET_KEY")
     check app.request(HttpPost, "/secrets", session.cookie,
       fields = [("name", "token"), ("value", "http-private-value")]).response.code == Http403
+    delEnv("METRONOME_SECRET_KEY")
+    let missingKey = app.request(HttpPost, "/secrets", session.cookie, session.token,
+      fields = [("name", "token"), ("value", "http-private-value")])
+    check missingKey.response.code == Http400
+    check missingKey.response.body.contains("Set up a server encryption key to save secrets")
+    check missingKey.response.body.contains("href=\"/config#secret-key-settings\"")
+    check not missingKey.response.body.contains("http-private-value")
+    check getEncryptedSecret("token").isNone
+    check app.request(HttpGet, "/config", session.cookie).response.body.contains("id=\"secret-key-settings\"")
+
+    putEnv("METRONOME_SECRET_KEY", "malformed-private-key")
+    let invalidKey = app.request(HttpPost, "/secrets", session.cookie, session.token,
+      fields = [("name", "token"), ("value", "http-private-value")])
+    check invalidKey.response.code == Http400
+    check invalidKey.response.body.contains("METRONOME_SECRET_KEY must contain exactly 64 hexadecimal characters")
+    check not invalidKey.response.body.contains("malformed-private-key")
+    check not invalidKey.response.body.contains("http-private-value")
+    check getEncryptedSecret("token").isNone
+
+    putEnv("METRONOME_SECRET_KEY", repeat("ab", 32))
     let saved = app.request(HttpPost, "/secrets", session.cookie, session.token,
       fields = [("name", "token"), ("value", "http-private-value")])
     check saved.response.code == Http303
     check decryptSecret(getEncryptedSecret("token").get) == "http-private-value"
     let page = app.request(HttpGet, "/secrets", session.cookie)
     check page.response.code == Http200
-    check page.response.body.contains("token")
+    check parseHtml(page.response.body).findAll("h2").anyIt(it.innerText == "token")
+    check page.response.body.contains("https://github.com/titanomachy/Metronome-Web#tags-scoped-environment-and-secrets")
     check not page.response.body.contains("http-private-value")
     let invalid = app.request(HttpPost, "/secrets", session.cookie, session.token,
       fields = [("name", "bad name"), ("value", "never-echo-this")])
     check invalid.response.code == Http400
+    check not invalid.response.body.contains("href=\"/config#secret-key-settings\"")
     check not invalid.response.body.contains("never-echo-this")
     let organization = @[("organization_present", "true"), ("tags", "prod, billing"),
       ("environment", "REGION=eu"), ("secret_refs", "TOKEN=token")]

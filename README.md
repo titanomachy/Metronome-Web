@@ -57,9 +57,10 @@ process-group signals. Windows is not currently supported.
 Webhook hostname resolution requires `getent` (glibc NSS utilities on Linux).
 HTTPS hooks use OpenSSL and system CA certificates; builds enable `-d:ssl`.
 
-Nim 2.2.10 or newer, Node.js, npm, a C compiler, and the standalone
-Tailwind CSS CLI are required for development. Node/npm install the local HTMX
-and ECharts assets; there is no frontend bundler.
+Nim 2.2.10 or newer, Node.js, npm, a C compiler, and curl are required for
+development. The CSS commands download the standalone Tailwind CSS CLI on
+first use for Linux (glibc) and macOS on ARM64 and x86-64. Node/npm install the
+local HTMX and ECharts assets. There is no frontend bundler.
 SQLite is compiled into the application through `nim_sqlite` / `sqlite3_abi`.
 
 ```bash
@@ -69,11 +70,6 @@ cd Metronome-Web
 # Install the declared backend and frontend dependencies.
 nimble install -d
 npm ci
-
-# Install the standalone Tailwind CLI (Linux x86-64; use your platform's asset).
-mkdir -p build
-curl -fL https://github.com/tailwindlabs/tailwindcss/releases/download/v4.3.2/tailwindcss-linux-x64 -o build/tailwindcss
-chmod +x build/tailwindcss
 
 # Build both assets and the server.
 npm run build:css

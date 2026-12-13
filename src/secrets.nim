@@ -11,32 +11,46 @@ const
   MaxSecretBytes* = 4096
   NonceBytes = 12
   TagBytes = 16
+  KeyFileFormatError = "The server encryption key file must contain exactly 64 hexadecimal characters."
+
+type SecretKeyConfigError* = object of ValueError
 
 var noFollow {.importc: "O_NOFOLLOW", header: "<fcntl.h>".}: cint
 
 proc readKeyFile(path: string): string =
-  if '\0' in path: raise newException(ValueError, "Invalid secret key file path")
+  if '\0' in path: raise newException(SecretKeyConfigError, "Invalid server encryption key file path.")
   # Open without following links and inspect the same descriptor we read.
   let descriptor = posix.open(path.cstring, O_RDONLY or noFollow or O_NONBLOCK)
-  if descriptor < 0: raise newException(ValueError, "Cannot open secret key file")
+  if descriptor < 0:
+    raise newException(SecretKeyConfigError, "Cannot open the server encryption key file. Check its path and permissions.")
   defer: discard posix.close(descriptor)
   var info: Stat
   if fstat(descriptor, info) != 0 or not S_ISREG(info.st_mode) or
       (info.st_mode and Mode(0o7777)) != Mode(0o600) or info.st_uid != geteuid():
-    raise newException(ValueError, "Secret key file must be a regular file owned by this user with mode 0600")
+    raise newException(SecretKeyConfigError,
+      "The server encryption key file must be a regular file owned by the Metronome Web service user with mode 0600.")
   var buffer: array[67, char]
   let count = posix.read(descriptor, addr buffer[0], buffer.len)
-  if count < 0 or count >= buffer.len:
-    raise newException(ValueError, "Secret key file must contain 64 hex characters")
+  if count < 0:
+    raise newException(SecretKeyConfigError, "Cannot read the server encryption key file.")
+  if count >= buffer.len:
+    raise newException(SecretKeyConfigError, KeyFileFormatError)
   for index in 0..<count: result.add(buffer[index])
   result = result.strip()
 
 proc secretKey(): array[32, byte] =
-  let encoded = if existsEnv("METRONOME_SECRET_KEY"): getEnv("METRONOME_SECRET_KEY")
+  let usesEnvKey = existsEnv("METRONOME_SECRET_KEY")
+  let encoded = if usesEnvKey: getEnv("METRONOME_SECRET_KEY")
     elif activeAppConfig().secretKeyFile.len > 0: readKeyFile(activeAppConfig().secretKeyFile)
-    else: ""
+    else:
+      raise newException(SecretKeyConfigError,
+        "Set up a server encryption key to save secrets. Configure a key file or set METRONOME_SECRET_KEY to 64 hexadecimal characters.")
   if encoded.len != 64 or not encoded.allCharsInSet(HexDigits):
-    raise newException(ValueError, "Configure a 64-hex-character METRONOME_SECRET_KEY or a mode-0600 secret key file")
+    let message = if usesEnvKey:
+      "METRONOME_SECRET_KEY must contain exactly 64 hexadecimal characters. Remove it from the server environment to use a key file."
+    else:
+      KeyFileFormatError
+    raise newException(SecretKeyConfigError, message)
   for index in 0..<result.len:
     result[index] = byte(parseHexInt(encoded[index * 2 .. index * 2 + 1]))
 
