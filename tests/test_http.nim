@@ -1034,6 +1034,60 @@ scheduler schedules:
     check app.request(HttpPost, path, session.cookie, session.token,
       fields = [("confirm", id)]).response.code == Http404
 
+  test "batch delete removes multiple selected jobs, preserves filters, and skips workflow-linked jobs":
+    check app.request(HttpPost, "/jobs/batch-delete", session.cookie,
+      fields = [("confirm", "batch-delete"), ("job_ids", "tick")]).response.code == Http403
+    check app.request(HttpPost, "/jobs/batch-delete", session.cookie, session.token,
+      fields = [("job_ids", "tick")]).response.code == Http400
+    check app.request(HttpPost, "/jobs/batch-delete", session.cookie, session.token,
+      fields = [("confirm", "batch-delete")]).response.code == Http400
+
+    # Link index-sweep to a workflow so batch delete skips it while deleting others.
+    saveWorkflowGraph(Workflow(id: "batch-linked", name: "Batch Linked", nodes: @[
+      WorkflowNode(id: "task", label: "Task", kind: wnJob, jobId: "index-sweep")]))
+
+    let blockedOnly = app.request(HttpPost, "/jobs/batch-delete?status=paused",
+      session.cookie, session.token,
+      fields = [("confirm", "batch-delete")],
+      body = "confirm=batch-delete&job_ids=index-sweep")
+    check blockedOnly.response.code == Http409
+    check blockedOnly.response.body.contains("workflows")
+    check jobExists("index-sweep")
+
+    # Repeated job_ids in URL-encoded body mirrors multi-checkbox browser POST.
+    let partial = app.request(HttpPost,
+      "/jobs/batch-delete?q=tick&status=all&kind=all&page=1",
+      session.cookie, session.token,
+      fields = [("confirm", "batch-delete")],
+      body = "confirm=batch-delete&job_ids=tick&job_ids=atick&job_ids=index-sweep&job_ids=tick")
+    check partial.response.code == Http303
+    let location = partial.response.headers["location"][0]
+    check location.startsWith("/jobs?")
+    check location.contains("q=tick")
+    check location.contains("deleted=2")
+    check location.contains("skipped=1")
+    check location.contains("blocked=1")
+    check not jobExists("tick")
+    check not jobExists("atick")
+    check jobExists("index-sweep")
+
+    let redirected = app.request(HttpGet, location, session.cookie)
+    check redirected.response.code == Http200
+    check redirected.response.body.contains("Deleted 2 jobs. 1 skipped (referenced by a workflow).")
+
+    let entries = auditEntries(AuditFilter(limit: 20))
+    check entries.anyIt(it.action == "jobs.delete" and it.targetId == "tick" and it.detail == "Batch delete")
+    check entries.anyIt(it.action == "jobs.delete" and it.targetId == "atick" and it.detail == "Batch delete")
+    check entries.anyIt(it.action == "jobs.batch-delete")
+
+    deleteWorkflow("batch-linked")
+    let cleanSingle = app.request(HttpPost, "/jobs/batch-delete",
+      session.cookie, session.token,
+      fields = [("confirm", "batch-delete"), ("job_ids", "index-sweep")])
+    check cleanSingle.response.code == Http303
+    check cleanSingle.response.headers["location"][0].contains("deleted=1")
+    check not jobExists("index-sweep")
+
   test "terminal reads live state and invokes the existing lifecycle controls":
     proc run(command: string; htmx = true): Context =
       let headers = if htmx: @[("HX-Request", "true")] else: @[]

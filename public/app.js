@@ -193,7 +193,7 @@
         color: '#8b9eb0', fontFamily: 'JetBrains Mono', fontSize: 9,
         formatter: (value) => Number(value).toFixed(value < 10 ? 1 : 0),
       },
-      splitLine: { lineStyle: { color: 'rgba(139, 158, 176, 0.12)' } },
+      splitLine: { lineStyle: { color: 'rgba(139, 158, 176, 0.12)', type: 'dashed' } },
     },
   });
 
@@ -294,43 +294,61 @@
 
   const runTrendsOptions = (payload, containerWidth = 800) => {
     const compact = containerWidth > 0 && containerWidth < 520;
+    const scrollLegend = containerWidth > 0 && containerWidth < 760;
     const rollups = payload.rollups || [];
     const points = (field) => rollups.map((row) => [Date.parse(row.time), row[field]]);
+    const gridLineStyle = { color: 'rgba(139, 158, 176, 0.12)', type: 'dashed' };
+    const axisLabelBase = { color: '#8b9eb0', fontFamily: 'JetBrains Mono', fontSize: compact ? 9 : 10 };
     const outcomes = [
       ['Succeeded', 'succeeded', '#00ff9d'], ['Failed', 'failed', '#ff657a'],
       ['Timed out', 'timedOut', '#ffcc00'], ['Cancelled', 'cancelled', '#8b9eb0'],
     ].map(([name, field, color]) => ({
       name, type: 'bar', stack: 'outcomes', data: points(field),
-      itemStyle: { color }, xAxisIndex: 1, yAxisIndex: 1,
+      barMaxWidth: 20, itemStyle: { color }, xAxisIndex: 1, yAxisIndex: 1,
     }));
     return {
       useUTC: true,
       backgroundColor: 'transparent',
-      textStyle: { color: '#8b9eb0' },
+      textStyle: { color: '#8b9eb0', fontFamily: 'JetBrains Mono' },
       legend: {
-        type: compact ? 'scroll' : 'plain',
-        top: 4,
-        left: compact ? 8 : 'center',
-        right: compact ? 8 : undefined,
+        type: scrollLegend ? 'scroll' : 'plain',
+        top: 6,
+        left: scrollLegend ? 12 : 'center',
+        right: scrollLegend ? 12 : undefined,
+        itemWidth: 12,
+        itemHeight: 8,
+        itemGap: compact ? 10 : 12,
         pageIconColor: '#00f5ff',
-        pageTextStyle: { color: '#8b9eb0' },
-        textStyle: { color: '#dce4e4', fontSize: compact ? 10 : 12 },
+        pageIconInactiveColor: '#2e3637',
+        pageTextStyle: { color: '#8b9eb0', fontFamily: 'JetBrains Mono', fontSize: 10 },
+        textStyle: { color: '#dce4e4', fontFamily: 'JetBrains Mono', fontSize: compact ? 10 : 11 },
       },
       tooltip: {
         trigger: 'axis',
         confine: true,
-        axisPointer: { type: 'line' },
+        backgroundColor: '#192121',
+        borderColor: '#2e3637',
+        textStyle: { color: '#dce4e4', fontFamily: 'JetBrains Mono', fontSize: 11 },
+        axisPointer: {
+          type: 'line',
+          lineStyle: { color: 'rgba(0, 245, 255, 0.35)', type: 'dashed' },
+          label: { backgroundColor: '#232b2c', color: '#dce4e4', borderColor: '#2e3637' },
+        },
         valueFormatter: (value) => Number(value).toLocaleString('en-GB', { maximumFractionDigits: 1 }),
       },
+      axisPointer: { link: [{ xAxisIndex: 'all' }] },
       grid: [
-        { left: compact ? 48 : 70, right: compact ? 14 : 25, top: compact ? 52 : 65, height: '30%' },
-        { left: compact ? 48 : 70, right: compact ? 14 : 25, top: compact ? '60%' : '62%', height: '25%' },
+        { left: compact ? 48 : 64, right: compact ? 14 : 22, top: 64, height: '31%' },
+        { left: compact ? 48 : 64, right: compact ? 14 : 22, top: '63%', height: '24%' },
       ],
       xAxis: [0, 1].map((gridIndex) => ({
         type: 'time', gridIndex,
+        axisLine: { lineStyle: { color: '#2e3637' } },
+        axisTick: { show: false },
+        splitLine: { show: false },
         axisLabel: {
+          ...axisLabelBase,
           hideOverlap: true,
-          fontSize: compact ? 9 : 11,
           formatter: (value) => `${new Date(value).toISOString().slice(5, 16).replace('T', ' ')} UTC`,
         },
         axisPointer: { label: {
@@ -338,17 +356,51 @@
         } },
       })),
       yAxis: [
-        { type: 'value', name: compact ? 'ms' : 'Duration (ms)', min: 0,
-          axisLabel: { fontSize: compact ? 9 : 11 } },
-        { type: 'value', name: compact ? 'Runs/h' : 'Attempts / hour', minInterval: 1, gridIndex: 1, min: 0,
-          axisLabel: { fontSize: compact ? 9 : 11 } },
+        {
+          type: 'value', name: compact ? 'ms' : 'Duration (ms)', min: 0, splitNumber: 4,
+          nameTextStyle: { ...axisLabelBase, padding: [0, 0, 4, 0] },
+          axisLine: { show: false }, axisTick: { show: false },
+          axisLabel: axisLabelBase,
+          splitLine: { lineStyle: gridLineStyle },
+        },
+        {
+          type: 'value', name: compact ? 'Runs/h' : 'Attempts / hour', minInterval: 1, splitNumber: 3,
+          gridIndex: 1, min: 0,
+          nameTextStyle: { ...axisLabelBase, padding: [0, 0, 4, 0] },
+          axisLine: { show: false }, axisTick: { show: false },
+          axisLabel: axisLabelBase,
+          splitLine: { lineStyle: gridLineStyle },
+        },
       ],
       series: [
-        { name: 'Hourly average', type: 'line', showSymbol: true, itemStyle: { color: '#00dce5' },
-          data: rollups.map((row) => [Date.parse(row.time), row.total ? row.durationMsSum / row.total : 0]) },
-        { name: 'Hourly max', type: 'line', itemStyle: { color: '#ffcc00' }, data: points('durationMsMax') },
-        { name: 'Recent attempts', type: 'scatter', itemStyle: { color: '#dce4e4' }, symbolSize: 5,
-          data: (payload.recentRuns || []).map((run) => [Date.parse(run.time), run.durationMs]) },
+        {
+          name: 'Hourly average', type: 'line', showSymbol: true, symbolSize: 5,
+          itemStyle: { color: '#00dce5' },
+          lineStyle: { color: '#00dce5', width: 2 },
+          areaStyle: {
+            color: {
+              type: 'linear', x: 0, y: 0, x2: 0, y2: 1,
+              colorStops: [
+                { offset: 0, color: 'rgba(0, 220, 229, 0.14)' },
+                { offset: 1, color: 'rgba(0, 220, 229, 0.0)' },
+              ],
+            },
+          },
+          emphasis: { focus: 'series' },
+          data: rollups.map((row) => [Date.parse(row.time), row.total ? row.durationMsSum / row.total : 0]),
+        },
+        {
+          name: 'Hourly max', type: 'line', symbolSize: 5,
+          itemStyle: { color: '#ffcc00' },
+          lineStyle: { color: '#ffcc00', width: 2 },
+          emphasis: { focus: 'series' },
+          data: points('durationMsMax'),
+        },
+        {
+          name: 'Recent attempts', type: 'scatter',
+          itemStyle: { color: 'rgba(220, 228, 228, 0.8)' }, symbolSize: 5,
+          data: (payload.recentRuns || []).map((run) => [Date.parse(run.time), run.durationMs]),
+        },
         ...outcomes,
       ],
     };
@@ -365,12 +417,13 @@
     element.dataset.chartReady = 'true';
     const chart = window.echarts.init(element, null, { renderer: 'canvas' });
     let lastPayload = null;
-    let lastCompact = element.clientWidth > 0 && element.clientWidth < 520;
+    const layoutBucket = (width) => (width > 0 && width < 520 ? 'compact' : width > 0 && width < 760 ? 'medium' : 'wide');
+    let lastBucket = layoutBucket(element.clientWidth);
     const observer = new ResizeObserver(() => {
       chart.resize();
-      const nowCompact = element.clientWidth > 0 && element.clientWidth < 520;
-      if (lastPayload && nowCompact !== lastCompact) {
-        lastCompact = nowCompact;
+      const nowBucket = layoutBucket(element.clientWidth);
+      if (lastPayload && nowBucket !== lastBucket) {
+        lastBucket = nowBucket;
         chart.setOption(runTrendsOptions(lastPayload, element.clientWidth), true);
       }
     });
@@ -513,8 +566,178 @@
       });
     });
 
+    initializeJobsBatchDelete();
     initializeSystemLoadChart();
     initializeRunTrendsChart();
+  };
+
+  const initializeJobsBatchDelete = () => {
+    const form = document.getElementById('jobs-batch-delete-form');
+    if (!form || form.dataset.batchDeleteReady) return;
+    form.dataset.batchDeleteReady = 'true';
+
+    const bar = document.getElementById('jobs-batch-bar');
+    const selectAll = document.getElementById('jobs-select-all');
+    const countEl = document.querySelector('[data-batch-count]');
+    const selectPageBtn = document.querySelector('[data-batch-select-page]');
+    const clearBtn = document.querySelector('[data-batch-clear]');
+    const triggerBtn = document.querySelector('[data-batch-delete-trigger]');
+    const triggerLabel = document.querySelector('[data-batch-delete-label]');
+    const dialog = document.getElementById('batch-delete-dialog');
+    const dialogTitle = document.getElementById('batch-delete-dialog-title');
+    const dialogList = document.getElementById('batch-delete-dialog-list');
+    const dialogConfirmLabel = document.querySelector('[data-batch-dialog-confirm-label]');
+    const checkboxes = [...document.querySelectorAll('[data-batch-job-checkbox]')];
+    const selectable = checkboxes.filter((cb) => !cb.disabled);
+
+    let lastInteractedIndex = -1;
+    let confirmed = false;
+
+    const selectedCheckboxes = () => selectable.filter((cb) => cb.checked);
+
+    const syncSelection = () => {
+      const selected = selectedCheckboxes();
+      const count = selected.length;
+      const allSelected = selectable.length > 0 && count === selectable.length;
+      const noun = count === 1 ? 'job' : 'jobs';
+
+      if (countEl) countEl.textContent = `${count} ${noun} selected`;
+      if (bar) bar.classList.toggle('has-selection', count > 0);
+      if (selectAll) {
+        selectAll.disabled = selectable.length === 0;
+        selectAll.checked = allSelected;
+        selectAll.indeterminate = count > 0 && !allSelected;
+      }
+      if (selectPageBtn) {
+        selectPageBtn.disabled = selectable.length === 0;
+        selectPageBtn.textContent = allSelected ? 'Deselect page' : 'Select page';
+      }
+      if (clearBtn) clearBtn.hidden = count === 0;
+      if (triggerBtn) triggerBtn.setAttribute('aria-disabled', count === 0 ? 'true' : 'false');
+      if (triggerLabel) {
+        triggerLabel.textContent = count > 0 ? `Delete ${count} ${noun}` : 'Delete selected';
+      }
+      for (const cb of checkboxes) {
+        cb.closest('.inventory-row')?.classList.toggle('inventory-row-selected', cb.checked);
+      }
+    };
+
+    selectable.forEach((cb, index) => {
+      cb.addEventListener('click', (event) => {
+        if (event.shiftKey && lastInteractedIndex >= 0 && lastInteractedIndex !== index) {
+          const [start, end] = lastInteractedIndex < index
+            ? [lastInteractedIndex, index]
+            : [index, lastInteractedIndex];
+          for (let i = start; i <= end; i++) {
+            selectable[i].checked = cb.checked;
+          }
+        }
+        lastInteractedIndex = index;
+        syncSelection();
+      });
+      cb.addEventListener('change', syncSelection);
+    });
+
+    if (selectAll) {
+      selectAll.addEventListener('change', () => {
+        const checked = selectAll.checked;
+        for (const cb of selectable) cb.checked = checked;
+        lastInteractedIndex = -1;
+        syncSelection();
+      });
+    }
+
+    if (selectPageBtn) {
+      selectPageBtn.addEventListener('click', () => {
+        const select = selectedCheckboxes().length < selectable.length;
+        for (const cb of selectable) cb.checked = select;
+        lastInteractedIndex = -1;
+        syncSelection();
+      });
+    }
+
+    if (clearBtn) {
+      clearBtn.addEventListener('click', () => {
+        for (const cb of selectable) cb.checked = false;
+        lastInteractedIndex = -1;
+        syncSelection();
+      });
+    }
+
+    if (triggerBtn) {
+      triggerBtn.addEventListener('click', (event) => {
+        if (triggerBtn.getAttribute('aria-disabled') === 'true') {
+          event.preventDefault();
+        }
+      });
+    }
+
+    if (dialog && !dialog.dataset.batchDialogReady) {
+      dialog.dataset.batchDialogReady = 'true';
+      dialog.addEventListener('close', () => {
+        const choice = dialog.returnValue;
+        dialog.returnValue = '';
+        if (choice === 'confirm' && selectedCheckboxes().length > 0) {
+          confirmed = true;
+          form.submit();
+        }
+      });
+
+      if (!('closedBy' in HTMLDialogElement.prototype)) {
+        const outside = (event) => {
+          const rect = dialog.getBoundingClientRect();
+          return event.clientX < rect.left || event.clientX > rect.right ||
+            event.clientY < rect.top || event.clientY > rect.bottom;
+        };
+        let pressedOutside = false;
+        dialog.addEventListener('pointerdown', (event) => {
+          pressedOutside = outside(event);
+        });
+        dialog.addEventListener('pointerup', (event) => {
+          if (pressedOutside && outside(event)) dialog.close();
+          pressedOutside = false;
+        });
+      }
+    }
+
+    form.addEventListener('submit', (event) => {
+      if (confirmed) {
+        confirmed = false;
+        return;
+      }
+      event.preventDefault();
+      const selected = selectedCheckboxes();
+      const count = selected.length;
+      if (count === 0) return;
+      const noun = count === 1 ? 'job' : 'jobs';
+
+      if (dialog && typeof dialog.showModal === 'function') {
+        if (dialogTitle) dialogTitle.textContent = `Delete ${count} ${noun}?`;
+        if (dialogConfirmLabel) dialogConfirmLabel.textContent = `Delete ${count} ${noun}`;
+        if (dialogList) {
+          dialogList.replaceChildren();
+          const maxPreview = 10;
+          selected.slice(0, maxPreview).forEach((cb) => {
+            const item = document.createElement('li');
+            item.textContent = cb.dataset.jobName || cb.value;
+            dialogList.append(item);
+          });
+          if (count > maxPreview) {
+            const more = document.createElement('li');
+            more.className = 'confirm-dialog-more';
+            more.textContent = `… and ${count - maxPreview} more`;
+            dialogList.append(more);
+          }
+        }
+        dialog.returnValue = '';
+        dialog.showModal();
+      } else if (window.confirm(`Delete ${count} selected ${noun}? This cannot be undone.`)) {
+        confirmed = true;
+        form.submit();
+      }
+    });
+
+    syncSelection();
   };
 
   window.setInterval(() => {

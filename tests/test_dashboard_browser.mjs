@@ -16,7 +16,7 @@ const pathKey = (path) => {
   const query = url.searchParams.toString();
   return url.pathname + (query ? `?${query}` : '');
 };
-const paths = ['/secrets', '/jobs?tag=ops', '/notifications', '/maintenance', '/jobs/tick/edit', '/', '/logs', '/jobs/tick', '/partials/logs', '/partials/logs?job=tick',
+const paths = ['/secrets', '/jobs', '/jobs?tag=ops', '/notifications', '/maintenance', '/jobs/tick/edit', '/', '/logs', '/jobs/tick', '/partials/logs', '/partials/logs?job=tick',
   '/jobs/tick?page=2', '/partials/runs/33', '/partials/runs/8', '/api/jobs/tick/run-trends',
   '/logs?job=tick&level=error&q=100%25_%20%2B&limit=50',
   '/partials/logs?job=tick&level=error&q=100%25_%20%2B&limit=50&scope=global',
@@ -72,7 +72,7 @@ const server = createServer((request, response) => {
 await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
 const profile = await mkdtemp(join(tmpdir(), 'metronome-dashboard-browser-'));
 try {
-  for (const path of ['/secrets', '/jobs?tag=ops', '/notifications', '/maintenance', '/jobs/tick/edit', '/', '/logs', '/jobs/tick', '/jobs/tick?page=2',
+  for (const path of ['/secrets', '/jobs', '/jobs?tag=ops', '/notifications', '/maintenance', '/jobs/tick/edit', '/', '/logs', '/jobs/tick', '/jobs/tick?page=2',
     '/logs?job=tick&level=error&q=100%25_%20%2B&limit=50']) {
     failedPolls.clear();
     metricsUnavailable = false;

@@ -1,4 +1,4 @@
-import std/[asyncdispatch, json, net, options, os, strtabs, strutils, sysrand, tables]
+import std/[asyncdispatch, json, net, options, os, sets, strtabs, strutils, sysrand, tables, uri]
 import std/terminal as term
 
 import prologue
@@ -171,13 +171,33 @@ proc inventoryFilters(ctx: Context): tuple[query, status, kind, tag: string; pag
     ctx.queryParam("tag").strip(),
     max(1, ctx.queryParam("page", "1").parseIntOr(1)))
 
+proc formatBatchDeleteNotice(deleted, skipped, blocked: int): string =
+  let noun = if deleted == 1: "job" else: "jobs"
+  result = "Deleted " & $deleted & " " & noun & "."
+  if skipped > 0:
+    if blocked > 0 and blocked == skipped:
+      result.add(" " & $skipped & " skipped (referenced by a workflow).")
+    elif blocked > 0:
+      result.add(" " & $skipped & " skipped (" & $blocked & " referenced by a workflow).")
+    else:
+      result.add(" " & $skipped & " skipped.")
+
 proc jobsOverview(ctx: Context) {.async, gcsafe.} =
   let filters = ctx.inventoryFilters()
+  let notice =
+    if ctx.queryParam("deleted").len > 0:
+      formatBatchDeleteNotice(
+        max(0, ctx.queryParam("deleted").parseIntOr()),
+        max(0, ctx.queryParam("skipped").parseIntOr()),
+        max(0, ctx.queryParam("blocked").parseIntOr()))
+    elif ctx.queryParam("applied").len > 0:
+      "Bulk action: " & $max(0, ctx.queryParam("applied").parseIntOr()) & " applied, " &
+      $max(0, ctx.queryParam("rejected").parseIntOr()) & " rejected."
+    else:
+      ""
   resp htmlResponse(jobsPage(filters.query, filters.status, filters.kind,
     filters.page, ctx.csrfToken(), ctx.requestRole(), ctx.requestUser(), tag = filters.tag,
-    notice = if ctx.queryParam("applied").len > 0:
-      "Bulk action: " & $max(0, ctx.queryParam("applied").parseIntOr()) & " applied, " &
-      $max(0, ctx.queryParam("rejected").parseIntOr()) & " rejected." else: ""))
+    notice = notice))
 
 proc jobDetail(ctx: Context) {.async, gcsafe.} =
   let id = ctx.getPathParams("id", "")
@@ -776,6 +796,140 @@ proc bulkJobAction(ctx: Context) {.async, gcsafe.} =
       notice = "Bulk action: 0 applied, " & $rejected & " rejected. No eligible jobs."), Http409)
   else:
     resp redirect(href & "&applied=" & $applied & "&rejected=" & $rejected, Http303)
+
+proc appendUniqueJobIds(raw: string; seen: var HashSet[string]; ids: var seq[string]) =
+  for part in raw.split({',', '\n', '\r', ' ', '\t'}):
+    let trimmed = part.strip()
+    if trimmed.len > 0 and trimmed notin seen:
+      seen.incl(trimmed)
+      ids.add(trimmed)
+
+proc extractSubmittedJobIds(ctx: Context): seq[string] =
+  var seen = initHashSet[string]()
+  if ctx.request.body.len > 0:
+    for (key, value) in decodeQuery(ctx.request.body):
+      if key == "job_ids":
+        appendUniqueJobIds(value, seen, result)
+  if result.len == 0:
+    let raw = ctx.getFormParams("job_ids")
+    if raw.len > 0:
+      appendUniqueJobIds(raw, seen, result)
+
+proc batchDeleteErrorSummary(total, workflowBlocked, readOnlyBlocked, publishBlocked,
+    missing, clusterFailed: int; lastClusterError: string): tuple[code: HttpCode; message: string] =
+  if readOnlyBlocked > 0 and readOnlyBlocked == total:
+    return (Http403, "Shared jobs can only be deleted from the primary instance.")
+  if publishBlocked > 0 and readOnlyBlocked + publishBlocked == total:
+    return (Http403, "Primary publish token is not configured.")
+  if workflowBlocked > 0 and workflowBlocked == total:
+    return (Http409, "No jobs deleted: remove selected jobs from their workflows before deleting them.")
+  if clusterFailed > 0 and clusterFailed == total and lastClusterError.len > 0:
+    return (Http409, "No jobs deleted: " & lastClusterError)
+  if missing == total:
+    return (Http409, "No jobs deleted: selected jobs were not found.")
+  var reasons: seq[string]
+  if workflowBlocked > 0:
+    reasons.add($workflowBlocked & " referenced by workflows")
+  if readOnlyBlocked > 0:
+    reasons.add($readOnlyBlocked & " read-only on this secondary instance")
+  if publishBlocked > 0:
+    reasons.add($publishBlocked & " missing primary publish token")
+  if clusterFailed > 0:
+    reasons.add($clusterFailed & " failed on coordinator")
+  if missing > 0:
+    reasons.add($missing & " not found")
+  (Http409, "No jobs deleted: " & reasons.join(", ") & ".")
+
+proc batchDeleteJobs(ctx: Context) {.async, gcsafe.} =
+  let filters = ctx.inventoryFilters()
+  if ctx.getFormParams("confirm") != "batch-delete":
+    resp htmlResponse(jobsPage(filters.query, filters.status, filters.kind, filters.page,
+      ctx.csrfToken(), ctx.requestRole(), ctx.requestUser(), tag = filters.tag,
+      error = "Confirm batch deletion from the Jobs Inventory page."), Http400)
+    return
+  let jobIds = ctx.extractSubmittedJobIds()
+  if jobIds.len == 0:
+    resp htmlResponse(jobsPage(filters.query, filters.status, filters.kind, filters.page,
+      ctx.csrfToken(), ctx.requestRole(), ctx.requestUser(), tag = filters.tag,
+      error = "Select at least one job to delete."), Http400)
+    return
+
+  let cfg = activeAppConfig()
+  var
+    deleted = 0
+    missing = 0
+    workflowBlocked = 0
+    readOnlyBlocked = 0
+    publishBlocked = 0
+    clusterFailed = 0
+    lastClusterError = ""
+    deletedShared = false
+    hasRevision = false
+    currentRevision = CatalogRevision(0)
+
+  for id in jobIds:
+    let existing = getJob(id)
+    if existing.id.len == 0:
+      inc missing
+      continue
+    if existing.isClusterManaged:
+      if not cfg.clusterEnabled or cfg.clusterRole != "primary":
+        inc readOnlyBlocked
+        continue
+      if not canPublishCluster(cfg):
+        inc publishBlocked
+        continue
+      if not hasRevision:
+        currentRevision = getClusterSyncState().catalogRevision
+        hasRevision = true
+      try:
+        let delRes = await deleteSharedJobRemote(publisherClientConfig(cfg), id,
+          currentRevision, clusterUiRequestId("ui-bdel"))
+        currentRevision = delRes.catalogRevision
+        deletedShared = true
+        inc deleted
+        ctx.recordAudit(AuditEntry(action: "jobs.delete", targetType: "jobs",
+          targetId: existing.id,
+          detail: "Batch delete · runnerId=" & cfg.clusterRunnerId &
+            " catalogRevision=" & $int64(delRes.catalogRevision)))
+        addLog("", "warn",
+          "Deleted shared job '" & existing.displayName & "' (runnerId=" &
+          cfg.clusterRunnerId & ", catalogRevision=" & $int64(delRes.catalogRevision) & ").")
+      except ClusterClientError as exc:
+        inc clusterFailed
+        lastClusterError = formatClusterClientError(exc).message
+      continue
+    try:
+      if deleteJob(id):
+        inc deleted
+        ctx.recordAudit(AuditEntry(action: "jobs.delete", targetType: "jobs",
+          targetId: existing.id, detail: "Batch delete"))
+      else:
+        inc missing
+    except ValueError:
+      inc workflowBlocked
+
+  if deletedShared:
+    await refreshLocalCatalogProjection(cfg)
+
+  let skipped = missing + workflowBlocked + readOnlyBlocked + publishBlocked + clusterFailed
+  if deleted == 0:
+    let failure = batchDeleteErrorSummary(jobIds.len, workflowBlocked, readOnlyBlocked,
+      publishBlocked, missing, clusterFailed, lastClusterError)
+    resp htmlResponse(jobsPage(filters.query, filters.status, filters.kind, filters.page,
+      ctx.csrfToken(), ctx.requestRole(), ctx.requestUser(), tag = filters.tag,
+      error = failure.message), failure.code)
+    return
+
+  ctx.ctxData["metronome.audit_target"] = $deleted & " jobs"
+  ctx.ctxData["metronome.audit_detail"] = "deleted=" & $deleted & " skipped=" & $skipped
+  var href = jobsHref(filters.query, filters.status, filters.kind, filters.page, filters.tag) &
+    "&deleted=" & $deleted
+  if skipped > 0:
+    href.add("&skipped=" & $skipped)
+  if workflowBlocked > 0:
+    href.add("&blocked=" & $workflowBlocked)
+  resp redirect(href, Http303)
 
 proc activityPartial(ctx: Context) {.async, gcsafe.} =
   resp htmlResponse($activityRows(ctx.queryParam("q", "").strip()))
@@ -1505,6 +1659,7 @@ proc newDashboardApp*(cfg: AppConfig; installShutdownHook = true): Prologue =
   app.addRoute("/api/jobs/{id}/run-trends", runTrendsApi, HttpGet)
   app.addRoute("/jobs", createJob, HttpPost, middlewares = [requireRole(admin)])
   app.addRoute("/jobs/bulk", bulkJobAction, HttpPost, middlewares = [requireRole(operator)])
+  app.addRoute("/jobs/batch-delete", batchDeleteJobs, HttpPost, middlewares = [requireRole(admin)])
   app.addRoute("/jobs/{id}/edit", editJob, HttpGet, middlewares = [requireRole(admin)])
   app.addRoute("/jobs/{id}", jobDetail, HttpGet)
   app.addRoute("/jobs/{id}", saveJobChanges, HttpPost, middlewares = [requireRole(admin)])

@@ -862,8 +862,103 @@ proc inventoryActions(job: Job; csrf, returnQuery: string; role: Role): VNode =
     if role >= operator and state != jsStopped:
       inventoryAction(job.id, "trigger", "bolt", "Run now", "action-running", csrf, returnQuery)
 
+proc canDeleteInInventory(job: Job; cfg: AppConfig): bool =
+  not job.isClusterManaged or isPrimaryEditorAvailable(cfg)
+
+proc inventorySelectAllCheckbox(deletableCount: int): VNode =
+  result = buildHtml(input(class = "inventory-checkbox", `type` = "checkbox",
+      id = "jobs-select-all"))
+  result.setAttr("aria-label", "Select all deletable jobs on this page")
+  result.setAttr("data-batch-select-all", "")
+  if deletableCount == 0:
+    result.setAttr("disabled", "disabled")
+
+proc inventoryHeaderCell(label: string; className = ""): VNode =
+  result = if className.len > 0:
+    buildHtml(th(class = className)):
+      text label
+  else:
+    buildHtml(th):
+      text label
+  result.setAttr("scope", "col")
+
+proc inventorySelectHeaderCell(deletableCount: int): VNode =
+  result = buildHtml(th(class = "inventory-select-heading")):
+    inventorySelectAllCheckbox(deletableCount)
+  result.setAttr("scope", "col")
+
+proc inventoryJobCheckbox(job: Job; deletable: bool): VNode =
+  result = buildHtml(input(class = "inventory-checkbox", `type` = "checkbox",
+      name = "job_ids", value = job.id))
+  result.setAttr("form", "jobs-batch-delete-form")
+  result.setAttr("data-batch-job-checkbox", "")
+  result.setAttr("data-job-name", job.displayName)
+  if deletable:
+    result.setAttr("aria-label", "Select " & job.displayName)
+  else:
+    result.setAttr("disabled", "disabled")
+    result.setAttr("aria-label", "Read-only shared job " & job.displayName)
+
+proc batchDeleteBar(returnQuery, csrf: string; deletableCount: int): VNode =
+  let selectPageBtn = buildHtml(button(class = "ghost-button jobs-batch-helper",
+      `type` = "button")):
+    text "Select page"
+  selectPageBtn.setAttr("data-batch-select-page", "")
+  if deletableCount == 0:
+    selectPageBtn.setAttr("disabled", "disabled")
+  let clearBtn = buildHtml(button(class = "ghost-button jobs-batch-helper",
+      `type` = "button")):
+    text "Clear"
+  clearBtn.setAttr("data-batch-clear", "")
+  clearBtn.setAttr("hidden", "")
+  let triggerBtn = buildHtml(button(class = "control-button control-stop jobs-batch-delete-button",
+      id = "jobs-batch-delete-trigger", `type` = "submit")):
+    icon("delete")
+    span(`data-batch-delete-label` = ""):
+      text "Delete selected"
+  triggerBtn.setAttr("data-batch-delete-trigger", "")
+  result = buildHtml(tdiv(class = "jobs-batch-bar", id = "jobs-batch-bar")):
+    tdiv(class = "jobs-batch-summary"):
+      span(class = "jobs-batch-count", id = "jobs-batch-count", role = "status",
+          `data-batch-count` = ""):
+        text "0 jobs selected"
+      tdiv(class = "jobs-batch-helpers"):
+        selectPageBtn
+        clearBtn
+    form(id = "jobs-batch-delete-form", class = "jobs-batch-form", `method` = "post",
+        action = "/jobs/batch-delete?" & returnQuery):
+      csrfField(csrf)
+      input(`type` = "hidden", name = "confirm", value = "batch-delete")
+      triggerBtn
+
+proc batchDeleteDialog(): VNode =
+  let cancelBtn = buildHtml(button(class = "control-button", `type` = "submit",
+      value = "cancel")):
+    text "Cancel"
+  cancelBtn.setAttr("autofocus", "")
+  let confirmBtn = buildHtml(button(class = "control-button control-stop",
+      id = "batch-delete-dialog-confirm", `type` = "submit", value = "confirm")):
+    icon("delete")
+    span(`data-batch-dialog-confirm-label` = ""):
+      text "Delete jobs"
+  let dialogEl = buildHtml(dialog(id = "batch-delete-dialog", class = "confirm-dialog")):
+    tdiv(class = "confirm-dialog-body"):
+      h1(id = "batch-delete-dialog-title"):
+        text "Delete selected jobs?"
+      p(id = "batch-delete-dialog-desc"):
+        text "This permanently removes the selected jobs, their run history, and their logs. Active commands will be cancelled. Jobs referenced by workflows cannot be deleted."
+      ul(id = "batch-delete-dialog-list", class = "confirm-dialog-list")
+      form(`method` = "dialog", class = "confirm-dialog-actions"):
+        cancelBtn
+        confirmBtn
+  dialogEl.setAttr("closedby", "any")
+  dialogEl.setAttr("aria-labelledby", "batch-delete-dialog-title")
+  dialogEl.setAttr("aria-describedby", "batch-delete-dialog-desc")
+  dialogEl
+
 proc jobsInventory*(query = ""; statusFilter = "all"; kindFilter = "all";
-    requestedPage = 1; csrf = ""; role = admin; tag = ""; notice = ""): VNode =
+    requestedPage = 1; csrf = ""; role = admin; tag = ""; notice = "";
+    error = ""): VNode =
   ## Filter by running, paused, stopped, or failed (latest failure/timeout on a
   ## running job). A missing or unrecognized result is pending, never success.
   let selectedStatus = if statusFilter in ["running", "paused", "stopped", "failed"]:
@@ -890,6 +985,14 @@ proc jobsInventory*(query = ""; statusFilter = "all"; kindFilter = "all";
   let grantSummaries =
     if databaseStatus().readLatency.isSome: clusterJobGrantSummaries()
     else: initTable[string, ClusterJobGrantSummary]()
+  let showSelection = role == admin
+  let showActions = role >= operator
+  let colCount = 5 + (if showSelection: 1 else: 0) + (if showActions: 1 else: 0)
+  var deletableCount = 0
+  if showSelection:
+    for index in startIndex ..< endIndex:
+      if canDeleteInInventory(filtered[index], cfg):
+        inc deletableCount
 
   result = buildHtml(tdiv(class = "page-canvas jobs-page", id = "jobs-inventory-data")):
     section(class = "jobs-overview-header"):
@@ -915,6 +1018,9 @@ proc jobsInventory*(query = ""; statusFilter = "all"; kindFilter = "all";
             text "New Job"
     if cfg.clusterEnabled or syncState.clusterId.len > 0:
       clusterFreshnessBanner(cfg, syncState, diag)
+    if error.len > 0:
+      p(class = "form-error", role = "alert"):
+        text error
     if notice.len > 0:
       p(class = "form-success", role = "status"):
         text notice
@@ -928,22 +1034,23 @@ proc jobsInventory*(query = ""; statusFilter = "all"; kindFilter = "all";
             button(class = "ghost-button", `type` = "submit"):
               text action.capitalizeAscii() & " tag"
     section(class = "inventory-panel"):
+      if showSelection and filtered.len > 0:
+        batchDeleteBar(returnQuery, csrf, deletableCount)
       tdiv(class = "inventory-table-scroll", tabindex = "0", role = "region", `aria-label` = "Jobs inventory"):
-        let showActions = role >= operator
         table(class = "inventory-table"):
           thead:
             tr:
+              if showSelection:
+                inventorySelectHeaderCell(deletableCount)
               for label in ["JOB ID / NAME", "TYPE", "SCHEDULE", "NEXT FIRE TIME",
                   "LAST RUN STATUS"]:
-                th:
-                  text label
+                inventoryHeaderCell(label)
               if showActions:
-                th(class = "inventory-actions-heading"):
-                  text "ACTIONS"
+                inventoryHeaderCell("ACTIONS", "inventory-actions-heading")
           tbody:
             if filtered.len == 0:
               tr:
-                td(class = "inventory-empty", colspan = (if showActions: "6" else: "5")):
+                td(class = "inventory-empty", colspan = $colCount):
                   icon("search_off")
                   strong:
                     text "No jobs match these filters"
@@ -954,8 +1061,12 @@ proc jobsInventory*(query = ""; statusFilter = "all"; kindFilter = "all";
                 let job = filtered[index]
                 let category = inventoryCategory(job, latest)
                 let resultTone = inventoryResult(job, latest)
+                let deletable = canDeleteInInventory(job, cfg)
                 tr(class = "inventory-row inventory-row-" & category):
-                  td:
+                  if showSelection:
+                    td(class = "inventory-cell-select"):
+                      inventoryJobCheckbox(job, deletable)
+                  td(class = "inventory-cell-job"):
                     tdiv(class = "inventory-job-name"):
                       span(class = "inventory-state-dot inventory-state-" & category)
                       a(href = "/jobs/" & job.id):
@@ -987,19 +1098,19 @@ proc jobsInventory*(query = ""; statusFilter = "all"; kindFilter = "all";
                       for jobTag in jobOrganization(job.id).tags:
                         span:
                           text jobTag
-                  td(class = "inventory-kind"):
+                  td(class = "inventory-cell-kind inventory-kind"):
                     text job.kind.jobKindName()
-                  td:
+                  td(class = "inventory-cell-schedule"):
                     code(class = "inventory-schedule"):
                       text job.expression
-                  td(class = "inventory-next-run"):
+                  td(class = "inventory-cell-next inventory-next-run"):
                     text displayInventoryNextRun(job)
-                  td:
+                  td(class = "inventory-cell-status"):
                     span(class = "inventory-result " & resultTone.tone):
                       icon(resultTone.iconName)
                       text resultTone.label
                   if showActions:
-                    td:
+                    td(class = "inventory-cell-actions"):
                       inventoryActions(job, csrf, returnQuery, role)
       tdiv(class = "inventory-pagination"):
         p:
@@ -1022,11 +1133,14 @@ proc jobsInventory*(query = ""; statusFilter = "all"; kindFilter = "all";
           else:
             span(class = "inventory-page-link inventory-page-disabled"):
               text "Next"
+    if showSelection and filtered.len > 0:
+      batchDeleteDialog()
 
 proc jobsPage*(query = ""; statusFilter = "all"; kindFilter = "all";
-    page = 1; csrf = ""; role = admin; user = ""; tag = ""; notice = ""): string =
+    page = 1; csrf = ""; role = admin; user = ""; tag = ""; notice = "";
+    error = ""): string =
   document("Jobs Inventory", "jobs",
-    jobsInventory(query, statusFilter, kindFilter, page, csrf, role, tag, notice),
+    jobsInventory(query, statusFilter, kindFilter, page, csrf, role, tag, notice, error),
     searchForm = "jobs-filter-form", searchValue = query,
     topbarTitle = "Scheduler Dashboard", role = role, csrf = csrf, user = user)
 
@@ -1083,21 +1197,26 @@ proc predictedTimeline(job: Job): VNode =
   let stopped = runtimeState(job) == jsStopped
   let times = if stopped: newSeq[DateTime]() else: predictedRuns(job, 5)
   result = buildHtml(section(class = "panel timeline-card")):
-    p(class = "eyebrow"):
-      text "NEXT 5 PREDICTED RUN TIMES (FIRE TIME CALCULATOR)"
-    tdiv(class = "timeline"):
-      for index, value in times:
-        tdiv(class = if index == 0: "timeline-item timeline-active" else: "timeline-item"):
-          tdiv(class = "timeline-icon"):
-            icon("schedule")
-          span:
-            text (if index == 0: "Next run · " else: "") & value.utc.format("MMM dd")
-          strong:
-            text value.utc.format("HH:mm:ss") & " UTC"
-      if times.len == 0:
-        p(class = "empty-state"):
-          text (if stopped: "No future runs while this job is stopped."
-            else: "No future runs for this schedule.")
+    tdiv(class = "timeline-header"):
+      p(class = "eyebrow"):
+        text "NEXT 5 PREDICTED RUN TIMES"
+      span(class = "timeline-subtitle"):
+        text "Fire time calculator · UTC"
+    if times.len > 0:
+      tdiv(class = "timeline"):
+        for index, value in times:
+          tdiv(class = if index == 0: "timeline-item timeline-active" else: "timeline-item"):
+            tdiv(class = "timeline-icon", `aria-hidden` = "true"):
+              icon("schedule")
+            tdiv(class = "timeline-copy"):
+              span(class = "timeline-date"):
+                text (if index == 0: "Next run · " else: "") & value.utc.format("MMM dd")
+              strong(class = "timeline-time"):
+                text value.utc.format("HH:mm:ss") & " UTC"
+    else:
+      p(class = "empty-state timeline-empty"):
+        text (if stopped: "No future runs while this job is stopped."
+          else: "No future runs for this schedule.")
 
 proc configCard(job: Job; role: Role): VNode =
   let scheduleLabel = case job.kind
@@ -1108,59 +1227,70 @@ proc configCard(job: Job; role: Role): VNode =
   result = buildHtml(section(class = "panel config-card")):
     p(class = "eyebrow"):
       text "JOB CONFIGURATION"
-    dl:
-      dt:
-        text "JOB ID"
-      dd:
-        code:
-          text job.id
-      dt:
-        text (if job.kind == jkTimer: "ONCALENDAR EXPRESSION" else: "SCHEDULE EXPRESSION")
-      dd:
-        code:
-          text job.expression
-      dt:
-        text "SCHEDULED INTERVAL"
-      dd:
-        text scheduleLabel
-      dt:
-        text "EXECUTION MODE"
-      dd:
-        text "Nonblocking child process; one run per job at a time"
-      dt:
-        text "OVERLAP POLICY"
-      dd:
-        text $job.overlapPolicy
-      dt:
-        text "RETRIES"
-      dd:
-        text $job.maxRetries & " retries; " & $job.retryDelayMs & "ms " & $job.retryBackoff
-      dt:
-        text "SCHEDULE JITTER"
-      dd:
-        text "0.." & $job.jitterMs & "ms"
-      dt:
-        text "PRE-RUN DELAY"
-      dd:
-        text $job.throttleMs & "ms"
-      dt:
-        text "COMMAND TIMEOUT"
-      dd:
-        text $job.executionTimeoutMs & "ms"
-      dt:
-        text "PROGRAM / COMMAND"
-      dd:
-        if job.executionCommand.len > 0:
-          code(class = "command-value"):
-            text job.executionCommand
-        else:
-          text "Not configured"
-      dt:
-        text "WORKING DIRECTORY"
-      dd:
-        code:
-          text (if job.workingDirectory.len > 0:
-            job.workingDirectory else: "Application working directory")
+    dl(class = "config-list"):
+      tdiv(class = "config-field"):
+        dt:
+          text "JOB ID"
+        dd:
+          code:
+            text job.id
+      tdiv(class = "config-field"):
+        dt:
+          text "SCHEDULED INTERVAL"
+        dd:
+          text scheduleLabel
+      tdiv(class = "config-field config-field-wide"):
+        dt:
+          text (if job.kind == jkTimer: "ONCALENDAR EXPRESSION" else: "SCHEDULE EXPRESSION")
+        dd:
+          code:
+            text job.expression
+      tdiv(class = "config-field"):
+        dt:
+          text "OVERLAP POLICY"
+        dd:
+          text $job.overlapPolicy
+      tdiv(class = "config-field"):
+        dt:
+          text "COMMAND TIMEOUT"
+        dd:
+          text $job.executionTimeoutMs & "ms"
+      tdiv(class = "config-field"):
+        dt:
+          text "SCHEDULE JITTER"
+        dd:
+          text "0.." & $job.jitterMs & "ms"
+      tdiv(class = "config-field"):
+        dt:
+          text "PRE-RUN DELAY"
+        dd:
+          text $job.throttleMs & "ms"
+      tdiv(class = "config-field config-field-wide"):
+        dt:
+          text "RETRIES"
+        dd:
+          text $job.maxRetries & " retries; " & $job.retryDelayMs & "ms " & $job.retryBackoff
+      tdiv(class = "config-field config-field-wide"):
+        dt:
+          text "EXECUTION MODE"
+        dd:
+          text "Nonblocking child process; one run per job at a time"
+      tdiv(class = "config-field config-field-wide"):
+        dt:
+          text "PROGRAM / COMMAND"
+        dd:
+          if job.executionCommand.len > 0:
+            code(class = "command-value"):
+              text job.executionCommand
+          else:
+            text "Not configured"
+      tdiv(class = "config-field config-field-wide"):
+        dt:
+          text "WORKING DIRECTORY"
+        dd:
+          code:
+            text (if job.workingDirectory.len > 0:
+              job.workingDirectory else: "Application working directory")
     tdiv(class = "config-updated"):
       span:
         text "Last Config Update: " & (if job.updatedAt.len > 0:
@@ -1355,15 +1485,16 @@ proc jobPage*(job: Job; csrf = ""; role = admin; user = ""; runPage = 1): string
         jobControls(job, csrf, role)
     if job.isClusterManaged:
       clusterJobDetailCard(job, cfg, syncState, diag, gs)
-    section(class = "detail-top-grid"):
-      configCard(job, role)
-      predictedTimeline(job)
     section(class = "metrics-grid"):
       metricCard("check_circle", "SUCCESS RATE", &"{successRate:.1f}%", "metric-green")
       metricCard("timer", "AVG. DURATION", formatDuration(totals.avgDuration), "")
       metricCard("error", "FAILURES", $totals.failed, "metric-red")
       metricCard("history", "TOTAL RUNS", $totals.total, "")
-    runTrends(job.id)
+    section(class = "detail-top-grid"):
+      tdiv(class = "detail-main-stack"):
+        predictedTimeline(job)
+        runTrends(job.id)
+      configCard(job, role)
     runHistory(job.id, runPage)
     logsPanel(job.id)
   document(job.displayName, "jobs", body, false, includeCharts = true, role = role, csrf = csrf, user = user)

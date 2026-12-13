@@ -510,7 +510,9 @@ proc auditMutation*(): HandlerAsync =
     if parts.len == 0: return
     var kind = parts[0]
     var action = if ctx.request.reqMethod == HttpDelete: "delete"
-      elif parts.len >= 3: parts[^1] else: "save"
+      elif parts.len >= 3: parts[^1]
+      elif parts.len == 2 and parts[0] == "jobs" and parts[1] == "batch-delete": "batch-delete"
+      else: "save"
     var target = ctx.getPathParams("id", ctx.getPathParams("name"))
     if target.len == 0 and kind in ["jobs", "secrets"]: target = ctx.getFormParams("name").strip()
     if target.len == 0 and kind in ["notifications", "maintenance"]: target = ctx.getFormParams("id").strip()

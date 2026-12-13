@@ -14,7 +14,7 @@ const
   Mutations = ["/jobs", "/jobs/tick", "/jobs/tick/action?action=pause",
     "/playground/deploy", "/jobs/tick/delete", "/terminal", "/notifications", "/notifications/test/test",
     "/notifications/test/delete", "/maintenance", "/maintenance/test/delete",
-    "/secrets", "/secrets/token/delete", "/jobs/bulk?tag=ops&action=pause",
+    "/secrets", "/secrets/token/delete", "/jobs/bulk?tag=ops&action=pause", "/jobs/batch-delete",
     "/workflows", "/workflows/validate", "/workflows/test", "/workflows/test/hooks",
     "/workflows/test/trigger", "/workflows/test/runs/1/cancel", "/workflows/test/runs/1/replay", "/tokens", "/tokens/test/revoke", "/import"]
   ReaderPass = "reader-correct-horse-1"
@@ -650,7 +650,17 @@ suite "Dashboard CSRF policy on production routes":
     check viewerInventory.response.code == Http200
     check not viewerInventory.response.body.contains("inventory-actions-heading")
     check not viewerInventory.response.body.contains("inventory-actions")
-    for path in ["/jobs", "/jobs/tick", "/playground/deploy", "/jobs/tick/delete",
+    check not viewerInventory.response.body.contains("jobs-batch-delete-form")
+    check not viewerInventory.response.body.contains("data-batch-job-checkbox")
+    let operatorInventory = secured.request(HttpGet, "/jobs", operatorSession.cookie)
+    check operatorInventory.response.code == Http200
+    check not operatorInventory.response.body.contains("jobs-batch-delete-form")
+    check not operatorInventory.response.body.contains("data-batch-job-checkbox")
+    let adminInventory = secured.request(HttpGet, "/jobs", adminSession.cookie)
+    check adminInventory.response.code == Http200
+    check adminInventory.response.body.contains("jobs-batch-delete-form")
+    check adminInventory.response.body.contains("data-batch-job-checkbox")
+    for path in ["/jobs", "/jobs/tick", "/playground/deploy", "/jobs/tick/delete", "/jobs/batch-delete",
         "/notifications", "/notifications/alerts/test", "/notifications/alerts/delete", "/maintenance", "/maintenance/deploy/delete"]:
       check secured.request(HttpPost, path, operatorSession.cookie,
         operatorSession.token).response.code == Http403

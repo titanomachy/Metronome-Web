@@ -26,14 +26,69 @@ document.addEventListener('DOMContentLoaded', async () => {
       return;
     }
     if (location.pathname === '/jobs') {
-      check(document.querySelector('input[name="tag"]').value === 'ops', 'Exact tag filter lost');
-      const rows = [...document.querySelectorAll('.inventory-row')];
-      check(rows.length === 1 && rows[0].textContent.includes('tick'), 'Tag filter selected wrong jobs');
-      check(document.querySelectorAll('.bulk-actions form').length === 3, 'Bulk actions missing');
-      for (const form of document.querySelectorAll('.bulk-actions form, .inventory-action-form')) {
-        check(new URL(form.action).searchParams.get('tag') === 'ops', 'Action lost tag filter');
-        check(new FormData(form).get('csrf_token'), 'Bulk action lost CSRF token');
+      const batchForm = document.getElementById('jobs-batch-delete-form');
+      check(batchForm && new FormData(batchForm).get('csrf_token'), 'Batch delete form missing CSRF token');
+      check(new FormData(batchForm).get('confirm') === 'batch-delete', 'Batch delete confirm token missing');
+      if (location.search.includes('tag=ops')) {
+        check(document.querySelector('input[name="tag"]').value === 'ops', 'Exact tag filter lost');
+        const rows = [...document.querySelectorAll('.inventory-row')];
+        check(rows.length === 1 && rows[0].textContent.includes('tick'), 'Tag filter selected wrong jobs');
+        check(document.querySelectorAll('.bulk-actions form').length === 3, 'Bulk actions missing');
+        for (const form of document.querySelectorAll('.bulk-actions form, .inventory-action-form, #jobs-batch-delete-form')) {
+          check(new URL(form.action).searchParams.get('tag') === 'ops', 'Action lost tag filter');
+          check(new FormData(form).get('csrf_token'), 'Bulk action lost CSRF token');
+        }
+        result.textContent = 'PASS';
+        return;
       }
+      const boxes = [...document.querySelectorAll('[data-batch-job-checkbox]')];
+      check(boxes.length >= 2, 'Expected multiple jobs on /jobs for batch delete test');
+      const selectAll = document.getElementById('jobs-select-all');
+      const countEl = document.querySelector('[data-batch-count]');
+      const trigger = document.getElementById('jobs-batch-delete-trigger');
+      const clearBtn = document.querySelector('[data-batch-clear]');
+      const dialog = document.getElementById('batch-delete-dialog');
+      check(countEl.textContent === '0 jobs selected', 'Initial batch count wrong');
+      check(trigger.getAttribute('aria-disabled') === 'true', 'Trigger must start aria-disabled');
+      check(clearBtn.hidden === true, 'Clear button should start hidden');
+      trigger.click();
+      check(!dialog.open, 'Dialog opened with zero jobs selected');
+
+      boxes[0].click();
+      check(countEl.textContent === '1 job selected', 'Single selection count wrong');
+      check(selectAll.indeterminate === true && selectAll.checked === false, 'Select-all indeterminate state wrong');
+      check(boxes[0].closest('.inventory-row').classList.contains('inventory-row-selected'), 'Selected row highlight missing');
+      check(trigger.getAttribute('aria-disabled') === 'false', 'Trigger stayed disabled after selecting job');
+      check(clearBtn.hidden === false, 'Clear button stayed hidden after selecting job');
+
+      selectAll.click();
+      check(boxes.every((cb) => cb.checked), 'Select-all did not check every row');
+      check(selectAll.indeterminate === false && selectAll.checked === true, 'Select-all checked state wrong');
+
+      trigger.click();
+      check(dialog.open === true && dialog.matches(':modal'), 'Native modal dialog did not open');
+      const previewItems = [...document.querySelectorAll('#batch-delete-dialog-list li')];
+      check(previewItems.length === boxes.length, 'Dialog preview list count mismatch');
+      dialog.querySelector('button[value="cancel"]').click();
+      check(dialog.open === false && dialog.returnValue === 'cancel', 'Cancel did not close dialog');
+
+      clearBtn.click();
+      check(boxes.every((cb) => !cb.checked), 'Clear button did not uncheck rows');
+      check(countEl.textContent === '0 jobs selected', 'Count did not reset after Clear');
+
+      boxes[0].click();
+      boxes[1].click();
+      let submitted = false;
+      batchForm.submit = () => { submitted = true; };
+      trigger.click();
+      check(dialog.open === true, 'Dialog did not reopen for two selected jobs');
+      check(document.getElementById('batch-delete-dialog-title').textContent === 'Delete 2 jobs?', 'Dialog title count wrong');
+      document.getElementById('batch-delete-dialog-confirm').click();
+      await until(() => submitted === true);
+      check(dialog.open === false && dialog.returnValue === '', 'Confirm did not close and reset dialog');
+      const submittedIds = new FormData(batchForm).getAll('job_ids');
+      check(submittedIds.length === 2 && submittedIds.includes(boxes[0].value) && submittedIds.includes(boxes[1].value),
+        'Batch delete FormData did not include all selected job IDs');
       result.textContent = 'PASS';
       return;
     }
@@ -203,6 +258,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       await until(() => chart.getOption().series?.length === 7);
       const options = chart.getOption();
       check(options.useUTC === true, 'Run trends must use UTC');
+      check(options.yAxis[0].splitLine.lineStyle.type === 'dashed', 'Run trends split lines must be subtle dashed');
       check(options.xAxis[0].axisLabel.formatter(Date.UTC(2030, 0, 2, 3, 4)) ===
         '01-02 03:04 UTC', 'Run axis uses browser timezone');
       check(options.series.find((series) => series.name === 'Failed').data[0][1] === 26,

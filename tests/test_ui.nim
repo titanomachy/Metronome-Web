@@ -2,7 +2,7 @@ import std/[options, os, sequtils, strtabs, strutils, tables, unittest, uri, xml
 import pkg/htmlparser
 import karax/vdom
 
-import ../src/[database, models, ui]
+import ../src/[access, database, models, ui]
 
 const TestDb = "/tmp/metronome-web-ui-test.db"
 
@@ -526,3 +526,64 @@ suite "Metronome dashboard UI":
     check inv.findAll("div").anyIt(it.attr("class") == "inventory-table-scroll" and
       it.attr("role") == "region" and it.attr("tabindex") == "0")
     check inv.findAll("a").anyIt(it.attr("aria-current") == "page" and it.attr("href") == "/jobs")
+
+  test "jobs inventory renders accessible batch delete controls and confirmation modal for admins only":
+    let adminHtml = jobsPage(query = "tick", statusFilter = "all", kindFilter = "all",
+      page = 1, csrf = "csrf-batch", role = admin, tag = "")
+    let adminPage = parseHtml(adminHtml)
+    let batchForm = adminPage.findAll("form").filterIt(it.attr("id") == "jobs-batch-delete-form")
+    require batchForm.len == 1
+    check batchForm[0].attr("method") == "post"
+    check batchForm[0].attr("action").startsWith("/jobs/batch-delete?")
+    check batchForm[0].attr("action").contains("q=tick")
+    check batchForm[0].findAll("input").anyIt(it.attr("name") == "csrf_token" and it.attr("value") == "csrf-batch")
+    check batchForm[0].findAll("input").anyIt(it.attr("name") == "confirm" and it.attr("value") == "batch-delete")
+    let selectAll = adminPage.findAll("input").filterIt(it.attr("id") == "jobs-select-all")
+    require selectAll.len == 1
+    check selectAll[0].attr("type") == "checkbox"
+    let rowBoxes = adminPage.findAll("input").filterIt(it.attr("name") == "job_ids")
+    check rowBoxes.len >= 1
+    for box in rowBoxes:
+      check box.attr("type") == "checkbox"
+      check box.attr("form") == "jobs-batch-delete-form"
+      check box.attr("aria-label").startsWith("Select ")
+    let dialogs = adminPage.findAll("dialog").filterIt(it.attr("id") == "batch-delete-dialog")
+    require dialogs.len == 1
+    check dialogs[0].attr("closedby") == "any"
+    check dialogs[0].attr("aria-labelledby") == "batch-delete-dialog-title"
+    check dialogs[0].attr("aria-describedby") == "batch-delete-dialog-desc"
+    check not dialogs[0].attrs.hasKey("role")
+    check not dialogs[0].attrs.hasKey("aria-modal")
+    check dialogs[0].findAll("button").anyIt(it.attr("value") == "cancel" and it.attrs.hasKey("autofocus"))
+    check dialogs[0].findAll("button").anyIt(it.attr("value") == "confirm")
+
+    for restrictedRole in [operator, viewer]:
+      let page = parseHtml(jobsPage(csrf = "csrf-batch", role = restrictedRole))
+      check page.findAll("form").filterIt(it.attr("id") == "jobs-batch-delete-form").len == 0
+      check page.findAll("input").filterIt(it.attr("name") == "job_ids").len == 0
+      check page.findAll("dialog").filterIt(it.attr("id") == "batch-delete-dialog").len == 0
+
+    let emptyAdmin = parseHtml(jobsPage(query = "no-such-job-xyz", csrf = "csrf-batch", role = admin))
+    check emptyAdmin.findAll("form").filterIt(it.attr("id") == "jobs-batch-delete-form").len == 0
+    check emptyAdmin.findAll("dialog").filterIt(it.attr("id") == "batch-delete-dialog").len == 0
+    check emptyAdmin.findAll("td").anyIt(it.attr("class") == "inventory-empty" and it.attr("colspan") == "7")
+
+  test "job detail places KPI metrics above the fold and pairs forecast, trends, and config":
+    let html = jobPage(getJob("tick"))
+    let metricsPos = html.find("class=\"metrics-grid\"")
+    let workspacePos = html.find("class=\"detail-top-grid\"")
+    let timelinePos = html.find("class=\"panel timeline-card\"")
+    let trendsPos = html.find("class=\"panel run-trends\"")
+    let configPos = html.find("class=\"panel config-card\"")
+    check metricsPos > 0 and workspacePos > metricsPos
+    check timelinePos > workspacePos and trendsPos > timelinePos and configPos > trendsPos
+    let page = parseHtml(html)
+    let items = page.findAll("div").filterIt(it.attr("class").contains("timeline-item"))
+    check items.len == 5
+    check items[0].findAll("span").anyIt(it.attr("class") == "timeline-date")
+    check items[0].findAll("strong").anyIt(it.attr("class") == "timeline-time")
+    var stoppedJob = getJob("tick")
+    stoppedJob.state = jsStopped
+    let stoppedHtml = jobPage(stoppedJob)
+    check not stoppedHtml.contains("class=\"timeline\"")
+    check stoppedHtml.contains("timeline-empty")
