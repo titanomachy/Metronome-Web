@@ -13,9 +13,9 @@ const
   OneShotDateTimeFormat* = "yyyy-MM-dd'T'HH:mm"
   DefaultOneShotTimezone* = "Europe/Amsterdam"
 
-proc defaultOneShotInput*(): string {.gcsafe.} =
+proc defaultOneShotInput*(timezoneName = DefaultOneShotTimezone): string {.gcsafe.} =
   {.cast(gcsafe).}:
-    result = (now().inZone(namedTimezone(DefaultOneShotTimezone)) +
+    result = (now().inZone(namedTimezone(timezoneName)) +
       initDuration(minutes = 5)).format(OneShotDateTimeFormat)
 
 proc supportedOneShotTimezones*(): seq[string] {.gcsafe.} =
@@ -72,7 +72,7 @@ proc validateCronFields*(fields: openArray[string]): array[5, string] =
 
 proc scheduleBeater*(job: Job;
     callback: proc(): Future[void] {.closure, gcsafe.};
-    referenceTime: DateTime = now()): Beater =
+    referenceTime: DateTime = now(); timezone = none(Timezone)): Beater =
   ## Shared Metronome schedule construction; callers own callbacks and fire loops.
   case job.kind
   of jkInterval:
@@ -96,16 +96,21 @@ proc scheduleBeater*(job: Job;
       ),
       callback,
       id = job.id,
-      throttleNum = high(int)
+      throttleNum = high(int),
+      timezone = timezone
     )
   of jkTimer:
-    result = initTimerBeater(
-      newTimer(job.expression),
-      callback,
-      startTime = some(referenceTime),
-      id = job.id,
-      throttleNum = high(int)
-    )
+    let timer = newTimer(job.expression)
+    if timezone.isSome:
+      let zone = timezone.get
+      let nextRun = proc(current: DateTime): Option[DateTime] {.gcsafe, raises: [].} =
+        # A timer's explicit timezone still takes precedence over its input zone.
+        timer.getNext(current.inZone(zone))
+      result = initBeater(nextRun, callback, startTime = some(referenceTime),
+        id = job.id, throttleNum = high(int))
+    else:
+      result = initTimerBeater(timer, callback, startTime = some(referenceTime),
+        id = job.id, throttleNum = high(int))
   of jkOneShot:
     result = initBeater(oneShotTime(job, referenceTime), callback, id = job.id, throttleNum = high(int))
   case job.state
@@ -116,7 +121,8 @@ proc scheduleBeater*(job: Job;
 proc noopBeaterCallback(): Future[void] {.async, gcsafe.} =
   discard
 
-proc validateJobSchedule*(job: Job; referenceTime: DateTime = now()) {.gcsafe.} =
+proc validateJobSchedule*(job: Job; referenceTime: DateTime = now();
+    timezone = none(Timezone)) {.gcsafe.} =
   ## Parse and evaluate a job's schedule and structural timing bounds without
   ## starting beaters or inspecting runner-local filesystem/secrets.
   {.cast(gcsafe).}:
@@ -126,7 +132,7 @@ proc validateJobSchedule*(job: Job; referenceTime: DateTime = now()) {.gcsafe.} 
       raise newException(ValueError, "Command timeout must be between 1 and 86400000 milliseconds")
     if job.kind == jkOneShot and oneShotTime(job, referenceTime).toTime <= referenceTime.toTime:
       raise newException(ValueError, "One-shot date/time must be in the future")
-    let beater = scheduleBeater(job, noopBeaterCallback, referenceTime)
+    let beater = scheduleBeater(job, noopBeaterCallback, referenceTime, timezone)
     try:
       if beater.fireTime(none(DateTime), referenceTime).isNone:
         raise newException(ValueError, "Schedule has no evaluable fire time")

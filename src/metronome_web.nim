@@ -360,7 +360,8 @@ proc jobFromForm(ctx: Context; existing: Job; error: var string): Job =
     except ValueError as exc:
       if error.len == 0: error = exc.msg
   of jkTimer:
-    result.expression = ctx.getFormParams("oncalendar", "*-*-* 02:00:00 UTC").strip()
+    let suffix = if activeAppConfig().timezoneName.len == 0: " UTC" else: ""
+    result.expression = ctx.getFormParams("oncalendar", "*-*-* 02:00:00" & suffix).strip()
   of jkInterval:
     try:
       let interval = intervalFromForm(ctx)
@@ -369,9 +370,9 @@ proc jobFromForm(ctx: Context; existing: Job; error: var string): Job =
     except ValueError as exc:
       if error.len == 0: error = exc.msg
   of jkOneShot:
-    let runAt = ctx.getFormParams("run_at", defaultOneShotInput()).strip()
-    let timezone = ctx.getFormParams(
-      "run_at_timezone", DefaultOneShotTimezone).strip()
+    let defaultTimezone = oneShotDefaultTimezone(activeAppConfig())
+    let runAt = ctx.getFormParams("run_at", defaultOneShotInput(defaultTimezone)).strip()
+    let timezone = ctx.getFormParams("run_at_timezone", defaultTimezone).strip()
     result.expression = runAt & " " & timezone
 
 proc createJob(ctx: Context) {.async, gcsafe.} =
@@ -403,7 +404,7 @@ proc createJob(ctx: Context) {.async, gcsafe.} =
     var placement: JobPlacement
     if error.len == 0:
       try:
-        validateJob(job)
+        validateJobSchedule(job)
         hooks = ctx.submittedJobHooks(job.id)
         if ctx.getFormParams("organization_present") == "true":
           organization = parseOrganization(ctx.getFormParams("tags"),
@@ -555,7 +556,7 @@ proc saveJobChanges(ctx: Context) {.async, gcsafe.} =
     var placement: JobPlacement
     if error.len == 0:
       try:
-        validateJob(job)
+        validateJobSchedule(job)
         hooks = ctx.submittedJobHooks(id)
         if ctx.getFormParams("organization_present") == "true":
           organization = parseOrganization(ctx.getFormParams("tags"),
@@ -971,6 +972,9 @@ proc previewPartial(ctx: Context) {.async, gcsafe.} =
   let schedulerType = ctx.queryParam("scheduler_type", "cron")
   let asyncEnabled = ctx.queryParam("async_enabled", "") == "true"
   let throttle = ctx.queryParam("throttle_ms", "0").parseIntOr()
+  let cfg = activeAppConfig()
+  let timezone = oneShotDefaultTimezone(cfg)
+  let timerSuffix = if cfg.timezoneName.len == 0: " Europe/Amsterdam" else: ""
   resp htmlResponse($jobPreview(
     id,
     schedulerType,
@@ -983,9 +987,9 @@ proc previewPartial(ctx: Context) {.async, gcsafe.} =
     throttle,
     ctx.queryParam("interval_value", "60"),
     ctx.queryParam("interval_unit", "seconds"),
-    ctx.queryParam("oncalendar", "*-*-* 02:00:00 Europe/Amsterdam"),
-    ctx.queryParam("run_at", defaultOneShotInput()),
-    ctx.queryParam("run_at_timezone", DefaultOneShotTimezone),
+    ctx.queryParam("oncalendar", "*-*-* 02:00:00" & timerSuffix),
+    ctx.queryParam("run_at", defaultOneShotInput(timezone)),
+    ctx.queryParam("run_at_timezone", timezone),
     ctx.queryParam("execution_command", ""),
     ctx.queryParam("working_directory", "")
   ))
@@ -1018,6 +1022,7 @@ proc saveConfig(ctx: Context) {.async, gcsafe.} =
     rawHost = ctx.getFormParams("host", activeCfg.host).strip()
     rawPort = ctx.getFormParams("port", $int(activeCfg.port)).strip()
     rawDebug = ctx.getFormParams("debug", "")
+    rawTimezone = ctx.getFormParams("timezone", activeCfg.timezoneName).strip()
     rawDbPath = ctx.getFormParams("db_path", activeCfg.dbPath).strip()
     rawDays = ctx.getFormParams("history_days", $activeCfg.historyDays).strip()
     rawRows = ctx.getFormParams("history_rows", $activeCfg.historyRows).strip()
@@ -1046,6 +1051,7 @@ proc saveConfig(ctx: Context) {.async, gcsafe.} =
   candidate.configPath = targetPath
   candidate.host = rawHost
   candidate.debug = rawDebug == "true"
+  candidate.timezoneName = rawTimezone
   candidate.dbPath = rawDbPath
   candidate.authFile = rawAuthFile
   candidate.secretKeyFile = rawSecretKeyFile

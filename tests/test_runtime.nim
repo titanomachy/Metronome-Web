@@ -53,6 +53,26 @@ suite "Metronome dashboard runtime":
     waitFor stopRuntime()
     removeTestDatabase()
 
+  test "local cron and calendar beaters use the configured timezone":
+    var cfg = defaultAppConfig()
+    cfg.timezoneName = "Europe/Amsterdam"
+    setActiveConfig(cfg)
+    let callback = proc(): Future[void] {.async, gcsafe.} = discard
+    let cases = [(jkCron, "0 9 * * *", 8, 7), (jkTimer, "*-*-* 09:00:00", 8, 7),
+      (jkTimer, "*-*-* 09:00:00 UTC", 9, 9),
+      (jkOneShot, "2030-07-14T09:00 UTC", 9, 9)]
+    for (kind, expression, winterHour, summerHour) in cases:
+      let job = Job(id: "timezone-test", kind: kind, expression: expression, state: jsRunning)
+      for (month, expectedHour) in [(mJan, winterHour), (mJul, summerHour)]:
+        let reference = dateTime(2030, month, 14, zone = utc())
+        let beater = scheduleBeater(job, callback, reference, activeTimezone())
+        let candidate = beater.fireTime(none(DateTime), reference).get
+        check candidate.utc.hour == expectedHour
+      if kind != jkOneShot:
+        let predicted = predictedRuns(job, count = 1)[0]
+        let evaluationZone = if expression.endsWith(" UTC"): utc() else: activeTimezone().get
+        check predicted.inZone(evaluationZone).hour == 9
+
   test "scoped env and secret refs are isolated and all stored output is redacted":
     let previousKey = getEnv("METRONOME_SECRET_KEY")
     let hadKey = existsEnv("METRONOME_SECRET_KEY")

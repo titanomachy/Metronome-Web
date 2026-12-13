@@ -31,9 +31,15 @@ proc csrfField(csrf: string): VNode =
 proc statusDot(className = "dot dot-running"): VNode =
   buildHtml(span(class = className))
 
-proc utcTimeOnly(value: string): string =
-  # Persisted timestamps are already UTC, without an offset suffix.
-  if value.len >= 19: value[11 .. 18] & " UTC" else: "--:--:--"
+proc displayTimestamp(value: string; pattern = "yyyy-MM-dd HH:mm:ss"): string =
+  if value.len == 0:
+    return "--"
+  try:
+    let raw = if value.endsWith("Z"): value[0 ..< value.high] else: value
+    let stamp = parse(raw, "yyyy-MM-dd'T'HH:mm:ss", utc())
+    stamp.inZone(activeTimezone().get(utc())).format(pattern) & " " & displayTimezoneName()
+  except TimeParseError:
+    value
 
 proc formatDuration(milliseconds: float): string =
   if milliseconds >= 60_000:
@@ -242,7 +248,7 @@ proc document(title, active: string; content: VNode; showSearch = true;
     scripts.add("/echarts.min.js")
   scripts.add("/app.js")
   scripts.add(extraScripts)
-  let page = buildHtml(html(lang = "en", class = "dark")):
+  let page = buildHtml(html(lang = "en", class = "dark", `data-timezone` = displayTimezoneName())):
     pageHead(title & " · Metronome", scripts)
     body:
       sidebar(active, role)
@@ -361,7 +367,7 @@ proc latestByJob(runs: seq[Run]): Table[string, Run] =
 proc displayNextRun(job: Job): string =
   let candidate = runtime.nextRun(job.id)
   if candidate.isSome:
-    candidate.get().utc.format("HH:mm:ss") & " UTC"
+    candidate.get().inZone(activeTimezone().get(utc())).format("HH:mm:ss") & " " & displayTimezoneName()
   elif runtimeState(job) in {jsPaused, jsStopped}:
     "--"
   else:
@@ -390,7 +396,7 @@ proc activityRows*(query = ""): VNode =
           span(class = "kind-badge"):
             text job.kind.kindLabel()
         td(class = "mono muted"):
-          text (if run.startedAt.len > 0: utcTimeOnly(run.startedAt) else: "Never")
+          text (if run.startedAt.len > 0: displayTimestamp(run.startedAt, "HH:mm:ss") else: "Never")
         td:
           tdiv(class = "result " & tone.className):
             icon(tone.iconName)
@@ -428,7 +434,7 @@ proc logLine(entry: LogEntry): VNode =
   let className = if entry.level == "error": "log-line log-error" elif entry.level == "warn": "log-line log-warn" else: "log-line"
   buildHtml(p(class = className)):
     span(class = "log-time"):
-      text "[" & utcTimeOnly(entry.createdAt) & "]"
+      text "[" & displayTimestamp(entry.createdAt, "HH:mm:ss") & "]"
     text " "
     span(class = "log-level"):
       text level & ":"
@@ -509,7 +515,7 @@ proc loadChart(): VNode =
     tdiv(class = "load-card-header"):
       tdiv:
         p(class = "eyebrow"):
-          text "HOST METRICS · UTC"
+          text "HOST METRICS · " & displayTimezoneName()
         p(class = "load-card-caption"):
           text "Host load average"
       tdiv(class = "load-current"):
@@ -826,7 +832,7 @@ proc clusterFreshnessBanner(cfg: AppConfig; syncState: ClusterSyncState;
     diag: ClusterSyncDiagnostics): VNode =
   let clusterName = if diag.clusterId.len > 0: diag.clusterId else: syncState.clusterId
   let syncedLabel =
-    if syncState.lastSyncAt.len > 0: syncState.lastSyncAt.replace("T", " ") & " UTC"
+    if syncState.lastSyncAt.len > 0: displayTimestamp(syncState.lastSyncAt)
     else: "Never synced"
   var readyCount = 0
   var activeRunners = 0
@@ -1224,23 +1230,26 @@ proc predictedTimeline(job: Job): VNode =
   # remain useful. Only the live detail view suppresses stopped-job forecasts.
   let stopped = runtimeState(job) == jsStopped
   let times = if stopped: newSeq[DateTime]() else: predictedRuns(job, 5)
+  let timezone = activeTimezone().get(utc())
+  let timezoneName = displayTimezoneName()
   result = buildHtml(section(class = "panel timeline-card")):
     tdiv(class = "timeline-header"):
       p(class = "eyebrow"):
         text "NEXT 5 PREDICTED RUN TIMES"
       span(class = "timeline-subtitle"):
-        text "Fire time calculator · UTC"
+        text "Fire time calculator · " & timezoneName
     if times.len > 0:
       tdiv(class = "timeline"):
         for index, value in times:
+          let localTime = value.inZone(timezone)
           tdiv(class = if index == 0: "timeline-item timeline-active" else: "timeline-item"):
             tdiv(class = "timeline-icon", `aria-hidden` = "true"):
               icon("schedule")
             tdiv(class = "timeline-copy"):
               span(class = "timeline-date"):
-                text (if index == 0: "Next run · " else: "") & value.utc.format("MMM dd")
+                text (if index == 0: "Next run · " else: "") & localTime.format("MMM dd")
               strong(class = "timeline-time"):
-                text value.utc.format("HH:mm:ss") & " UTC"
+                text localTime.format("HH:mm:ss") & " " & timezoneName
     else:
       p(class = "empty-state timeline-empty"):
         text (if stopped: "No future runs while this job is stopped."
@@ -1322,7 +1331,7 @@ proc configCard(job: Job; role: Role): VNode =
     tdiv(class = "config-updated"):
       span:
         text "Last Config Update: " & (if job.updatedAt.len > 0:
-          job.updatedAt.replace("T", " ") & " UTC" else: "--")
+          displayTimestamp(job.updatedAt) else: "--")
       if role == admin and (not job.isClusterManaged or isPrimaryEditorAvailable(activeAppConfig())):
         a(class = "edit-link", href = "/jobs/" & job.id & "/edit", title = "Edit job configuration"):
           icon("edit")
@@ -1331,7 +1340,7 @@ proc clusterJobDetailCard(job: Job; cfg: AppConfig; syncState: ClusterSyncState;
     diag: ClusterSyncDiagnostics; gs: ClusterJobGrantSummary): VNode =
   let prereqs = localJobPrerequisiteErrors(job, cfg.clusterId, cfg.clusterEnabled)
   let syncedLabel =
-    if syncState.lastSyncAt.len > 0: syncState.lastSyncAt.replace("T", " ") & " UTC"
+    if syncState.lastSyncAt.len > 0: displayTimestamp(syncState.lastSyncAt)
     else: "Never synced"
   result = buildHtml(section(class = "panel cluster-detail-card", id = "cluster-job-status")):
     p(class = "eyebrow"):
@@ -1435,16 +1444,16 @@ proc runHistory(jobId: string; requestedPage: int): VNode =
       table(class = "job-table run-history-table"):
         thead:
           tr:
-            for label in ["STARTED (UTC)", "COMPLETED (UTC)", "STATUS", "ATTEMPT", "EXIT CODE", "DURATION", "OUTPUT"]:
+            for label in ["STARTED", "COMPLETED", "STATUS", "ATTEMPT", "EXIT CODE", "DURATION", "OUTPUT"]:
               th:
                 text label
         tbody:
           for run in history.items:
             tr:
               td(class = "mono"):
-                text run.startedAt.replace("T", " ") & " UTC"
+                text displayTimestamp(run.startedAt)
               td(class = "mono"):
-                text run.completedAt.replace("T", " ") & " UTC"
+                text displayTimestamp(run.completedAt)
               td:
                 span(class = "status-pill run-status-" & run.status):
                   text run.status
@@ -1480,7 +1489,7 @@ proc runTrends(jobId: string): VNode =
   buildHtml(section(class = "panel run-trends")):
     tdiv(class = "panel-header"):
       h3:
-        text "Execution trends (90 days, UTC)"
+        text "Execution trends (90 days, " & displayTimezoneName() & ")"
     p(class = "run-chart-status", id = "run-trends-status", `aria-live` = "polite"):
       text "Loading execution trends..."
     tdiv(id = "run-trends-chart", class = "run-trends-chart",
@@ -1580,21 +1589,22 @@ proc intervalParts(seconds: int): tuple[value, unit: string] =
   else:
     ($seconds, "seconds")
 
-proc oneShotParts(expression: string): tuple[value, timezone: string] =
+proc oneShotParts(expression, timezone: string): tuple[value, timezone: string] =
   if expression.len == 0:
-    return (defaultOneShotInput(), DefaultOneShotTimezone)
+    return (defaultOneShotInput(timezone), timezone)
   # Preserve incomplete schedules for correction instead of replacing them
   # with a fresh date/time and timezone after a validation error.
   let fields = expression.split(' ', maxsplit = 1)
   (fields[0], if fields.len == 2: fields[1] else: "")
 
-proc oneShotTimezoneOption(value, selectedTimezone: string): VNode =
+proc timezoneOption(value, selectedTimezone: string; label = ""): VNode =
+  let labelText = if label.len == 0: value else: label
   if value == selectedTimezone:
     result = buildHtml(option(value = value, selected = "")):
-      text value
+      text labelText
   else:
     result = buildHtml(option(value = value)):
-      text value
+      text labelText
 
 proc intervalUnitOption(value, labelText, selectedUnit: string): VNode =
   if value == selectedUnit:
@@ -1975,11 +1985,13 @@ proc jobEditorPage(job: Job; isEditing: bool; error = ""; csrf = "";
     defaultInterval = intervalParts(if job.intervalSeconds > 0: job.intervalSeconds else: 60)
     interval = (value: submitted.getOrDefault("interval_value", defaultInterval.value),
       unit: submitted.getOrDefault("interval_unit", defaultInterval.unit))
+    timerSuffix = if cfg.timezoneName.len == 0: " Europe/Amsterdam" else: ""
     timerValue = if job.kind == jkTimer and job.expression.len > 0:
       job.expression
     else:
-      "*-*-* 02:00:00 Europe/Amsterdam"
-    defaultOneShot = oneShotParts(if job.kind == jkOneShot: job.expression else: "")
+      "*-*-* 02:00:00" & timerSuffix
+    defaultOneShot = oneShotParts(
+      (if job.kind == jkOneShot: job.expression else: ""), oneShotDefaultTimezone(cfg))
     oneShot = (value: submitted.getOrDefault("run_at", defaultOneShot.value),
       timezone: submitted.getOrDefault("run_at_timezone", defaultOneShot.timezone))
     oneShotFields = oneShot.value.split('T')
@@ -2068,10 +2080,10 @@ proc jobEditorPage(job: Job; isEditing: bool; error = ""; csrf = "";
             span:
               text "Metronome newTimer"
           tdiv(class = "timer-presets", `aria-label` = "Timer schedule presets"):
-            timerPreset("Hourly", "hourly Europe/Amsterdam")
-            timerPreset("Daily", "daily Europe/Amsterdam")
-            timerPreset("Weekdays", "Mon..Fri *-*-* 09:00:00 Europe/Amsterdam")
-            timerPreset("Monthly", "monthly Europe/Amsterdam")
+            timerPreset("Hourly", "hourly" & timerSuffix)
+            timerPreset("Daily", "daily" & timerSuffix)
+            timerPreset("Weekdays", "Mon..Fri *-*-* 09:00:00" & timerSuffix)
+            timerPreset("Monthly", "monthly" & timerSuffix)
           label(class = "field-label"):
             span:
               text "ONCALENDAR EXPRESSION"
@@ -2148,9 +2160,9 @@ proc jobEditorPage(job: Job; isEditing: bool; error = ""; csrf = "";
                 text "TIMEZONE"
               select(name = "run_at_timezone", id = "one-shot-timezone", required = ""):
                 if oneShot.timezone notin oneShotTimezones:
-                  oneShotTimezoneOption(oneShot.timezone, oneShot.timezone)
+                  timezoneOption(oneShot.timezone, oneShot.timezone)
                 for timezone in oneShotTimezones:
-                  oneShotTimezoneOption(timezone, oneShot.timezone)
+                  timezoneOption(timezone, oneShot.timezone)
           input(`type` = "hidden", name = "run_at", value = oneShot.value)
           tdiv(class = "expression-preview"):
             span:
@@ -2348,6 +2360,8 @@ proc configPage*(activeCfg, formCfg: AppConfig; targetPath: string;
     submitted: Table[string, string] = default(Table[string, string]);
     user = ""): string =
   let hostVal = submitted.getOrDefault("host", formCfg.host)
+  let timezoneVal = formCfg.timezoneName
+  let timezones = supportedOneShotTimezones()
   let portVal = submitted.getOrDefault("port", $int(formCfg.port))
   let dbPathVal = submitted.getOrDefault("db_path", formCfg.dbPath)
   let daysVal = submitted.getOrDefault("history_days", $formCfg.historyDays)
@@ -2396,7 +2410,7 @@ proc configPage*(activeCfg, formCfg: AppConfig; targetPath: string;
         p(class = "form-success", role = "status"):
           icon("check_circle")
           text "Saved to " & targetPath &
-            ". Restart Metronome Web to apply server and database changes."
+            ". Restart Metronome Web to apply the changes."
       elif needsRestart:
         p(class = "form-notice", role = "status"):
           icon("info")
@@ -2413,6 +2427,8 @@ proc configPage*(activeCfg, formCfg: AppConfig; targetPath: string;
             text (if needsRestart: "Restart pending" else: "In sync")
         tdiv(class = "config-summary-grid"):
           configSummaryItem("LISTEN ADDRESS", activeListen)
+          configSummaryItem("TIMEZONE", if activeCfg.timezoneName.len > 0: activeCfg.timezoneName
+            else: "Default (UTC display, server timezone for schedules)")
           configSummaryItem("CONFIG SOURCE", activeSource)
           configSummaryItem("DATABASE", activeCfg.dbPath)
           configSummaryItem("HISTORY RETENTION",
@@ -2450,6 +2466,17 @@ proc configPage*(activeCfg, formCfg: AppConfig; targetPath: string;
                   min = "1", max = "65535", required = "")
                 small:
                   text "1..65535 (default 8080)."
+            label(class = "field-label"):
+              span:
+                text "TIMEZONE"
+              select(name = "timezone"):
+                timezoneOption("", timezoneVal, "Default (UTC display, server timezone for schedules)")
+                if timezoneVal.len > 0 and timezoneVal notin timezones:
+                  timezoneOption(timezoneVal, timezoneVal)
+                for timezone in timezones:
+                  timezoneOption(timezone, timezoneVal)
+              small:
+                text "Sets displayed times and the timezone for local cron jobs, workflows, and calendar timers without an explicit timezone. Applies after restart."
             label(class = "toggle-card"):
               tdiv:
                 strong:
@@ -2643,12 +2670,12 @@ proc notificationsPage*(csrf = ""; user = ""; error = "";
         table(class = "hook-table", id = "notification-deliveries"):
           thead:
             tr:
-              for heading in ["UTC time", "Channel", "Target", "Event", "Status", "Detail"]:
+              for heading in ["Time", "Channel", "Target", "Event", "Status", "Detail"]:
                 th: text heading
           tbody:
             for delivery in recentNotificationDeliveries():
               tr:
-                td: text delivery.createdAt & " UTC"
+                td: text displayTimestamp(delivery.createdAt)
                 td: text delivery.channelId
                 td: text delivery.targetKey
                 td: text delivery.eventKind
@@ -2829,14 +2856,14 @@ proc workflowPage*(graph: Workflow; csrf: string; role: Role; user, saveUrl: str
     if saveUrl != "/workflows":
       section(class = "panel workflow-list"):
         h3:
-          text "Recent runs (UTC)"
+          text "Recent runs"
         let runs = recentWorkflowRuns(graph.id)
         if runs.len == 0:
           p:
             text "No runs yet."
         for run in runs:
           a(class = "workflow-list-row", href = "/workflows/" & graph.id & "/runs/" & $run.id):
-            text "#" & $run.id & " · " & $run.status & " · " & run.startedAt & " UTC · " & $run.triggerSource
+            text "#" & $run.id & " · " & $run.status & " · " & displayTimestamp(run.startedAt) & " · " & $run.triggerSource
       if role == admin:
         form(class = "panel workflow-list", action = "/workflows/" & graph.id & "/hooks", `method` = "post"):
           csrfField(csrf)
@@ -2860,7 +2887,9 @@ proc workflowRunPage*(graph: Workflow; run: WorkflowRun; runData: JsonNode;
     p(class = "form-help"):
       text "Current graph layout; historical graph definitions are not retained. Select a node to inspect captured output."
     p(id = "workflow-run-status", role = "status"):
-      text $run.status & " · Started " & run.startedAt & " UTC"
+      span(`data-workflow-status` = ""):
+        text $run.status
+      text " · Started " & displayTimestamp(run.startedAt)
     workflowCanvas(graph, csrf, role, "", runData)
   document("Workflow run", "workflows", content, showSearch = false, role = role, csrf = csrf, user = user,
     extraScripts = ["/workflow_canvas.js"])
@@ -2894,10 +2923,10 @@ proc tokensPage*(csrf = ""; user = ""; plaintext = ""; error = ""): string =
         article(class = "hook-card"):
           h2: text token.name
           p: text token.role & " · " & token.tokenPrefix & "…"
-          p: text "Created by " & token.createdBy & " · " & token.createdAt & " UTC"
-          p: text "Last used: " & (if token.lastUsedAt.len > 0: token.lastUsedAt & " UTC" else: "Never")
+          p: text "Created by " & token.createdBy & " · " & displayTimestamp(token.createdAt)
+          p: text "Last used: " & (if token.lastUsedAt.len > 0: displayTimestamp(token.lastUsedAt) else: "Never")
           if token.revokedAt.len > 0:
-            p: text "Revoked · " & token.revokedAt & " UTC"
+            p: text "Revoked · " & displayTimestamp(token.revokedAt)
           else:
             hookPostButton("/tokens/" & token.id & "/revoke", "Revoke", csrf)
   document("Tokens", "tokens", body, false, csrf = csrf, user = user)
@@ -2905,7 +2934,7 @@ proc tokensPage*(csrf = ""; user = ""; plaintext = ""; error = ""): string =
 proc auditPage*(entries: seq[AuditEntry]; filter: AuditFilter; csrf = ""; user = ""; error = ""): string =
   let body = buildHtml(tdiv(class = "hook-page")):
     h1: text "Audit history"
-    p: text "Successful mutations and terminal commands, newest first. Times are UTC."
+    p: text "Successful mutations and terminal commands, newest first. The Since filter takes a UTC timestamp."
     if error.len > 0:
       p(class = "form-error", role = "alert"): text error
     form(`method` = "get", action = "/audit", class = "hook-card audit-filter-form"):
@@ -2921,12 +2950,12 @@ proc auditPage*(entries: seq[AuditEntry]; filter: AuditFilter; csrf = ""; user =
       table(class = "jobs-table audit-table"):
         thead:
           tr:
-            for title in ["UTC", "Actor", "Role", "Action", "Target", "Result"]:
+            for title in ["Time", "Actor", "Role", "Action", "Target", "Result"]:
               th: text title
         tbody:
           for entry in entries:
             tr:
-              td: text entry.createdAt & " UTC"
+              td: text displayTimestamp(entry.createdAt)
               td: text entry.actor
               td: text entry.role
               td: text entry.action

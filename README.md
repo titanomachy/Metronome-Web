@@ -124,7 +124,7 @@ coordinator dependencies.
 
 Metronome Web supports a `std/parsecfg` configuration file (`metronome.cfg`), environment variables, and command-line flags. You can also view the active configuration and edit/save `metronome.cfg` from the **Configuration** sidebar item (`/config`; saving requires the `admin` role and takes effect on restart). Settings are resolved in this precedence order (highest to lowest):
 
-1. **CLI flags**: `--config`, `--host`, `--port`, `--db`, `--auth-file`, `--debug`, `--hash-password`, `--help`
+1. **CLI flags**: `--config`, `--host`, `--port`, `--db`, `--timezone`, `--auth-file`, `--debug`, `--hash-password`, `--help`
 2. **Environment variables**
 3. **Configuration file**: `./metronome.cfg` (loaded automatically if present, or set via `--config` / `METRONOME_CONFIG`)
 4. **Built-in defaults**
@@ -136,6 +136,7 @@ Copy [metronome.cfg.example](metronome.cfg.example) to `metronome.cfg` to keep p
 host = "127.0.0.1"
 port = 8091
 debug = false
+timezone = "Europe/Amsterdam"
 
 [database]
 path = "metronome.db"
@@ -159,10 +160,19 @@ Environment variables:
 - `HOST` — IPv4 loopback bind address (`127.0.0.1` or `localhost`)
 - `PORT` — HTTP port (`1..65535`); invalid, overflowing, or out-of-range values fall back to `8080`
 - `METRONOME_DB` — SQLite path, default `metronome.db`
+- `METRONOME_TIMEZONE` — IANA timezone for display and local schedules
 - `METRONOME_HISTORY_DAYS` — maximum history age for runs and logs, default `7`
 - `METRONOME_HISTORY_ROWS` — global row limit per history table, default `10000`
 - `METRONOME_AUTH_FILE` — path to the optional `.cfg` account configuration file (see [auth.cfg.example](auth.cfg.example))
 - `PROLOGUE_DEBUG` — set to `true` for Prologue debug mode
+
+Set **Configuration → Server → Timezone**, save, and restart Metronome Web to
+apply the setting. The timezone applies to displayed timestamps, local cron
+schedules, and local calendar timers without a timezone suffix, including
+scheduled workflows. Explicit timer and one-shot timezones take precedence.
+Shared jobs use the cluster coordinator's scheduling timezone. History storage
+and API timestamps use UTC. An empty setting keeps UTC display and the server's
+timezone for local schedules.
 
 The Prologue standard async backend is selected in `config.nims` so request handlers and Metronome share one async dispatcher. This keeps live scheduler introspection and lifecycle actions consistent.
 

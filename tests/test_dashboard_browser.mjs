@@ -16,14 +16,17 @@ const pathKey = (path) => {
   const query = url.searchParams.toString();
   return url.pathname + (query ? `?${query}` : '');
 };
-const paths = ['/secrets', '/jobs', '/jobs?tag=ops', '/notifications', '/maintenance', '/jobs/tick/edit', '/', '/logs', '/jobs/tick', '/partials/logs', '/partials/logs?job=tick',
+const amsterdamPath = '/jobs/tick?timezone=amsterdam';
+const paths = ['/secrets', '/jobs', '/jobs?tag=ops', '/notifications', '/maintenance', '/jobs/tick/edit', '/', '/logs', '/jobs/tick', amsterdamPath, '/partials/logs', '/partials/logs?job=tick',
   '/jobs/tick?page=2', '/partials/runs/33', '/partials/runs/8', '/api/jobs/tick/run-trends',
   '/logs?job=tick&level=error&q=100%25_%20%2B&limit=50',
   '/partials/logs?job=tick&level=error&q=100%25_%20%2B&limit=50&scope=global',
   '/logs/export?job=tick&level=error&q=100%25_%20%2B&limit=50&format=jsonl',
   ...telemetryPaths];
 const pages = Object.fromEntries(await Promise.all(paths.map(async (path) =>
-  [pathKey(path), (await execute('./build/tests/dashboard_fixture', [path])).stdout])));
+  [pathKey(path), (await execute('./build/tests/dashboard_fixture', [path], {
+    env: { ...process.env, METRONOME_TIMEZONE: path === amsterdamPath ? 'Europe/Amsterdam' : '' },
+  })).stdout])));
 const jobRuntimeUpdates = Object.fromEntries(await Promise.all(['/jobs', '/jobs?tag=ops'].map(async (path) => {
   const poll = pages[path].match(/hx-get="(\/partials\/jobs\/runtime\?[^"]+)"/)[1];
   return [pathKey(poll), (await execute('./build/tests/dashboard_fixture', [poll, 'jobs-updated'])).stdout];
@@ -79,7 +82,7 @@ const server = createServer((request, response) => {
 await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
 const profile = await mkdtemp(join(tmpdir(), 'metronome-dashboard-browser-'));
 try {
-  for (const path of ['/secrets', '/jobs', '/jobs?tag=ops', '/notifications', '/maintenance', '/jobs/tick/edit', '/', '/logs', '/jobs/tick', '/jobs/tick?page=2',
+  for (const path of ['/secrets', '/jobs', '/jobs?tag=ops', '/notifications', '/maintenance', '/jobs/tick/edit', '/', '/logs', '/jobs/tick', amsterdamPath, '/jobs/tick?page=2',
     '/logs?job=tick&level=error&q=100%25_%20%2B&limit=50']) {
     failedPolls.clear();
     metricsUnavailable = false;

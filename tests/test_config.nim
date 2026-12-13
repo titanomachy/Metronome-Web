@@ -9,7 +9,8 @@ const
   EnvKeys = [
     "METRONOME_CONFIG", "HOST", "PORT", "PROLOGUE_DEBUG",
     "METRONOME_DB", "METRONOME_HISTORY_DAYS", "METRONOME_HISTORY_ROWS",
-    "METRONOME_AUTH_FILE", "METRONOME_MAX_CONCURRENT_COMMANDS", "METRONOME_MAX_QUEUE_SIZE"
+    "METRONOME_AUTH_FILE", "METRONOME_MAX_CONCURRENT_COMMANDS", "METRONOME_MAX_QUEUE_SIZE",
+    "METRONOME_TIMEZONE"
   ]
 
 type
@@ -38,6 +39,18 @@ suite "Configuration file (std/parsecfg) and CLI options":
 
   teardown:
     restoreEnv(saved)
+
+  test "timezone follows config precedence and rejects unknown IANA names":
+    let path = tempCfgPath("timezone")
+    defer: removeFile(path)
+    let args = @["--config=" & path]
+    writeFile(path, "[server]\ntimezone = \"Europe/Amsterdam\"\n")
+    check loadAppConfig(args).timezoneName == "Europe/Amsterdam"
+    putEnv("METRONOME_TIMEZONE", "Asia/Kathmandu")
+    check loadAppConfig(args).timezoneName == "Asia/Kathmandu"
+    check loadAppConfig(args & @["--timezone=UTC"]).timezoneName == "UTC"
+    expect ValueError:
+      discard loadAppConfig(args & @["--timezone=Missing/Zone"])
 
   test "returns built-in defaults when no config file, env, or CLI flags are provided":
     let missingDefault = tempCfgPath("absent")
@@ -306,6 +319,7 @@ history_rows = 50
     check initial.response.body.contains("Server Configuration")
     check initial.response.body.contains("href=\"/config\"")
     check initial.response.body.contains("NOT YET CREATED")
+    check initial.response.body.contains("name=\"timezone\"")
 
     # Missing CSRF token is rejected with 403 and does not write the file.
     let unauthed = app.request(HttpPost, "/config", session.cookie, fields = [
@@ -327,7 +341,7 @@ history_rows = 50
     check not fileExists(cfgPath)
 
     for (key, bad) in [("max_concurrent_commands", "65"), ("max_queue_size", "-1"),
-        ("max_queue_size", "oops")]:
+        ("max_queue_size", "oops"), ("timezone", "Missing/Zone")]:
       let rejected = app.request(HttpPost, "/config", session.cookie, session.token,
         fields = [(key, bad)])
       check rejected.response.code == Http400
@@ -341,7 +355,7 @@ history_rows = 50
         ("db_path", "/tmp/saved.db"), ("history_days", "14"),
         ("history_rows", "5000"), ("auth_file", ""),
         ("max_concurrent_commands", "3"), ("max_queue_size", "0"),
-        ("secret_key_file", "/private/key-file")
+        ("secret_key_file", "/private/key-file"), ("timezone", "Europe/Amsterdam")
       ])
     check saved.response.code == Http303
     check saved.response.headers["location"] == @["/config?saved=1"]
@@ -354,6 +368,7 @@ history_rows = 50
     check savedPage.response.body.contains("SAVED ON DISK")
     check savedPage.response.body.contains("Restart pending")
     check savedPage.response.body.contains("port = 8091")
+    check savedPage.response.body.contains("<option value=\"Europe/Amsterdam\" selected=\"\">")
 
     let reloaded = loadConfigFileOnly(cfgPath)
     check reloaded.port == Port(8091)
@@ -364,6 +379,8 @@ history_rows = 50
     check reloaded.maxConcurrentCommands == 3
     check reloaded.maxQueueSize == 0
     check reloaded.secretKeyFile == "/private/key-file"
+    check reloaded.timezoneName == "Europe/Amsterdam"
+    check activeAppConfig().timezoneName == ""
 
   test "viewer role can read /config without leaking auth path and cannot POST":
     let cfgPath = tempCfgPath("rbac")

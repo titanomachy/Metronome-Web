@@ -8,12 +8,36 @@
 
   const systemLoadCharts = new WeakMap();
   const loadColors = ['#00f5ff', '#00ff9d', '#ffcc00'];
-  const timeFormatter = new Intl.DateTimeFormat('en-GB', {
-    timeZone: 'UTC',
-    hour12: false,
-    hour: '2-digit',
-    minute: '2-digit',
+  const chartTimezone = document.documentElement.dataset.timezone || 'UTC';
+  const createChartTimeFormatter = (timeZone) => new Intl.DateTimeFormat('en-GB', {
+    timeZone, hourCycle: 'h23',
+    year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit',
   });
+  let chartTimeFormatter;
+  let chartTimezoneLabel = chartTimezone;
+  try {
+    chartTimeFormatter = createChartTimeFormatter(chartTimezone);
+  } catch (error) {
+    if (!(error instanceof RangeError)) throw error;
+    chartTimezoneLabel = 'UTC';
+    chartTimeFormatter = createChartTimeFormatter(chartTimezoneLabel);
+  }
+  const chartTimeParts = (value) => Object.fromEntries(
+    chartTimeFormatter.formatToParts(value).map(({ type, value }) => [type, value]),
+  );
+  const chartClock = (value) => {
+    const { hour, minute } = chartTimeParts(value);
+    return `${hour}:${minute} ${chartTimezoneLabel}`;
+  };
+  const chartDateAndTime = (value) => {
+    const { month, day, hour, minute } = chartTimeParts(value);
+    return `${month}-${day} ${hour}:${minute} ${chartTimezoneLabel}`;
+  };
+  const chartTimestamp = ({ value }) => {
+    const { year, month, day, hour, minute, second } = chartTimeParts(value);
+    return `${year}-${month}-${day} ${hour}:${minute}:${second} ${chartTimezoneLabel}`;
+  };
   const twelveHourTimezone = /^(?:US\/.+$|Pacific\/Honolulu$|America\/(?:New_York|Detroit|Indiana\/[^/]+|Kentucky\/[^/]+|Chicago|Menominee|North_Dakota\/[^/]+|Denver|Boise|Phoenix|Los_Angeles|Anchorage|Juneau|Sitka|Metlakatla|Yakutat|Nome|Adak)$)/;
 
   const automaticTimeMode = (timezone) => twelveHourTimezone.test(timezone) ? '12' : '24';
@@ -175,14 +199,12 @@
       min: Date.now() - (payload.windowHours || 6) * 60 * 60 * 1000,
       max: Date.now(), boundaryGap: false, splitNumber: 3,
       axisPointer: { label: {
-        formatter: ({ value }) => `${new Date(value).toISOString().slice(0, 19).replace('T', ' ')} UTC`,
+        formatter: chartTimestamp,
       } },
       axisLine: { lineStyle: { color: '#2e3637' } }, axisTick: { show: false },
       axisLabel: {
         color: '#8b9eb0', fontFamily: 'JetBrains Mono', fontSize: 9, hideOverlap: true,
-        formatter: (value) => payload.windowHours > 6
-          ? `${new Date(value).toISOString().slice(5, 16).replace('T', ' ')} UTC`
-          : `${timeFormatter.format(value)} UTC`,
+        formatter: payload.windowHours > 6 ? chartDateAndTime : chartClock,
       },
       splitLine: { show: false },
     },
@@ -349,10 +371,10 @@
         axisLabel: {
           ...axisLabelBase,
           hideOverlap: true,
-          formatter: (value) => `${new Date(value).toISOString().slice(5, 16).replace('T', ' ')} UTC`,
+          formatter: chartDateAndTime,
         },
         axisPointer: { label: {
-          formatter: ({ value }) => `${new Date(value).toISOString().slice(0, 19).replace('T', ' ')} UTC`,
+          formatter: chartTimestamp,
         } },
       })),
       yAxis: [

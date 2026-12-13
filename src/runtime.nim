@@ -13,7 +13,10 @@ export commands.MaxCapturedOutput
 export schedule.OneShotDateTimeFormat, schedule.DefaultOneShotTimezone,
   schedule.defaultOneShotInput, schedule.supportedOneShotTimezones,
   schedule.validateCronFields, schedule.scheduleBeater,
-  schedule.validateJobSchedule, schedule.validateJob
+  schedule.validateJobSchedule
+
+proc oneShotDefaultTimezone*(cfg: AppConfig): string =
+  if cfg.timezoneName.len > 0: cfg.timezoneName else: DefaultOneShotTimezone
 
 const
   MaxConcurrentCommands* = DefaultMaxConcurrentCommands
@@ -464,6 +467,9 @@ proc executeScheduledJob*(jobId: string): Future[void] {.async.} =
   var rng = initRand()
   await executeWithJitter(jobId, scheduledJitterMs(getJob(jobId), rng), esScheduled)
 
+proc validateJob*(job: Job) {.gcsafe.} =
+  validateJobSchedule(job, timezone = activeTimezone())
+
 proc buildBeater(job: Job): Beater =
   var owner: Beater
   let callback = proc(): Future[void] {.async, gcsafe.} =
@@ -473,7 +479,8 @@ proc buildBeater(job: Job): Beater =
     # A replaced one-shot must not stop a newly saved revision of the job.
     if job.kind == jkOneShot and beaters.getOrDefault(job.id) == owner:
       updateJobState(job.id, jsStopped)
-  result = scheduleBeater(job, callback)
+  let timezone = if job.isClusterManaged: none(Timezone) else: activeTimezone()
+  result = scheduleBeater(job, callback, timezone = timezone)
   owner = result
 
 proc handleRuntimeError(fut: Future[void]) {.gcsafe.} =

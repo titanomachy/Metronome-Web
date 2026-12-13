@@ -648,8 +648,8 @@
 
     updateRun(data) {
       this.run = data;
-      const status = document.querySelector('#workflow-run-status');
-      if (status) status.textContent = `${data.status} · Started ${data.startedAt} (UTC)`;
+      const status = document.querySelector('#workflow-run-status [data-workflow-status]');
+      if (status) status.textContent = data.status;
       for (const card of this.world.querySelectorAll('[data-node-id]')) {
         card.dataset.status = data.nodes.find(node => node.nodeId === card.dataset.nodeId)?.status || 'not_in_run';
         card.querySelector('span').textContent = card.dataset.status;

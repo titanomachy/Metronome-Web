@@ -10,6 +10,9 @@
 host = "127.0.0.1"
 port = 8080
 debug = false
+# Set an IANA name such as "Europe/Amsterdam" for display and local schedules.
+# An empty value keeps UTC display and the server's timezone for schedules.
+timezone = ""
 
 [database]
 path = "metronome.db"

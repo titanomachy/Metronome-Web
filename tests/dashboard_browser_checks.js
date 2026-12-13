@@ -281,8 +281,14 @@ document.addEventListener('DOMContentLoaded', async () => {
       const options = chart.getOption();
       check(options.useUTC === true, 'Run trends must use UTC');
       check(options.yAxis[0].splitLine.lineStyle.type === 'dashed', 'Run trends split lines must be subtle dashed');
+      const amsterdam = new URLSearchParams(location.search).get('timezone') === 'amsterdam';
       check(options.xAxis[0].axisLabel.formatter(Date.UTC(2030, 0, 2, 3, 4)) ===
-        '01-02 03:04 UTC', 'Run axis uses browser timezone');
+        (amsterdam ? '01-02 04:04 Europe/Amsterdam' : '01-02 03:04 UTC'),
+        'Run axis ignored the configured timezone');
+      if (amsterdam) {
+        check(options.xAxis[0].axisPointer.label.formatter({ value: Date.UTC(2030, 6, 14, 22, 4, 5) }) ===
+          '2030-07-15 00:04:05 Europe/Amsterdam', 'Run tooltip ignored daylight saving or the local date');
+      }
       check(options.series.find((series) => series.name === 'Failed').data[0][1] === 26,
         'Rollup outcome count missing');
       check(options.series.find((series) => series.name === 'Recent attempts').data.length === 27,

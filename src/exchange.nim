@@ -2,7 +2,7 @@
 ## uploaded Nim. JSON is lossless; DSL bundles include canonical JSON metadata
 ## because Metronome has no native workflow/resilience/environment declarations.
 import std/[json, strutils]
-import cluster_models, models, organization, playground, schedule, workflow_models, workflow_runtime
+import cluster_models, config, models, organization, playground, schedule, workflow_models, workflow_runtime
 
 type DefinitionBundle* = object
   jobs*: seq[ConfiguredJob]
@@ -76,7 +76,7 @@ proc validateDefinitionStructure*(definition: ConfiguredJob) =
   if job.kind == jkInterval and job.intervalSeconds notin 1..MaxIntervalSeconds:
     raise newException(ValueError, "Interval must be between 1 second and 365 days")
   validateOrganization(definition.organization)
-  validateJobSchedule(job)
+  validateJobSchedule(job, timezone = activeTimezone())
 
 proc validateLocalDefinitionPrerequisites*(definition: ConfiguredJob) =
   ## Validate runner-local prerequisites such as working-directory existence.

@@ -3,7 +3,7 @@
 ## predecessor, then require at least one matching edge. Skips never activate edges.
 import std/[asyncdispatch, monotimes, options, sequtils, sets, strutils, tables, times]
 import metronome
-import commands, database, models, notifications, runtime, workflow_models
+import commands, config, database, models, notifications, runtime, workflow_models
 
 const
   MaxWorkflowContextOutput* = 4096
@@ -333,7 +333,7 @@ proc registerWorkflow*(workflow: Workflow) {.gcsafe.} =
       if workflow.scheduleKind == wsOneShot and beaters.getOrDefault(workflow.id) == owner:
         updateWorkflowState(workflow.id, jsStopped)
     if workflow.scheduleKind != wsManual:
-      owner = scheduleBeater(workflowSchedule(workflow), callback)
+      owner = scheduleBeater(workflowSchedule(workflow), callback, timezone = activeTimezone())
       try:
         let candidate = owner.fireTime(none(DateTime), now())
         if candidate.isNone:

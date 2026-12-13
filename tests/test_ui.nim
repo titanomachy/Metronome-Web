@@ -2,7 +2,7 @@ import std/[options, os, sequtils, strtabs, strutils, tables, unittest, uri, xml
 import pkg/htmlparser
 import karax/vdom
 
-import ../src/[access, database, models, ui]
+import ../src/[access, config, database, models, ui]
 
 const TestDb = "/tmp/metronome-web-ui-test.db"
 
@@ -252,6 +252,25 @@ suite "Metronome dashboard UI":
     job.expression = "2030-07-14T23:15 Europe/Amsterdam"
     check jobPage(job).contains("21:15:00 UTC")
     check dashboardPage().contains("HOST METRICS · UTC")
+
+  test "Amsterdam display converts stored winter and summer instants and forecast dates":
+    let previous = activeAppConfig()
+    defer: setActiveConfig(previous)
+    var cfg = previous
+    cfg.timezoneName = "Europe/Amsterdam"
+    setActiveConfig(cfg)
+
+    addRun("tick", "success", "Run at a known UTC time", "2030-07-14T21:15:00", 1)
+    check parseHtml($activityRows(query = "tick")).innerText.contains("23:15:00 Europe/Amsterdam")
+    var job = getJob("tick")
+    job.updatedAt = "2030-01-13T23:15:00"
+    job.kind = jkOneShot
+    job.expression = "2030-01-13T23:15 UTC"
+    let detail = parseHtml(jobPage(job))
+    check detail.innerText.contains("Last Config Update: 2030-01-14 00:15:00 Europe/Amsterdam")
+    check detail.innerText.contains("Next run · Jan 14")
+    check detail.innerText.contains("00:15:00 Europe/Amsterdam")
+    check detail.attr("data-timezone") == "Europe/Amsterdam"
 
   test "only log entries poll and the terminal viewport and input stay outside the swap":
     for jobId in ["", "tick"]:

@@ -4,7 +4,8 @@
 ##   2. Environment variables (`PORT`, `HOST`, `METRONOME_DB`, etc.)
 ##   3. Configuration file (`metronome.cfg` if present, or `--config` / `METRONOME_CONFIG`)
 ##   4. Built-in defaults
-import std/[net, options, os, parsecfg, parseopt, streams, strutils, tables, uri]
+import std/[net, options, os, parsecfg, parseopt, streams, strutils, tables, times, uri]
+import metronome/timezones
 import cluster_models
 
 const
@@ -26,6 +27,7 @@ type
     host*: string
     port*: Port
     debug*: bool
+    timezoneName*: string
     dbPath*: string
     historyDays*: int
     historyRows*: int
@@ -56,6 +58,7 @@ type
     host: Option[string]
     port: Option[string]
     debug: Option[string]
+    timezoneName: Option[string]
     dbPath: Option[string]
     maxConcurrentCommands: Option[string]
     maxQueueSize: Option[string]
@@ -77,6 +80,18 @@ type
 var
   currentConfig {.threadvar.}: AppConfig
   hasCurrentConfig {.threadvar.}: bool
+  cachedTimezoneName {.threadvar.}: string
+  cachedTimezone {.threadvar.}: Timezone
+
+proc resolveTimezone(name: string): Timezone {.gcsafe.} =
+  # Metronome's embedded catalog is immutable after module initialization.
+  {.cast(gcsafe).}:
+    result = namedTimezone(name)
+
+proc parseTimezoneName(value: string): string =
+  result = value.strip()
+  if result.len > 0:
+    discard resolveTimezone(result)
 
 proc normalizedHost*(host: string): string =
   let trimmed = host.strip()
@@ -93,6 +108,7 @@ proc configsMatch*(a, b: AppConfig): bool =
   normalizedHost(a.host) == normalizedHost(b.host) and
     a.port == b.port and
     a.debug == b.debug and
+    a.timezoneName == b.timezoneName and
     a.dbPath == b.dbPath and
     a.historyDays == b.historyDays and
     a.historyRows == b.historyRows and
@@ -124,6 +140,7 @@ Options:
   -H, --host=<address>     Bind address (127.0.0.1 or localhost)
   -p, --port=<1..65535>    HTTP listen port (default: 8080)
       --db=<path>          SQLite database file path (default: metronome.db)
+      --timezone=<name>    IANA timezone for display and local schedules
       --auth-file=<path>   Path to .cfg account configuration file
       --max-concurrent-commands=<1..64> Execution slots (default: 8)
       --max-queue-size=<0..1024> Pending executions (default: 64)
@@ -136,7 +153,7 @@ Precedence:
 
 Environment variables:
   METRONOME_CONFIG         Path to .cfg configuration file (empty disables auto-load)
-  HOST, PORT, PROLOGUE_DEBUG, METRONOME_DB, METRONOME_HISTORY_DAYS,
+  HOST, PORT, PROLOGUE_DEBUG, METRONOME_DB, METRONOME_TIMEZONE, METRONOME_HISTORY_DAYS,
   METRONOME_HISTORY_ROWS, METRONOME_AUTH_FILE,
   METRONOME_MAX_CONCURRENT_COMMANDS, METRONOME_MAX_QUEUE_SIZE,
   METRONOME_SECRET_KEY_FILE, METRONOME_SECRET_KEY (64 hex characters)"""
@@ -226,6 +243,8 @@ proc parseCli(args: seq[string]): CliOverrides =
         result.port = some(takeRequiredValue("--port", tok.val))
       of "db":
         result.dbPath = some(takeRequiredValue("--db", tok.val))
+      of "timezone":
+        result.timezoneName = some(takeRequiredValue("--timezone", tok.val))
       of "max-concurrent-commands":
         result.maxConcurrentCommands = some(takeRequiredValue("--max-concurrent-commands", tok.val))
       of "max-queue-size":
@@ -320,6 +339,8 @@ proc applyConfigFile(cfg: var AppConfig; path: string) =
           cfg.port = parseStrictPort(value, path)
         of "debug":
           cfg.debug = parseStrictBool(value, "server.debug", path)
+        of "timezone":
+          cfg.timezoneName = parseTimezoneName(value)
         else:
           raise newException(ValueError,
             "Unknown key '" & rawKey & "' in [server] of " & path)
@@ -409,6 +430,8 @@ proc applyEnv(cfg: var AppConfig) =
     cfg.port = configuredPort(getEnv("PORT"))
   if existsEnv("PROLOGUE_DEBUG"):
     cfg.debug = getEnv("PROLOGUE_DEBUG") == "true"
+  if existsEnv("METRONOME_TIMEZONE"):
+    cfg.timezoneName = parseTimezoneName(getEnv("METRONOME_TIMEZONE"))
   if existsEnv("METRONOME_DB"):
     let db = getEnv("METRONOME_DB").strip()
     if db.len > 0:
@@ -470,6 +493,19 @@ proc envAppConfig*(): AppConfig =
 
 proc activeAppConfig*(): AppConfig =
   if hasCurrentConfig: currentConfig else: envAppConfig()
+
+proc activeTimezone*(): Option[Timezone] =
+  let name = activeAppConfig().timezoneName
+  if name.len == 0:
+    return none(Timezone)
+  if name != cachedTimezoneName:
+    cachedTimezone = resolveTimezone(name)
+    cachedTimezoneName = name
+  some(cachedTimezone)
+
+proc displayTimezoneName*(): string =
+  let name = activeAppConfig().timezoneName
+  if name.len > 0: name else: "UTC"
 
 proc loadConfigFileOnly*(path: string): AppConfig =
   ## Parse a .cfg file onto built-in defaults without applying env or CLI overrides.
@@ -541,6 +577,7 @@ proc validateClusterConfig*(cfg: AppConfig) =
     discard resolveClusterToken(cfg.clusterPublishToken, cfg.clusterPublishTokenFile)
 
 proc validateConfigValues*(cfg: AppConfig) =
+  discard parseTimezoneName(cfg.timezoneName)
   let host = cfg.host.strip()
   if host.toLowerAscii() notin ["127.0.0.1", "localhost"]:
     raise newException(ValueError,
@@ -577,6 +614,7 @@ proc renderConfigFile*(cfg: AppConfig): string =
     "host = " & escape(cfg.host.strip()),
     "port = " & $int(cfg.port),
     "debug = " & (if cfg.debug: "true" else: "false"),
+    "timezone = " & escape(cfg.timezoneName.strip()),
     "",
     "[database]",
     "path = " & escape(cfg.dbPath.strip()),
@@ -677,6 +715,8 @@ proc loadAppConfig*(args: seq[string] = @[];
     result.debug = parseStrictBool(cli.debug.get(), "--debug", "CLI")
   if cli.dbPath.isSome:
     result.dbPath = cli.dbPath.get().strip()
+  if cli.timezoneName.isSome:
+    result.timezoneName = parseTimezoneName(cli.timezoneName.get())
   if cli.authFile.isSome:
     result.authFile = cli.authFile.get().strip()
 
