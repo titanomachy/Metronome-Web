@@ -2,7 +2,7 @@
 
 [![Nim line coverage](https://titanomachy.github.io/Metronome-Web/coverage.svg)](https://github.com/titanomachy/Metronome-Web/actions/workflows/coverage.yml)
 
-![Metronome Web dashboard](./assets/screenshot-metronome-dashboard.png)
+![Metronome Web dashboard with host metrics, scheduler status, and recent job activity](./assets/screenshot-metronome-dashboard.png)
 
 A web scheduler dashboard for [Metronome](https://github.com/titanomachy/Metronome).
 
@@ -29,9 +29,11 @@ The application uses:
 
 ## Screenshots
 
-| Jobs Inventory | Job Detail & Execution Trends |
+These screenshots use demo jobs, workflows, and telemetry.
+
+| Jobs Inventory | Job Detail, Schedule Forecast & Execution Trends |
 | --- | --- |
-| ![Metronome Web jobs inventory](./assets/screenshot-metronome-jobs.png) | ![Metronome Web job detail and execution trends](./assets/screenshot-metronome-job-detail.png) |
+| ![Metronome Web jobs inventory with filters and job actions](./assets/screenshot-metronome-jobs.png) | ![Metronome Web job detail with predicted runs, execution trends, and run history](./assets/screenshot-metronome-job-detail.png) |
 
 | Job Editor & Live Nim DSL Preview | Workflow Canvas |
 | --- | --- |
@@ -39,7 +41,7 @@ The application uses:
 
 | Workflow Run Viewer | Runtime Logs & Terminal |
 | --- | --- |
-| ![Metronome Web workflow run viewer](./assets/screenshot-metronome-workflow-run.png) | ![Metronome Web runtime logs](./assets/screenshot-metronome-logs.png) |
+| ![Metronome Web workflow run viewer with captured node output](./assets/screenshot-metronome-workflow-run.png) | ![Metronome Web runtime logs and metronome-ctl output](./assets/screenshot-metronome-logs.png) |
 
 | Scheduler Playground | Server Configuration |
 | --- | --- |
@@ -712,11 +714,12 @@ nimble c --out:build/examples/workflow_canvas examples/workflow_canvas.nim
 [`examples/workflow_canvas.nim`](examples/workflow_canvas.nim) starts an in-memory
 workflow with a linked job, commands, a delay and a failure branch. Existing demo
 job schedules are paused. Without `--serve`, it prints a finite HTML snapshot.
-The screenshot above is the real browser rendering of this example, captured
-with Chromium at 1600 × 1100:
+The screenshot above shows the example after a successful run. Select
+**Trigger workflow** and wait for it to finish, then capture the canvas with
+Chromium at 1600 × 1280.
 
 ```bash
-chromium --headless --disable-gpu --hide-scrollbars --window-size=1600,1100 \
+chromium --headless --disable-gpu --hide-scrollbars --window-size=1600,1280 \
   --screenshot=assets/workflow-canvas.png --virtual-time-budget=2000 \
   http://127.0.0.1:8081/workflows/release-pipeline
 ```
