@@ -127,6 +127,15 @@ suite "Lifecycle hooks and blackout windows":
     check deliveries[0].status == "success"
     check not deliveries[0].detail.contains("private")
 
+  test "multiline command hooks accept browser form line endings":
+    resetHookDispatcher()
+    var channel = getNotificationChannel("alerts").get
+    channel.target = "export HOOK_FIXTURE=metronome\r\ntest \"$HOOK_FIXTURE\" = metronome"
+    saveNotificationChannel(channel)
+    testNotificationChannel("alerts")
+    waitFor drainNotifications()
+    check recentNotificationDeliveries()[0].status == "success"
+
   test "throwing dispatchers are isolated and record safe failure diagnostics":
     proc rejected(channel: NotificationChannel; payload: JsonNode): Future[HookResult] {.async, gcsafe.} =
       raise newException(IOError, "secret URL or command output")

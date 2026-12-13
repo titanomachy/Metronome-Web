@@ -180,7 +180,9 @@ proc sendCommand(channel: NotificationChannel; payload: JsonNode; task: HookTask
   let environment = newStringTable(modeCaseSensitive)
   for key, value in envPairs(): environment[key] = value
   environment["METRONOME_HOOK_PAYLOAD"] = $payload
-  let output = await spawnAndMonitorCommand(CommandSpec(command: channel.target,
+  # Browser form submissions store textarea line breaks as CRLF.
+  let command = channel.target.replace("\r\n", "\n")
+  let output = await spawnAndMonitorCommand(CommandSpec(command: command,
     timeoutMs: HookTimeoutMs, environment: environment), task.control)
   if output.cancelled: return HookResult(status: "cancelled", detail: "Delivery cancelled")
   if output.timedOut: return HookResult(status: "timeout", detail: "Command deadline exceeded")
