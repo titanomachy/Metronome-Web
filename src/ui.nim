@@ -21,7 +21,7 @@ proc setAttrs(node: VNode; attrs: openArray[(string, string)]): VNode =
   node
 
 proc icon(name: string; className = "material-symbols-outlined"): VNode =
-  buildHtml(span(class = className)):
+  buildHtml(span(class = className, `aria-hidden` = "true")):
     text name
 
 proc csrfField(csrf: string): VNode =
@@ -64,50 +64,62 @@ proc stateClass(state: JobState): string =
   of jsStopped: "status-pill status-stopped"
 
 proc navItem(label, iconName, href, active: string): VNode =
-  let activeClass = if active == label.toLowerAscii(): " nav-item-active" else: ""
+  let isActive = active == label.toLowerAscii()
+  let activeClass = if isActive: " nav-item-active" else: ""
   result = buildHtml(a(class = "nav-item" & activeClass, href = href)):
     icon(iconName)
     span:
       text label
+  if isActive:
+    result.setAttr("aria-current", "page")
 
 proc sidebar(active: string; role: Role): VNode =
-  result = buildHtml(aside(class = "sidebar", id = "sidebar")):
-    a(class = "brand", href = "/"):
-      tdiv(class = "brand-mark"):
-        span:
-          text "M"
-      tdiv:
-        h1:
-          text "Metronome"
-        p:
-          text "v" & VersionLabel
-    if role == admin:
-      a(class = "primary-button sidebar-cta", href = "/new"):
-        icon("add_task")
-        text "New Job"
-    nav(class = "sidebar-nav"):
-      navItem("Dashboard", "dashboard", "/", active)
-      navItem("Jobs", "work", "/jobs", active)
-      navItem("Workflows", "account_tree", "/workflows", active)
-      navItem("Logs", "terminal", "/logs", active)
-      if role == admin:
-        navItem("Playground", "code", "/playground", active)
-        navItem("Notifications", "notifications", "/notifications", active)
-        navItem("Secrets", "key", "/secrets", active)
-        navItem("Tokens", "vpn_key", "/tokens", active)
-        navItem("Audit", "history", "/audit", active)
-        navItem("Import / Export", "swap_horiz", "/import", active)
-        navItem("Maintenance", "event_busy", "/maintenance", active)
-    tdiv(class = "sidebar-meta"):
-      navItem("Configuration", "settings", "/config", active)
-      a(class = "nav-item", href = "https://titanomachy.github.io/Metronome/metronome.html"):
-        icon("menu_book")
-        span:
-          text "Documentation"
-      a(class = "nav-item", href = "https://github.com/titanomachy/Metronome/issues"):
-        icon("help_outline")
-        span:
-          text "Support"
+  let closeButton = buildHtml(button(class = "icon-button drawer-close", id = "drawer-close",
+      `type` = "button", `aria-label` = "Close navigation menu")):
+    icon("close")
+  closeButton.setAttr("autofocus", "")
+  result = buildHtml(aside(class = "sidebar", id = "sidebar",
+      popover = "manual", role = "dialog", `aria-label` = "Navigation menu")):
+    tdiv(class = "drawer-scroller"):
+      tdiv(class = "drawer-sheet"):
+        tdiv(class = "drawer-header"):
+          a(class = "brand", href = "/"):
+            tdiv(class = "brand-mark"):
+              span:
+                text "M"
+            tdiv:
+              h1:
+                text "Metronome"
+              p:
+                text "v" & VersionLabel
+          closeButton
+        if role == admin:
+          a(class = "primary-button sidebar-cta", href = "/new"):
+            icon("add_task")
+            text "New Job"
+        nav(class = "sidebar-nav", `aria-label` = "Primary"):
+          navItem("Dashboard", "dashboard", "/", active)
+          navItem("Jobs", "work", "/jobs", active)
+          navItem("Workflows", "account_tree", "/workflows", active)
+          navItem("Logs", "terminal", "/logs", active)
+          if role == admin:
+            navItem("Playground", "code", "/playground", active)
+            navItem("Notifications", "notifications", "/notifications", active)
+            navItem("Secrets", "key", "/secrets", active)
+            navItem("Tokens", "vpn_key", "/tokens", active)
+            navItem("Audit", "history", "/audit", active)
+            navItem("Import / Export", "swap_horiz", "/import", active)
+            navItem("Maintenance", "event_busy", "/maintenance", active)
+        tdiv(class = "sidebar-meta"):
+          navItem("Configuration", "settings", "/config", active)
+          a(class = "nav-item", href = "https://titanomachy.github.io/Metronome/metronome.html"):
+            icon("menu_book")
+            span:
+              text "Documentation"
+          a(class = "nav-item", href = "https://github.com/titanomachy/Metronome/issues"):
+            icon("help_outline")
+            span:
+              text "Support"
 
 proc serverIdentity*(): VNode =
   let hostname = try: getHostname() except OSError: ""
@@ -120,21 +132,23 @@ proc serverIdentity*(): VNode =
 
 proc topbar(title: string; showSearch = true; searchForm = "";
     searchValue = ""; user = ""; role = admin; csrf = ""): VNode =
-  result = buildHtml(header(class = "topbar")):
-    tdiv(class = "topbar-title"):
-      h2:
-        text title
+  let topbarClass = if showSearch and searchValue.len > 0: "topbar search-open" else: "topbar"
+  result = buildHtml(header(class = topbarClass)):
+    tdiv(class = "topbar-leading"):
+      button(class = "icon-button drawer-open", id = "drawer-open", `type` = "button",
+          `aria-label` = "Open navigation menu", `aria-expanded` = "false",
+          `aria-controls` = "sidebar"):
+        icon("menu")
+      tdiv(class = "topbar-title"):
+        h2:
+          text title
     tdiv(class = "topbar-actions"):
       if showSearch:
-        tdiv(class = "search-box"):
+        button(class = "icon-button mobile-search-toggle", id = "mobile-search-toggle",
+            `type` = "button", `aria-label` = "Toggle search",
+            `aria-expanded` = (if searchValue.len > 0: "true" else: "false"),
+            `aria-controls` = "topbar-search"):
           icon("search")
-          if searchForm.len > 0:
-            input(`type` = "search", name = "q", value = searchValue,
-              placeholder = "Search jobs or IDs...", form = searchForm)
-          else:
-            input(`type` = "search", name = "q", placeholder = "Search jobs or logs...",
-              `hx-get` = "/partials/activity", `hx-target` = "#activity-body",
-              `hx-trigger` = "input changed delay:250ms", `hx-swap` = "outerHTML")
       if user.len > 0:
         tdiv(class = "account-session"):
           span(class = "account-badge", title = user & " (" & $role & ")"):
@@ -146,12 +160,24 @@ proc topbar(title: string; showSearch = true; searchForm = "";
             csrfField(csrf)
             button(class = "ghost-button logout-button", `type` = "submit"):
               icon("logout")
-              span:
+              span(class = "logout-label"):
                 text "Sign out"
       if role == admin:
         a(class = "icon-button", href = "/notifications", `aria-label` = "Notifications"):
           icon("notifications")
       serverIdentity()
+    if showSearch:
+      tdiv(class = "search-box", id = "topbar-search"):
+        icon("search")
+        if searchForm.len > 0:
+          input(`type` = "search", name = "q", value = searchValue,
+            placeholder = "Search jobs or IDs...", `aria-label` = "Search jobs or IDs",
+            form = searchForm)
+        else:
+          input(`type` = "search", name = "q", placeholder = "Search jobs or logs...",
+            `aria-label` = "Search jobs or logs",
+            `hx-get` = "/partials/activity", `hx-target` = "#activity-body",
+            `hx-trigger` = "input changed delay:250ms", `hx-swap` = "outerHTML")
 
 proc telemetryUnavailable(): VNode =
   buildHtml(p(class = "telemetry-error", `data-telemetry-error` = "", hidden = "")):
@@ -194,7 +220,7 @@ proc pageHead(titleText: string; scripts: openArray[string]): VNode =
   discard appleIcon.setAttrs([("sizes", "180x180")])
   buildHtml(head):
     meta(charset = "utf-8")
-    meta(name = "viewport", content = "width=device-width, initial-scale=1")
+    meta(name = "viewport", content = "width=device-width, initial-scale=1, viewport-fit=cover")
     meta(name = "theme-color", content = "#00dce5")
     link(rel = "manifest", href = "/manifest.json")
     title:
@@ -387,8 +413,8 @@ proc activityTable(query = ""): VNode =
         a(class = "ghost-button", href = "/jobs"):
           text "VIEW ALL"
         refreshButton
-    tdiv(class = "table-scroll"):
-      table(class = "job-table"):
+    tdiv(class = "table-scroll", tabindex = "0", role = "region", `aria-label` = "Recent job activity"):
+      table(class = "job-table activity-table"):
         thead:
           tr:
             for label in ["JOB ID", "TYPE", "LAST RUN", "RESULT", "NEXT RUN"]:
@@ -601,10 +627,11 @@ proc logFilterForm(filter: LogFilter): VNode =
     label:
       text "Limit"
       input(`type` = "number", name = "limit", value = $filter.limit, min = "0", max = $MaxHistoryRows)
-    button(`type` = "submit", class = "small-primary"):
-      text "Apply filters"
-    a(href = "/logs", class = "ghost-button"):
-      text "Reset"
+    tdiv(class = "log-filter-actions"):
+      button(`type` = "submit", class = "small-primary"):
+        text "Apply filters"
+      a(href = "/logs", class = "ghost-button"):
+        text "Reset"
 
 proc logsPage*(csrf = ""; role = admin; terminalOutput = ""; user = "";
     filter = LogFilter()): string =
@@ -716,7 +743,7 @@ proc inventoryAction(jobId, action, iconName, title, tone, csrf,
       action = "/jobs/" & jobId & "/action?action=" & action &
         "&return=jobs&" & returnQuery)):
     csrfField(csrf)
-    button(class = "inventory-action " & tone, `type` = "submit", title = title):
+    button(class = "inventory-action " & tone, `type` = "submit", title = title, `aria-label` = title):
       icon(iconName)
 
 proc safeClusterSyncState(): ClusterSyncState =
@@ -830,7 +857,7 @@ proc inventoryActions(job: Job; csrf, returnQuery: string; role: Role): VNode =
       inventoryAction(job.id, "pause", "pause", "Pause", "action-paused", csrf, returnQuery)
     if role == admin:
       a(class = "inventory-action action-edit", href = "/jobs/" & job.id & "/edit",
-          title = "Edit"):
+          title = "Edit", `aria-label` = "Edit " & job.displayName):
         icon("edit_square")
     if role >= operator and state != jsStopped:
       inventoryAction(job.id, "trigger", "bolt", "Run now", "action-running", csrf, returnQuery)
@@ -901,7 +928,7 @@ proc jobsInventory*(query = ""; statusFilter = "all"; kindFilter = "all";
             button(class = "ghost-button", `type` = "submit"):
               text action.capitalizeAscii() & " tag"
     section(class = "inventory-panel"):
-      tdiv(class = "inventory-table-scroll"):
+      tdiv(class = "inventory-table-scroll", tabindex = "0", role = "region", `aria-label` = "Jobs inventory"):
         let showActions = role >= operator
         table(class = "inventory-table"):
           thead:
@@ -1246,8 +1273,8 @@ proc runHistory(jobId: string; requestedPage: int): VNode =
         text "Run History"
       span:
         text $history.total & " retained attempts"
-    tdiv(class = "table-scroll"):
-      table(class = "job-table"):
+    tdiv(class = "table-scroll", tabindex = "0", role = "region", `aria-label` = "Run history"):
+      table(class = "job-table run-history-table"):
         thead:
           tr:
             for label in ["STARTED (UTC)", "COMPLETED (UTC)", "STATUS", "ATTEMPT", "EXIT CODE", "DURATION", "OUTPUT"]:
@@ -2443,16 +2470,17 @@ proc notificationsPage*(csrf = ""; user = ""; error = "";
     section(class = "hook-grid"):
       channelForm(if submitted.isSome: submitted.get else: NotificationChannel(kind: ckWebhook), csrf)
       for channel in listNotificationChannels():
-        tdiv:
+        tdiv(class = "hook-card-group"):
           channelForm(channel, csrf)
-          hookPostButton("/notifications/" & channel.id & "/test", "Test Channel", csrf)
-          hookPostButton("/notifications/" & channel.id & "/delete", "Delete channel", csrf)
+          tdiv(class = "hook-button-row"):
+            hookPostButton("/notifications/" & channel.id & "/test", "Test Channel", csrf)
+            hookPostButton("/notifications/" & channel.id & "/delete", "Delete channel", csrf)
     section(class = "hook-card"):
       h2:
         text "Recent deliveries"
       p:
         text "Refresh to see completed tests and deliveries. History follows the configured retention limits."
-      tdiv(class = "hook-table-scroll"):
+      tdiv(class = "hook-table-scroll", tabindex = "0", role = "region", `aria-label` = "Recent notification deliveries"):
         table(class = "hook-table", id = "notification-deliveries"):
           thead:
             tr:
@@ -2506,9 +2534,10 @@ proc maintenancePage*(csrf = ""; user = ""; error = "";
     section(class = "hook-grid"):
       maintenanceForm(if submitted.isSome: submitted.get else: MaintenanceWindow(), csrf)
       for window in listMaintenanceWindows():
-        tdiv:
+        tdiv(class = "hook-card-group"):
           maintenanceForm(window, csrf)
-          hookPostButton("/maintenance/" & window.id & "/delete", "Delete window", csrf)
+          tdiv(class = "hook-button-row"):
+            hookPostButton("/maintenance/" & window.id & "/delete", "Delete window", csrf)
   document("Maintenance", "maintenance", body, false, csrf = csrf, user = user)
 
 proc secretsPage*(csrf = ""; user = ""; error = ""): string =
@@ -2712,15 +2741,17 @@ proc auditPage*(entries: seq[AuditEntry]; filter: AuditFilter; csrf = ""; user =
     p: text "Successful mutations and terminal commands, newest first. Times are UTC."
     if error.len > 0:
       p(class = "form-error", role = "alert"): text error
-    form(`method` = "get", action = "/audit", class = "hook-card"):
-      for field in [("actor", filter.actor), ("action", filter.action),
-          ("targetType", filter.targetType), ("targetId", filter.targetId), ("since", filter.since), ("limit", $filter.limit)]:
-        label(class = "field-label"):
-          span: text field[0]
-          input(name = field[0], value = field[1])
-      button(`type` = "submit", class = "primary-button"): text "Filter"
-    tdiv(class = "table-wrap"):
-      table(class = "jobs-table"):
+    form(`method` = "get", action = "/audit", class = "hook-card audit-filter-form"):
+      tdiv(class = "audit-filter-grid"):
+        for field in [("actor", filter.actor), ("action", filter.action),
+            ("targetType", filter.targetType), ("targetId", filter.targetId), ("since", filter.since), ("limit", $filter.limit)]:
+          label(class = "field-label"):
+            span: text field[0]
+            input(name = field[0], value = field[1])
+      tdiv(class = "hook-button-row"):
+        button(`type` = "submit", class = "primary-button"): text "Filter"
+    tdiv(class = "table-wrap", tabindex = "0", role = "region", `aria-label` = "Audit history"):
+      table(class = "jobs-table audit-table"):
         thead:
           tr:
             for title in ["UTC", "Actor", "Role", "Action", "Target", "Result"]:
@@ -2742,10 +2773,11 @@ proc transferPage*(csrf = ""; user = ""; source = ""; message = ""; format = "js
     p: text "Transfer job settings and workflow graphs. Import creates new IDs and validates the whole bundle before saving. Secrets and run history are excluded."
     section(class = "hook-card"):
       h2: text "Export"
-      for kind in ["all", "jobs", "workflows"]:
-        for format in ["json", "dsl"]:
-          a(class = "ghost-button", href = "/export?type=" & kind & "&format=" & format):
-            text kind & " · " & format.toUpperAscii()
+      tdiv(class = "hook-button-row"):
+        for kind in ["all", "jobs", "workflows"]:
+          for format in ["json", "dsl"]:
+            a(class = "ghost-button", href = "/export?type=" & kind & "&format=" & format):
+              text kind & " · " & format.toUpperAscii()
     if message.len > 0:
       p(role = "status"): text message
     form(`method` = "post", action = "/import", class = "hook-card"):
@@ -2762,6 +2794,7 @@ proc transferPage*(csrf = ""; user = ""; source = ""; message = ""; format = "js
       label(class = "field-label"):
         span: text "DEFINITIONS"
         textarea(name = "document", rows = "16", required = ""): text source
-      button(`type` = "submit", name = "mode", value = "validate", class = "ghost-button"): text "Validate dry run"
-      button(`type` = "submit", name = "mode", value = "import", class = "primary-button"): text "Import definitions"
+      tdiv(class = "hook-button-row"):
+        button(`type` = "submit", name = "mode", value = "validate", class = "ghost-button"): text "Validate dry run"
+        button(`type` = "submit", name = "mode", value = "import", class = "primary-button"): text "Import definitions"
   document("Import / Export", "transfer", body, false, csrf = csrf, user = user)

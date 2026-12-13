@@ -504,3 +504,25 @@ suite "Metronome dashboard UI":
       not it.attrs.hasKey("role") and not it.attrs.hasKey("aria-live"))
     check page.findAll("span").anyIt(it.attrs != nil and it.attrs.hasKey("data-copy-status") and
       it.attr("role") == "status" and not it.attrs.hasKey("aria-live"))
+
+  test "responsive navigation drawer, mobile search toggle, and accessible table regions are rendered":
+    let dashHtml = dashboardPage()
+    let dash = parseHtml(dashHtml)
+    check dashHtml.contains("viewport-fit=cover")
+    let sidebar = dash.findAll("aside").filterIt(it.attr("id") == "sidebar")
+    require sidebar.len == 1
+    check sidebar[0].attr("popover") == "manual"
+    check sidebar[0].attr("role") == "dialog"
+    check dash.findAll("button").anyIt(it.attr("id") == "drawer-open" and
+      it.attr("aria-controls") == "sidebar" and it.attr("aria-expanded") == "false")
+    check dash.findAll("button").anyIt(it.attr("id") == "drawer-close" and
+      it.attrs.hasKey("autofocus"))
+    check dash.findAll("a").anyIt(it.attr("aria-current") == "page" and it.attr("href") == "/")
+    check dash.findAll("button").anyIt(it.attr("id") == "mobile-search-toggle" and
+      it.attr("aria-controls") == "topbar-search")
+    check dash.findAll("div").anyIt(it.attr("class") == "table-scroll" and
+      it.attr("role") == "region" and it.attr("tabindex") == "0")
+    let inv = parseHtml(jobsPage())
+    check inv.findAll("div").anyIt(it.attr("class") == "inventory-table-scroll" and
+      it.attr("role") == "region" and it.attr("tabindex") == "0")
+    check inv.findAll("a").anyIt(it.attr("aria-current") == "page" and it.attr("href") == "/jobs")

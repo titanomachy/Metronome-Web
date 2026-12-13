@@ -292,7 +292,8 @@
     } else window.addEventListener('resize', resize);
   };
 
-  const runTrendsOptions = (payload) => {
+  const runTrendsOptions = (payload, containerWidth = 800) => {
+    const compact = containerWidth > 0 && containerWidth < 520;
     const rollups = payload.rollups || [];
     const points = (field) => rollups.map((row) => [Date.parse(row.time), row[field]]);
     const outcomes = [
@@ -306,26 +307,41 @@
       useUTC: true,
       backgroundColor: 'transparent',
       textStyle: { color: '#8b9eb0' },
-      legend: { textStyle: { color: '#dce4e4' } },
+      legend: {
+        type: compact ? 'scroll' : 'plain',
+        top: 4,
+        left: compact ? 8 : 'center',
+        right: compact ? 8 : undefined,
+        pageIconColor: '#00f5ff',
+        pageTextStyle: { color: '#8b9eb0' },
+        textStyle: { color: '#dce4e4', fontSize: compact ? 10 : 12 },
+      },
       tooltip: {
         trigger: 'axis',
+        confine: true,
         axisPointer: { type: 'line' },
         valueFormatter: (value) => Number(value).toLocaleString('en-GB', { maximumFractionDigits: 1 }),
       },
       grid: [
-        { left: 70, right: 25, top: 65, height: '32%' },
-        { left: 70, right: 25, top: '62%', height: '25%' },
+        { left: compact ? 48 : 70, right: compact ? 14 : 25, top: compact ? 52 : 65, height: '30%' },
+        { left: compact ? 48 : 70, right: compact ? 14 : 25, top: compact ? '60%' : '62%', height: '25%' },
       ],
       xAxis: [0, 1].map((gridIndex) => ({
         type: 'time', gridIndex,
-        axisLabel: { formatter: (value) => `${new Date(value).toISOString().slice(5, 16).replace('T', ' ')} UTC` },
+        axisLabel: {
+          hideOverlap: true,
+          fontSize: compact ? 9 : 11,
+          formatter: (value) => `${new Date(value).toISOString().slice(5, 16).replace('T', ' ')} UTC`,
+        },
         axisPointer: { label: {
           formatter: ({ value }) => `${new Date(value).toISOString().slice(0, 19).replace('T', ' ')} UTC`,
         } },
       })),
       yAxis: [
-        { type: 'value', name: 'Duration (ms)', min: 0 },
-        { type: 'value', name: 'Attempts / hour', minInterval: 1, gridIndex: 1, min: 0 },
+        { type: 'value', name: compact ? 'ms' : 'Duration (ms)', min: 0,
+          axisLabel: { fontSize: compact ? 9 : 11 } },
+        { type: 'value', name: compact ? 'Runs/h' : 'Attempts / hour', minInterval: 1, gridIndex: 1, min: 0,
+          axisLabel: { fontSize: compact ? 9 : 11 } },
       ],
       series: [
         { name: 'Hourly average', type: 'line', showSymbol: true, itemStyle: { color: '#00dce5' },
@@ -348,7 +364,16 @@
     }
     element.dataset.chartReady = 'true';
     const chart = window.echarts.init(element, null, { renderer: 'canvas' });
-    const observer = new ResizeObserver(() => chart.resize());
+    let lastPayload = null;
+    let lastCompact = element.clientWidth > 0 && element.clientWidth < 520;
+    const observer = new ResizeObserver(() => {
+      chart.resize();
+      const nowCompact = element.clientWidth > 0 && element.clientWidth < 520;
+      if (lastPayload && nowCompact !== lastCompact) {
+        lastCompact = nowCompact;
+        chart.setOption(runTrendsOptions(lastPayload, element.clientWidth), true);
+      }
+    });
     observer.observe(element);
     try {
       const response = await fetch(element.dataset.trendsUrl, {
@@ -356,7 +381,8 @@
       });
       if (!response.ok) throw new Error(`Execution trends request failed (${response.status})`);
       const payload = await response.json();
-      chart.setOption(runTrendsOptions(payload), true);
+      lastPayload = payload;
+      chart.setOption(runTrendsOptions(payload, element.clientWidth), true);
       status.textContent = payload.rollups.length
         ? 'Hourly completion counts and durations · latest 100 retained attempts'
         : 'No executions in the last 90 days';
@@ -497,6 +523,167 @@
     if (element && chart) refreshSystemLoadChart(element, chart);
   }, 60_000);
 
+  const initializeNavigationDrawer = () => {
+    const drawer = document.getElementById('sidebar');
+    const openBtn = document.getElementById('drawer-open');
+    const closeBtn = document.getElementById('drawer-close');
+    const main = document.querySelector('main.app-main');
+    if (!drawer || !openBtn || !closeBtn || !main || drawer.dataset.drawerReady) return;
+    const scroller = drawer.querySelector('.drawer-scroller');
+    const sheet = drawer.querySelector('.drawer-sheet');
+    if (!scroller || !sheet) return;
+    drawer.dataset.drawerReady = 'true';
+
+    const desktopMedia = window.matchMedia('(min-width: 1024px)');
+    const supportsPopover = typeof drawer.showPopover === 'function';
+    const supportsScrollTimeline = window.CSS?.supports?.('animation-timeline: scroll()');
+    const supportsScrollInitial = window.CSS?.supports?.('scroll-initial-target', 'nearest');
+    let isOpen = false;
+    let isOpening = false;
+
+    const showLayer = () => {
+      if (supportsPopover) {
+        try { drawer.showPopover(); } catch {}
+      } else {
+        drawer.classList.add('drawer-fallback-open');
+      }
+    };
+
+    const hideLayer = () => {
+      if (supportsPopover) {
+        try { drawer.hidePopover(); } catch {}
+      } else {
+        drawer.classList.remove('drawer-fallback-open');
+      }
+    };
+
+    const onDrawerOpened = () => {
+      isOpening = false;
+      openBtn.setAttribute('aria-expanded', 'true');
+    };
+
+    const onDrawerClosed = (restoreFocus = true) => {
+      if (!isOpen) return;
+      isOpen = false;
+      isOpening = false;
+      hideLayer();
+      main.inert = false;
+      drawer.removeAttribute('aria-modal');
+      drawer.style.setProperty('--drawer-backdrop', '0');
+      openBtn.setAttribute('aria-expanded', 'false');
+      if (restoreFocus && !desktopMedia.matches) openBtn.focus();
+    };
+
+    const openDrawer = async () => {
+      if (desktopMedia.matches || isOpen) return;
+      isOpen = true;
+      isOpening = true;
+      showLayer();
+      main.inert = true;
+      drawer.setAttribute('aria-modal', 'true');
+      openBtn.setAttribute('aria-expanded', 'true');
+      if (!supportsScrollInitial) {
+        scroller.scrollTo({ left: scroller.offsetWidth, behavior: 'instant' });
+        await new Promise((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        if (!isOpen) return;
+      }
+      if (!supportsScrollTimeline) {
+        drawer.style.setProperty('--drawer-backdrop', '1');
+      }
+      scroller.scrollTo({ left: 0, behavior: 'auto' });
+      if (!supportsPopover) closeBtn.focus({ preventScroll: true });
+    };
+
+    const closeDrawer = () => {
+      if (!isOpen) return;
+      isOpening = false;
+      if (scroller.offsetWidth === 0 || window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+        onDrawerClosed(true);
+        return;
+      }
+      scroller.scrollTo({ left: scroller.offsetWidth, behavior: 'auto' });
+    };
+
+    if (!supportsScrollTimeline) {
+      scroller.addEventListener('scroll', () => {
+        if (!isOpen || !sheet.offsetWidth) return;
+        const ratio = Math.max(0, Math.min(1, 1 - scroller.scrollLeft / sheet.offsetWidth));
+        drawer.style.setProperty('--drawer-backdrop', String(ratio));
+      }, { passive: true });
+    }
+
+    const visibleThreshold = Math.min(0.05, 1 / Math.max(window.innerWidth, 320));
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (desktopMedia.matches || !isOpen) return;
+        const entry = entries.at(-1);
+        if (!entry) return;
+        if (entry.intersectionRatio === 1) {
+          onDrawerOpened();
+        } else if (!isOpening && entry.intersectionRatio < visibleThreshold) {
+          onDrawerClosed(true);
+        }
+      },
+      { root: drawer, threshold: [visibleThreshold, 1] },
+    );
+    observer.observe(sheet);
+
+    const syncMode = () => {
+      if (desktopMedia.matches) {
+        if (isOpen) onDrawerClosed(false);
+        drawer.removeAttribute('popover');
+        drawer.removeAttribute('role');
+        drawer.removeAttribute('aria-modal');
+        main.inert = false;
+        openBtn.setAttribute('aria-expanded', 'false');
+      } else {
+        if (supportsPopover && !drawer.hasAttribute('popover')) {
+          drawer.setAttribute('popover', 'manual');
+        }
+        drawer.setAttribute('role', 'dialog');
+      }
+    };
+
+    syncMode();
+    desktopMedia.addEventListener('change', syncMode);
+
+    openBtn.addEventListener('click', openDrawer);
+    closeBtn.addEventListener('click', closeDrawer);
+    drawer.addEventListener('click', (event) => {
+      if (desktopMedia.matches || !isOpen) return;
+      if (!sheet.contains(event.target)) closeDrawer();
+    });
+    document.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape' && isOpen && !desktopMedia.matches) {
+        event.preventDefault();
+        closeDrawer();
+      }
+    });
+  };
+
+  const initializeMobileSearch = () => {
+    const toggle = document.getElementById('mobile-search-toggle');
+    const searchBox = document.getElementById('topbar-search');
+    const topbar = toggle?.closest('.topbar');
+    if (!toggle || !searchBox || !topbar || toggle.dataset.searchReady) return;
+    toggle.dataset.searchReady = 'true';
+    toggle.addEventListener('click', () => {
+      const opening = !topbar.classList.contains('search-open');
+      topbar.classList.toggle('search-open', opening);
+      toggle.setAttribute('aria-expanded', String(opening));
+      if (opening) {
+        searchBox.querySelector('input')?.focus();
+      }
+    });
+  };
+
+  const initializeUi = () => {
+    initializeNavigationDrawer();
+    initializeMobileSearch();
+    refreshFormUi();
+  };
+
   // Capture before the event reaches HTMX's form listeners: HTMX serializes
   // immediately on change, including which controls are enabled and run_at.
   document.addEventListener('input', refreshFormUi, true);
@@ -522,5 +709,5 @@
     if (error) error.hidden = false;
     target.querySelectorAll('[data-telemetry-value]').forEach((value) => { value.hidden = true; });
   });
-  document.addEventListener('DOMContentLoaded', refreshFormUi);
+  document.addEventListener('DOMContentLoaded', initializeUi);
 })();
