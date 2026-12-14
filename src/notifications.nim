@@ -84,8 +84,8 @@ proc validateNotificationChannel*(channel: NotificationChannel) =
     if channel.target.len notin 1..4096 or '\0' in channel.target:
       raise newException(ValueError, "Command hook requires a command of at most 4096 characters")
   of ckEmail:
-    if not validMailAddress(channel.target):
-      raise newException(ValueError, "Email channel requires a single recipient address")
+    discard parseMailRecipients(channel.target)
+    validateEmailRelay(channel.smtp)
 
 proc maintenancePolicy*(jobId: string; asOf = ""): MaintenancePolicy =
   ## Windows are UTC, inclusive at start and exclusive at end; matching policies OR.
@@ -196,7 +196,7 @@ proc sendCommand(channel: NotificationChannel; payload: JsonNode; task: HookTask
 
 proc sendEmail(channel: NotificationChannel; payload: JsonNode; task: HookTask): Future[HookResult] {.async.} =
   let spec = try:
-    emailCommand(channel.target, payload, HookTimeoutMs)
+    emailCommand(channel, payload, HookTimeoutMs)
   except ValueError as exc:
     return HookResult(status: "failed", detail: exc.msg)
   let output = await spawnAndMonitorCommand(spec, task.control)

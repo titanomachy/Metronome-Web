@@ -120,11 +120,16 @@ type
     heRecovered = "recovered"
     heTest = "test"
 
+  SmtpRelay* = object
+    host*, port*, sender*, username*, passwordSecret*: string
+    tls*: string = "starttls"
+
   NotificationChannel* = object
     id*, name*, target*: string
     kind*: ChannelKind
     enabled*: bool = true
     createdAt*, updatedAt*: string
+    smtp*: SmtpRelay = SmtpRelay()
 
   JobNotification* = object
     channelId*: string

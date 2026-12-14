@@ -28,7 +28,8 @@ suite "Metronome dashboard persistence":
     closeDatabase()
     let db = openDatabase(TestDb)
     db.exec("DROP TABLE job_failure_streaks")
-    db.exec("DELETE FROM schema_migrations WHERE version = 10")
+    db.exec("DROP TABLE notification_email_relays")
+    db.exec("DELETE FROM schema_migrations WHERE version >= 10")
     db.close()
 
     initDatabase()
@@ -37,6 +38,22 @@ suite "Metronome dashboard persistence":
     check recordJobOutcome("tick", heFailed, eventTime) == ("", 0'i64)
     check recordJobOutcome("tick", heSuccess, eventTime) == ("", 0'i64)
     check recordJobOutcome("tick", heTimeout, eventTime) == (eventTime, 1'i64)
+
+  test "v10 email channels keep their recipients and attachments through SMTP migration":
+    saveNotificationChannel(NotificationChannel(id: "legacy-email", name: "Legacy email",
+      kind: ckEmail, target: "legacy@example.test"))
+    replaceJobNotifications("tick", @[JobNotification(channelId: "legacy-email")])
+    closeDatabase()
+    let db = openDatabase(TestDb)
+    db.exec("DROP TABLE notification_email_relays")
+    db.exec("DELETE FROM schema_migrations WHERE version = 11")
+    db.close()
+
+    initDatabase()
+    let channel = getNotificationChannel("legacy-email").get
+    check channel.target == "legacy@example.test"
+    check channel.smtp == SmtpRelay()
+    check jobNotifications("tick")[0].channelId == channel.id
 
   test "v6 host extension rolls back and backfills legacy samples exactly once":
     let db = openDatabase(TestDb)

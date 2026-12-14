@@ -1302,6 +1302,14 @@ proc saveChannel(ctx: Context) {.async, gcsafe.} =
     enabled: ctx.getFormParams("enabled") == "true")
   try:
     channel.kind = parseEnum[ChannelKind](ctx.getFormParams("kind"))
+    if channel.kind == ckEmail:
+      channel.smtp = SmtpRelay(
+        host: ctx.getFormParams("smtp_host").strip(),
+        port: ctx.getFormParams("smtp_port").strip(),
+        tls: ctx.getFormParams("smtp_tls", "starttls").strip().toLowerAscii(),
+        sender: ctx.getFormParams("smtp_from").strip(),
+        username: ctx.getFormParams("smtp_username"),
+        passwordSecret: ctx.getFormParams("smtp_password_secret").strip())
     validateNotificationChannel(channel)
     saveNotificationChannel(channel)
     cancelChannelHooks(channel.id)

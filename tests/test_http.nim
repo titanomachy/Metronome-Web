@@ -540,25 +540,60 @@ suite "Production HTTP routes and handlers":
     check window.response.body.contains("value=\"invalid\"")
     check listMaintenanceWindows().len == 0
 
-  test "email is a built-in channel type and requires one recipient address":
+  test "email channels save recipient lists and independent SMTP settings":
     let page = app.request(HttpGet, "/notifications", session.cookie)
-    check page.response.body.contains("value=\"email\"")
+    check page.response.body.contains("data-channel-fields=\"email\"")
     let fields = @[("id", "email-alert"), ("name", "Email alerts"), ("kind", "email"),
       ("enabled", "true")]
-    for target in ["no-address", "ops@example.test,other@example.test",
+    for target in ["no-address", "ops@example.test,",
         "ops@example.test\r\nBcc: other@example.test", "ops@example.test>"]:
       let response = app.request(HttpPost, "/notifications", session.cookie, session.token,
         fields = fields & @[("target", target)])
       check response.response.code == Http400
-      check response.response.body.contains("Email channel requires a single recipient address")
+      check response.response.body.contains("Enter 1 to 16 recipient email addresses")
+    check getNotificationChannel("email-alert").isNone
+
+    let previousKey = getEnv("METRONOME_SECRET_KEY")
+    let hadKey = existsEnv("METRONOME_SECRET_KEY")
+    putEnv("METRONOME_SECRET_KEY", repeat("ab", 32))
+    defer:
+      if hadKey: putEnv("METRONOME_SECRET_KEY", previousKey)
+      else: delEnv("METRONOME_SECRET_KEY")
+    const Password = "example-test-relay-password"
+    saveEncryptedSecret(encryptSecret("email-relay-password", Password))
+    let recipients = "ops+alerts@example.test, support@example.test"
+    let relay = fields & @[("target", recipients),
+      ("smtp_host", "mail.example.test"), ("smtp_tls", "implicit"),
+      ("smtp_from", "scheduler@example.test"), ("smtp_username", "scheduler")]
+    let rejected = app.request(HttpPost, "/notifications", session.cookie, session.token,
+      fields = relay & @[("smtp_password_secret", "missing")])
+    check rejected.response.code == Http400
+    check rejected.response.body.contains("scheduler@example.test")
     check getNotificationChannel("email-alert").isNone
     let response = app.request(HttpPost, "/notifications", session.cookie, session.token,
-      fields = fields & @[("target", "ops+alerts@example.test")])
+      fields = relay & @[("smtp_password_secret", "email-relay-password")])
     check response.response.code == Http303
     let channel = getNotificationChannel("email-alert")
     require channel.isSome
     check channel.get.kind == ckEmail
-    check channel.get.target == "ops+alerts@example.test"
+    check channel.get.target == recipients
+    check channel.get.smtp == SmtpRelay(host: "mail.example.test", tls: "implicit",
+      sender: "scheduler@example.test", username: "scheduler", passwordSecret: "email-relay-password")
+    let saved = app.request(HttpGet, "/notifications", session.cookie).response.body
+    check saved.contains("value=\"email-relay-password\" selected=\"\"")
+    check not saved.contains(Password)
+    check app.request(HttpPost, "/notifications", session.cookie, session.token,
+      fields = [("id", "other-email"), ("name", "Other email"), ("kind", "email"),
+        ("target", "other@example.test")]).response.code == Http303
+    check getNotificationChannel("other-email").get.smtp == SmtpRelay()
+    check app.request(HttpPost, "/secrets/email-relay-password/delete", session.cookie,
+      session.token).response.code == Http409
+    check app.request(HttpPost, "/notifications", session.cookie, session.token,
+      fields = [("id", "email-alert"), ("name", "Command alerts"), ("kind", "command"),
+        ("target", "true")]).response.code == Http303
+    check getNotificationChannel("email-alert").get.smtp == SmtpRelay()
+    check app.request(HttpPost, "/secrets/email-relay-password/delete", session.cookie,
+      session.token).response.code == Http303
 
   test "history pagination, retained output and tool-agnostic trend JSON":
     for index in 1..26:

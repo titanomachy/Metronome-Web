@@ -343,8 +343,14 @@ keep notification work bounded; overflow records a failed delivery.
 Delivery failures do not change job results, and hooks are never retried.
 In-flight delivery work is in memory; restart does not replay pending edges.
 
-Email channels send plain-text lifecycle summaries to one recipient address per
-channel. Configure the SMTP relay in the Metronome Web service environment:
+In **Notifications** (`/notifications`), select **email** as the channel kind
+and enter up to 16 comma-separated recipient addresses. Each channel sends a
+plain-text lifecycle summary and can use its own SMTP host, TLS mode, sender
+address and optional port. For SMTP authentication, create the password in
+**Secrets**, then enter the SMTP username and select that secret on the channel.
+Use **Test Channel** after saving and check the result in **Recent deliveries**.
+
+Channels with default relay fields use the Metronome Web service environment.
 
 | Variable | Value |
 | --- | --- |
@@ -355,9 +361,7 @@ channel. Configure the SMTP relay in the Metronome Web service environment:
 | `METRONOME_SMTP_USERNAME`, `METRONOME_SMTP_PASSWORD` | Set both if the relay requires SMTP authentication |
 
 Email delivery requires curl with SMTP and TLS support. It verifies the relay
-certificate and requires TLS before authentication or sending mail. After
-setting the service environment, restart Metronome Web, add an `email` channel
-at `/notifications`, and use **Test Channel** to verify relay acceptance.
+certificate and requires TLS before authentication or sending mail.
 
 Local command hooks run as the server's OS account and receive the same JSON
 in `METRONOME_HOOK_PAYLOAD`, without shell interpolation. For example:

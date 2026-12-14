@@ -470,6 +470,13 @@
   let lastCopyAnnouncement = '';
 
   const refreshFormUi = () => {
+    for (const kind of document.querySelectorAll('select[data-channel-kind]')) {
+      for (const fields of kind.form.querySelectorAll('[data-channel-fields]')) {
+        const inactive = fields.dataset.channelFields !== kind.value;
+        fields.hidden = inactive;
+        fields.disabled = inactive;
+      }
+    }
     const form = document.querySelector('#job-form');
     if (form) {
       const selected = form.querySelector('input[name="scheduler_type"]:checked')?.value || 'cron';

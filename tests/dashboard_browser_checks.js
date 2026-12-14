@@ -126,11 +126,31 @@ document.addEventListener('DOMContentLoaded', async () => {
         const form = forms.find((item) => item.querySelector('input[name="id"][type="text"]'));
         form.elements.id.value = 'browser-created';
         form.elements.name.value = 'Browser channel';
-        form.elements.target.value = 'https://example.com/hook';
+        const webhook = form.querySelector('[data-channel-fields="webhook"]');
+        const email = form.querySelector('[data-channel-fields="email"]');
+        const command = form.querySelector('[data-channel-fields="command"]');
+        webhook.querySelector('[name="target"]').value = 'https://example.com/hook';
         form.elements.enabled.checked = false;
         check(form.checkValidity(), 'Valid channel form fails native validation');
         const data = new FormData(form);
         check(data.get('id') === 'browser-created' && !data.has('enabled'), 'Channel serialization changed');
+        check(email.hidden && email.disabled && !data.has('smtp_host'), 'SMTP fields are active for webhooks');
+        form.elements.kind.value = 'email';
+        form.elements.kind.dispatchEvent(new Event('change', { bubbles: true }));
+        check(!email.hidden && !email.disabled && webhook.hidden && command.hidden, 'Email form did not open');
+        email.querySelector('[name="target"]').value = 'ops@example.test, alerts@example.test';
+        form.elements.smtp_host.value = 'mail.example.test';
+        check(form.checkValidity(), 'Multiple email recipients fail native validation');
+        const emailData = new FormData(form);
+        check(emailData.getAll('target').length === 1 && emailData.get('target').includes('alerts@example.test'),
+          'Email form submitted another channel type target');
+        check(emailData.get('smtp_host') === 'mail.example.test', 'Email form did not submit the relay');
+        form.elements.kind.value = 'command';
+        form.elements.kind.dispatchEvent(new Event('change', { bubbles: true }));
+        command.querySelector('[name="target"]').value = 'true';
+        const commandData = new FormData(form);
+        check(form.checkValidity() && email.hidden && commandData.get('target') === 'true' &&
+          !commandData.has('smtp_host'), 'Switching to command retained active email fields');
         check(forms.some((item) => item.action.endsWith('/notifications/browser-alerts/test')), 'Missing Test Channel form');
         check(document.getElementById('notification-deliveries'), 'Delivery history missing');
       } else if (location.pathname === '/maintenance') {

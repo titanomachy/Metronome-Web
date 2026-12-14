@@ -1,7 +1,7 @@
 ## Offline lifecycle, persistence and delivery-boundary regressions.
 import std/[asyncdispatch, asyncnet, base64, json, net, options, os, osproc, sequtils, strformat,
   strutils, tempfiles, times, unittest]
-import ../src/[config, database, models, notifications]
+import ../src/[config, database, models, notifications, secrets]
 
 var dispatched: seq[JsonNode]
 proc mockDispatch(channel: NotificationChannel; payload: JsonNode): Future[HookResult] {.async, gcsafe.} =
@@ -312,7 +312,8 @@ printf '127.0.0.1 STREAM %s\n' "$2"
     let settings = [("METRONOME_SMTP_HOST", "127.0.0.1"),
       ("METRONOME_SMTP_PORT", $server.getLocalAddr()[1]), ("METRONOME_SMTP_TLS", "starttls"),
       ("METRONOME_SMTP_FROM", "metronome@example.test"), ("METRONOME_SMTP_USERNAME", "relay-user"),
-      ("METRONOME_SMTP_PASSWORD", Password), ("CURL_CA_BUNDLE", cert)]
+      ("METRONOME_SMTP_PASSWORD", Password), ("CURL_CA_BUNDLE", cert),
+      ("METRONOME_SECRET_KEY", repeat("ab", 32))]
     let previous = settings.mapIt((it[0], existsEnv(it[0]), getEnv(it[0])))
     defer:
       for (name, existed, value) in previous:
@@ -323,8 +324,7 @@ printf '127.0.0.1 STREAM %s\n' "$2"
     saveNotificationChannel(NotificationChannel(id: "alerts", name: "Email alerts",
       kind: ckEmail, target: "ops+alerts@example.test"))
     renameJob("tick", "heartbeat-check")
-    proc exchangeMail(mode: string): Future[void] {.async.} =
-      putEnv("METRONOME_SMTP_TLS", mode)
+    proc exchangeMail(mode: string; custom = false): Future[void] {.async.} =
       let accepted = server.accept()
       if mode == "starttls":
         emitJobEvent("tick", heFailed)
@@ -351,12 +351,17 @@ printf '127.0.0.1 STREAM %s\n' "$2"
         await client.send("334 \r\n")
         token = await client.recvLine()
       check auth.startsWith("AUTH PLAIN")
-      check token == encode("\0relay-user\0" & Password)
+      let username = if custom: "custom-user" else: "relay-user"
+      check token == encode("\0" & username & "\0" & Password)
       await client.send("235 Authenticated\r\n")
-      check (await client.recvLine()).startsWith("MAIL FROM:<metronome@example.test>")
+      let sender = if custom: "custom@example.test" else: "metronome@example.test"
+      check (await client.recvLine()).startsWith("MAIL FROM:<" & sender & ">")
       await client.send("250 Sender OK\r\n")
       check (await client.recvLine()) == "RCPT TO:<ops+alerts@example.test>"
       await client.send("250 Recipient OK\r\n")
+      if custom:
+        check (await client.recvLine()) == "RCPT TO:<support@example.test>"
+        await client.send("250 Recipient OK\r\n")
       check (await client.recvLine()) == "DATA"
       await client.send("354 End with a dot\r\n")
       var message: seq[string]
@@ -365,7 +370,11 @@ printf '127.0.0.1 STREAM %s\n' "$2"
         if line == ".": break
         if line.len == 0: raise newException(IOError, "SMTP client closed before completing the message")
         message.add(line)
-      check "To: ops+alerts@example.test" in message
+      if custom:
+        check "To: ops+alerts@example.test," in message
+        check " support@example.test" in message
+      else:
+        check "To: ops+alerts@example.test" in message
       if mode == "starttls":
         check "Subject: [Metronome] Job failed - heartbeat-check" in message
         check "Failed executions: 2" in message
@@ -375,6 +384,7 @@ printf '127.0.0.1 STREAM %s\n' "$2"
       if (await client.recvLine()) == "QUIT": await client.send("221 Bye\r\n")
       await drainNotifications()
     waitFor exchangeMail("starttls")
+    putEnv("METRONOME_SMTP_TLS", "implicit")
     waitFor exchangeMail("implicit")
     let deliveries = recentNotificationDeliveries()
     check deliveries.mapIt(it.eventKind) == @["test", "failed"]
@@ -397,6 +407,19 @@ printf '127.0.0.1 STREAM %s\n' "$2"
     check rejected.status == "failed"
     check rejected.detail == "SMTP delivery failed (curl exit 60)"
 
+    let original = getNotificationChannel("alerts").get
+    var custom = original
+    custom.target.add(", support@example.test, support@example.test")
+    custom.smtp = SmtpRelay(host: "127.0.0.1", port: $server.getLocalAddr()[1],
+      tls: "implicit", sender: "custom@example.test", username: "custom-user",
+      passwordSecret: "channel-password")
+    saveEncryptedSecret(encryptSecret("channel-password", Password))
+    saveNotificationChannel(custom)
+    putEnv("METRONOME_SMTP_PASSWORD", "unrelated-environment-password")
+    waitFor exchangeMail("implicit", custom = true)
+    check recentNotificationDeliveries()[0].status == "success"
+
+    saveNotificationChannel(original)
     delEnv("METRONOME_SMTP_HOST")
     testNotificationChannel("alerts")
     waitFor drainNotifications()

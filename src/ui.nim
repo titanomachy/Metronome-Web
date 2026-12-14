@@ -1,4 +1,4 @@
-import std/[json, nativesockets, options, os, strformat, strutils, tables, times, uri]
+import std/[json, nativesockets, options, os, sequtils, strformat, strutils, tables, times, uri]
 
 import karax/[karaxdsl, vdom]
 
@@ -2614,7 +2614,70 @@ proc hookPostButton(action, caption, csrf: string): VNode =
     button(`type` = "submit", class = "ghost-button"):
       text caption
 
-proc channelForm(channel: NotificationChannel; csrf: string): VNode =
+proc smtpRelayFields(smtp: SmtpRelay; names: seq[string]): VNode =
+  buildHtml(tdiv(class = "hook-fields")):
+    h3: text "SMTP relay"
+    p(class = "form-help"):
+      text "Leave the relay fields at their defaults to use the server's SMTP settings."
+    label(class = "field-label"):
+      span: text "SMTP HOST"
+      input(`type` = "text", name = "smtp_host", value = smtp.host, placeholder = "smtp.example.com")
+    tdiv(class = "interval-builder"):
+      label(class = "field-label"):
+        span: text "TLS MODE"
+        select(name = "smtp_tls"):
+          hostOption("starttls", "STARTTLS", smtp.tls)
+          hostOption("implicit", "Implicit TLS", smtp.tls)
+      label(class = "field-label"):
+        span: text "SMTP PORT"
+        input(`type` = "number", name = "smtp_port", value = smtp.port, min = "1", max = "65535")
+        small: text "Default 587 for STARTTLS or 465 for implicit TLS."
+    label(class = "field-label"):
+      span: text "SENDER EMAIL"
+      input(`type` = "email", name = "smtp_from", value = smtp.sender)
+    label(class = "field-label"):
+      span: text "SMTP USERNAME (OPTIONAL)"
+      input(`type` = "text", name = "smtp_username", value = smtp.username, autocomplete = "off")
+    label(class = "field-label"):
+      span: text "SMTP PASSWORD SECRET (OPTIONAL)"
+      select(name = "smtp_password_secret"):
+        option(value = ""): text "None"
+        if smtp.passwordSecret.len > 0 and smtp.passwordSecret notin names:
+          option(value = smtp.passwordSecret, selected = ""):
+            text smtp.passwordSecret & " (unavailable)"
+        for name in names:
+          if name == smtp.passwordSecret:
+            option(value = name, selected = ""): text name
+          else:
+            option(value = name): text name
+      small:
+        text "Add the SMTP password in "
+        a(href = "/secrets", class = "text-cyan underline"): text "Secrets"
+        text " if your relay requires authentication."
+
+proc channelFields(channel: NotificationChannel; kind: ChannelKind; names: seq[string]): VNode =
+  let value = if channel.kind == kind: channel.target else: ""
+  result = buildHtml(fieldset(class = "hook-fields", `data-channel-fields` = $kind)):
+    case kind
+    of ckWebhook:
+      label(class = "field-label"):
+        span: text "WEBHOOK URL"
+        input(`type` = "url", name = "target", value = value, required = "")
+    of ckCommand:
+      label(class = "field-label"):
+        span: text "LOCAL SHELL COMMAND"
+        textarea(name = "target", required = "", rows = "2"):
+          text value
+    of ckEmail:
+      label(class = "field-label"):
+        span: text "RECIPIENT EMAIL ADDRESSES"
+        input(`type` = "email", name = "target", value = value, multiple = "", required = "")
+        small: text "Separate addresses with commas."
+      smtpRelayFields(channel.smtp, names)
+  if channel.kind != kind:
+    discard result.setAttrs([("hidden", ""), ("disabled", "")])
+
+proc channelForm(channel: NotificationChannel; csrf: string; names: seq[string]): VNode =
   buildHtml(form(`method` = "post", action = "/notifications", class = "hook-card")):
     csrfField(csrf)
     if channel.createdAt.len > 0:
@@ -2629,35 +2692,38 @@ proc channelForm(channel: NotificationChannel; csrf: string): VNode =
     label(class = "field-label"):
       span:
         text "KIND"
-      select(name = "kind"):
+      select(name = "kind", `data-channel-kind` = ""):
         for kind in ChannelKind:
           if kind == channel.kind:
             option(value = $kind, selected = ""): text $kind
           else:
             option(value = $kind): text $kind
-    label(class = "field-label"):
-      span:
-        text "WEBHOOK URL, LOCAL SHELL COMMAND, OR RECIPIENT EMAIL"
-      textarea(name = "target", required = "", rows = "2"):
-        text channel.target
+    for kind in ChannelKind:
+      channelFields(channel, kind, names)
     hookCheckbox("enabled", "Enabled", channel.enabled)
     button(`type` = "submit", class = "primary-button"):
       text "Save channel"
 
 proc notificationsPage*(csrf = ""; user = ""; error = "";
     submitted = none(NotificationChannel)): string =
+  let channels = listNotificationChannels()
+  let names = secretNames()
+  let draft = submitted.get(NotificationChannel(kind: ckWebhook))
+  let editing = submitted.isSome and channels.anyIt(it.id == draft.id)
   let body = buildHtml(tdiv(class = "hook-page")):
     h1:
       text "Lifecycle notifications"
     p:
-      text "Attach channels in a Job or Workflow Editor. Email requires an SMTP relay configured on the server."
+      text "Attach channels in a Job or Workflow Editor."
     if error.len > 0:
       p(class = "form-error", role = "alert"): text error
     section(class = "hook-grid"):
-      channelForm(if submitted.isSome: submitted.get else: NotificationChannel(kind: ckWebhook), csrf)
-      for channel in listNotificationChannels():
+      channelForm(if editing: NotificationChannel(kind: ckWebhook) else: draft, csrf, names)
+      for channel in channels:
         tdiv(class = "hook-card-group"):
-          channelForm(channel, csrf)
+          var displayed = if editing and draft.id == channel.id: draft else: channel
+          displayed.createdAt = channel.createdAt
+          channelForm(displayed, csrf, names)
           tdiv(class = "hook-button-row"):
             hookPostButton("/notifications/" & channel.id & "/test", "Test Channel", csrf)
             hookPostButton("/notifications/" & channel.id & "/delete", "Delete channel", csrf)

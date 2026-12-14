@@ -39,7 +39,7 @@ type
     collisions*: seq[string]
 
 const
-  CurrentSchemaVersion* = 10
+  CurrentSchemaVersion* = 11
   DefaultDbPath = "metronome.db"
   HistoryRetentionDays* = 7 ## Maximum age of completed runs and log entries.
   MaxHistoryRows* = 10_000 ## Maximum retained rows in each history table.
@@ -689,6 +689,13 @@ proc migrateSchema(db: DbConn) =
       WHERE consecutive_failures > 0 OR in_failure_state = 1""")
     db.exec("INSERT INTO schema_migrations(version, name, applied_at) VALUES (10, ?, ?)",
       "Job failure streaks for lifecycle notifications", timestamp())
+  if version < 11:
+    db.exec("""CREATE TABLE IF NOT EXISTS notification_email_relays (
+      channel_id TEXT PRIMARY KEY NOT NULL REFERENCES notification_channels(id) ON DELETE CASCADE,
+      host TEXT NOT NULL, port TEXT NOT NULL, tls TEXT NOT NULL, sender TEXT NOT NULL,
+      username TEXT NOT NULL, password_secret TEXT NOT NULL)""")
+    db.exec("INSERT INTO schema_migrations(version, name, applied_at) VALUES (11, ?, ?)",
+      "Per-channel SMTP relay settings", timestamp())
 
 proc seedDemoData(db: DbConn) =
   let current = timestamp()
@@ -1243,10 +1250,21 @@ proc runTotals*(jobId: string): tuple[total, failed: int; avgDuration: float] {.
 
 proc listNotificationChannels*(): seq[NotificationChannel] {.gcsafe.} =
   {.cast(gcsafe).}:
-    for row in databaseConnection().iterate("SELECT id, name, kind, target, enabled, created_at, updated_at FROM notification_channels ORDER BY id"):
-      let (id, name, kind, target, enabled, createdAt, updatedAt) = row.unpack((string, string, string, string, bool, string, string))
+    for row in databaseConnection().iterate("""
+        SELECT channel.id, channel.name, channel.kind, channel.target, channel.enabled,
+          channel.created_at, channel.updated_at, COALESCE(relay.host, ''),
+          COALESCE(relay.port, ''), COALESCE(relay.tls, 'starttls'),
+          COALESCE(relay.sender, ''), COALESCE(relay.username, ''), COALESCE(relay.password_secret, '')
+        FROM notification_channels channel
+        LEFT JOIN notification_email_relays relay ON relay.channel_id = channel.id
+        ORDER BY channel.id"""):
+      let (id, name, kind, target, enabled, createdAt, updatedAt, host, port, tls, sender, username,
+        passwordSecret) = row.unpack((string, string, string, string, bool, string, string,
+          string, string, string, string, string, string))
       result.add(NotificationChannel(id: id, name: name, kind: parseEnum[ChannelKind](kind),
-        target: target, enabled: enabled, createdAt: createdAt, updatedAt: updatedAt))
+        target: target, enabled: enabled, createdAt: createdAt, updatedAt: updatedAt,
+        smtp: SmtpRelay(host: host, port: port, tls: tls, sender: sender,
+          username: username, passwordSecret: passwordSecret)))
 
 proc getNotificationChannel*(id: string): Option[NotificationChannel] {.gcsafe.} =
   for channel in listNotificationChannels():
@@ -1259,10 +1277,25 @@ proc saveNotificationChannel*(channel: NotificationChannel) {.gcsafe.} =
   if channel.name.strip.len notin 1..120 or channel.target.len notin 1..4096 or '\0' in channel.target:
     raise newException(ValueError, "Channel requires a name and a target of at most 4096 characters")
   {.cast(gcsafe).}:
-    databaseConnection().exec("""INSERT INTO notification_channels VALUES (?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET name=excluded.name, kind=excluded.kind,
-      target=excluded.target, enabled=excluded.enabled, updated_at=excluded.updated_at""",
-      channel.id, channel.name, $channel.kind, channel.target, channel.enabled, timestamp(), timestamp())
+    let db = databaseConnection()
+    let smtp = channel.smtp
+    let current = timestamp()
+    db.transaction(TransactionMode.immediate):
+      db.exec("""INSERT INTO notification_channels VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET name=excluded.name, kind=excluded.kind,
+        target=excluded.target, enabled=excluded.enabled, updated_at=excluded.updated_at""",
+        channel.id, channel.name, $channel.kind, channel.target, channel.enabled, current, current)
+      if channel.kind == ckEmail and smtp != SmtpRelay():
+        if smtp.passwordSecret.len > 0 and
+            db.value("SELECT 1 FROM secrets WHERE name = ?", smtp.passwordSecret).isNone:
+          raise newException(ValueError, "Select an existing SMTP password secret")
+        db.exec("""INSERT INTO notification_email_relays VALUES (?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(channel_id) DO UPDATE SET host=excluded.host, port=excluded.port,
+          tls=excluded.tls, sender=excluded.sender, username=excluded.username,
+          password_secret=excluded.password_secret""",
+          channel.id, smtp.host, smtp.port, smtp.tls, smtp.sender, smtp.username, smtp.passwordSecret)
+      else:
+        db.exec("DELETE FROM notification_email_relays WHERE channel_id = ?", channel.id)
 
 proc deleteNotificationChannel*(id: string) {.gcsafe.} =
   {.cast(gcsafe).}: databaseConnection().exec("DELETE FROM notification_channels WHERE id = ?", id)
@@ -1448,6 +1481,8 @@ proc deleteSecret*(name: string) {.gcsafe.} =
     db.transaction(TransactionMode.immediate):
       if db.value("SELECT 1 FROM job_secret_refs WHERE secret_name = ? LIMIT 1", name).isSome:
         raise newException(ValueError, "Remove job references before deleting this secret")
+      if db.value("SELECT 1 FROM notification_email_relays WHERE password_secret = ? LIMIT 1", name).isSome:
+        raise newException(ValueError, "Remove email channel references before deleting this secret")
       db.exec("DELETE FROM secrets WHERE name = ?", name)
 
 proc jobOrganization*(jobId: string): JobOrganization {.gcsafe.} =
