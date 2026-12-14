@@ -11,6 +11,7 @@ const execute = promisify(execFile);
 const telemetryPaths = ['/partials/server-status', '/partials/scheduler-runtime'];
 const failedPolls = new Set();
 let metricsUnavailable = false;
+let reportResult;
 const pathKey = (path) => {
   const url = new URL(path, 'http://localhost');
   const query = url.searchParams.toString();
@@ -45,6 +46,14 @@ const server = createServer((request, response) => {
   } else if (request.method === 'POST' && request.url === '/terminal') {
     response.writeHead(404, { 'Content-Type': 'text/html' });
     response.end('<pre id="terminal-result">Unknown job: missing</pre>');
+  } else if (request.method === 'POST' && route === '/fixture/browser-result') {
+    let result = '';
+    request.setEncoding('utf8');
+    request.on('data', (chunk) => { result += chunk; });
+    request.on('end', () => {
+      response.writeHead(204).end();
+      reportResult(result);
+    });
   } else if (route.startsWith('/fixture/metrics-')) {
     metricsUnavailable = route.endsWith('unavailable');
     response.end('ok');
@@ -86,19 +95,31 @@ try {
     '/logs?job=tick&level=error&q=100%25_%20%2B&limit=50']) {
     failedPolls.clear();
     metricsUnavailable = false;
-    const { stdout } = await execute(process.env.CHROMIUM || 'chromium', [
+    // Let polling, requests and native dialog events finish on the browser's real clock.
+    const result = new Promise((resolve) => { reportResult = resolve; });
+    const timeout = 45000;
+    const browser = execute(process.env.CHROMIUM || 'chromium', [
       '--headless', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage',
       '--no-first-run', '--no-default-browser-check', `--user-data-dir=${profile}`,
-      '--dump-dom', path.startsWith('/jobs?') || path === '/jobs'
-        ? '--virtual-time-budget=16000' : '--virtual-time-budget=12000',
       `http://127.0.0.1:${server.address().port}${path}`,
-    ], { env: { ...process.env, TZ: 'Pacific/Honolulu' }, timeout: 25000,
-      maxBuffer: 2 * 1024 * 1024 });
-    const result = stdout.match(/<pre id="browser-test-result">([\s\S]*?)<\/pre>/)?.[1];
-    assert.equal(result, 'PASS', `Browser scenario ${path}: ${result || 'no result'}`);
+    ], { env: { ...process.env, TZ: 'Pacific/Honolulu' }, timeout, killSignal: 'SIGKILL' });
+    try {
+      const outcome = await Promise.race([result, browser.then(
+        () => { throw new Error(`Chromium exited before reporting a result for ${path}`); },
+        (error) => {
+          const reason = error.killed && error.signal === 'SIGKILL'
+            ? `timed out after ${timeout / 1000}s` : 'failed';
+          throw new Error(`Chromium ${reason} before reporting a result for ${path}`, { cause: error });
+        },
+      )]);
+      assert.equal(outcome, 'PASS', `Browser scenario ${path}: ${outcome}`);
+    } finally {
+      browser.child.kill('SIGTERM');
+      await browser.catch(() => {});
+    }
     console.log(`PASS browser dashboard ${path} (polling recovery, non-UTC timezone)`);
   }
 } finally {
   await new Promise((resolve) => server.close(resolve));
-  await rm(profile, { recursive: true, force: true });
+  await rm(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 }

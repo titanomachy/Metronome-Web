@@ -1,14 +1,13 @@
 document.addEventListener('DOMContentLoaded', async () => {
-  const result = document.createElement('pre');
-  result.id = 'browser-test-result';
-  document.body.append(result);
+  let result = 'PASS';
   const check = (condition, message) => { if (!condition) throw new Error(message); };
-  const until = async (condition) => {
-    for (let attempt = 0; attempt < 110; attempt++) {
+  const until = async (condition, description = 'polling or chart initialization') => {
+    const deadline = performance.now() + 20000;
+    while (performance.now() < deadline) {
       if (condition()) return;
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
-    throw new Error('Timed out waiting for polling/chart initialization');
+    throw new Error(`Timed out waiting for ${description}`);
   };
   try {
     if (location.pathname === '/secrets') {
@@ -22,7 +21,6 @@ document.addEventListener('DOMContentLoaded', async () => {
       for (const mutation of document.querySelectorAll('form[method="post"]')) {
         check(new FormData(mutation).get('csrf_token'), 'Secret form lost CSRF token');
       }
-      result.textContent = 'PASS';
       return;
     }
     if (location.pathname === '/jobs') {
@@ -36,13 +34,14 @@ document.addEventListener('DOMContentLoaded', async () => {
       check(tickRow.querySelector('.inventory-next-run').textContent.trim() === 'Pending', 'Initial fire time missing');
       const checkLiveUpdate = async () => {
         await until(() => tickRow.querySelector('.inventory-result').textContent.includes('Success') &&
-          tickRow.querySelector('.inventory-next-run').textContent.trim().startsWith('in '));
+          tickRow.querySelector('.inventory-next-run').textContent.trim().startsWith('in '),
+          'HTMX to refresh the job status and next fire time');
         check(tickRow.isConnected, 'Polling replaced the inventory row');
         check(tickRow.classList.contains('inventory-row-running') &&
           tickRow.querySelector('.inventory-state-running'), 'Polling left the failure styling behind');
         const clock = document.getElementById('inventory-next-tick');
         const countdown = clock.textContent;
-        await until(() => clock.textContent !== countdown);
+        await until(() => clock.textContent !== countdown, 'the next fire time countdown to tick');
         check(clock.isConnected, 'Countdown waited for another poll');
       };
       if (location.search.includes('tag=ops')) {
@@ -56,7 +55,6 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
         await checkLiveUpdate();
         check(document.querySelectorAll('.inventory-row').length === 1, 'Polling lost the tag filter');
-        result.textContent = 'PASS';
         return;
       }
       const boxes = [...document.querySelectorAll('[data-batch-job-checkbox]')];
@@ -106,12 +104,11 @@ document.addEventListener('DOMContentLoaded', async () => {
       check(dialog.open === true, 'Dialog did not reopen for two selected jobs');
       check(document.getElementById('batch-delete-dialog-title').textContent === 'Delete 2 jobs?', 'Dialog title count wrong');
       document.getElementById('batch-delete-dialog-confirm').click();
-      await until(() => submitted === true);
+      await until(() => submitted === true, 'the batch delete dialog to submit the form');
       check(dialog.open === false && dialog.returnValue === '', 'Confirm did not close and reset dialog');
       const submittedIds = new FormData(batchForm).getAll('job_ids');
       check(submittedIds.length === 2 && submittedIds.includes(boxes[0].value) && submittedIds.includes(boxes[1].value),
         'Batch delete FormData did not include all selected job IDs');
-      result.textContent = 'PASS';
       return;
     }
     if (['/notifications', '/maintenance', '/jobs/tick/edit'].includes(location.pathname)) {
@@ -175,7 +172,6 @@ document.addEventListener('DOMContentLoaded', async () => {
         check(data.get('hook_browser-alerts_threshold') === '3', 'Attachment threshold lost');
         check(!data.has('hook_browser-alerts_skip'), 'Unchecked event was submitted');
       }
-      result.textContent = 'PASS';
       return;
     }
     const filtered = location.pathname === '/logs' && location.search;
@@ -194,7 +190,6 @@ document.addEventListener('DOMContentLoaded', async () => {
       const rows = (await response.text()).trim().split('\n').map((line) => JSON.parse(line));
       check(rows.length === 1 && rows[0].jobId === 'tick' && rows[0].level === 'error', 'Wrong exported logs');
       check(rows[0].message === 'Literal 100%_ + failure', 'Literal export filter lost');
-      result.textContent = 'PASS';
       return;
     }
     const panel = document.querySelector('.terminal-panel');
@@ -323,8 +318,9 @@ document.addEventListener('DOMContentLoaded', async () => {
       check(document.querySelectorAll('button[hx-get^="/partials/runs/"]').length === (pageTwo ? 2 : 25),
         'History pagination did not bound rows');
     }
-    result.textContent = 'PASS';
   } catch (error) {
-    result.textContent = error.stack || error.message;
+    result = error.stack || error.message;
+  } finally {
+    await fetch('/fixture/browser-result', { method: 'POST', body: result });
   }
 });
