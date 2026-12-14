@@ -1,6 +1,6 @@
 ## Offline lifecycle, persistence and delivery-boundary regressions.
-import std/[asyncdispatch, asyncnet, json, net, options, os, sequtils, strformat,
-  strutils, tempfiles, unittest]
+import std/[asyncdispatch, asyncnet, base64, json, net, options, os, osproc, sequtils, strformat,
+  strutils, tempfiles, times, unittest]
 import ../src/[config, database, models, notifications]
 
 var dispatched: seq[JsonNode]
@@ -35,17 +35,52 @@ suite "Lifecycle hooks and blackout windows":
     closeDatabase()
 
   test "threshold and recovery each emit a single edge":
-    emitJobEvent("tick", heFailed)
+    renameJob("tick", "heartbeat-check")
+    let firstFailure = dateTime(2030, mJan, 1, 10, zone = utc()).toTime
+    emitJobEvent("tick", heFailed, observedAt = firstFailure)
     check dispatched.len == 0
-    emitJobEvent("tick", heTimeout)
+    emitJobEvent("tick", heTimeout, observedAt = firstFailure + initDuration(minutes = 5))
     waitFor drainNotifications()
     check dispatched.mapIt(it["event"].getStr) == @["timeout"]
-    emitJobEvent("tick", heFailed)
-    emitJobEvent("tick", heSuccess)
-    emitJobEvent("tick", heSuccess)
+    check dispatched[0]["jobId"].getStr == "tick"
+    check dispatched[0]["jobName"].getStr == "heartbeat-check"
+    check dispatched[0]["title"].getStr == "Job timed out - heartbeat-check"
+    check dispatched[0]["failureDurationSeconds"].getInt == 300
+    check dispatched[0]["consecutiveFailures"].getInt == 2
+    emitJobEvent("tick", heFailed, observedAt = firstFailure + initDuration(minutes = 10))
+    emitJobEvent("tick", heSkipped, observedAt = firstFailure + initDuration(minutes = 12))
+    let recoveredAt = firstFailure + initDuration(minutes = 15, seconds = 12)
+    emitJobEvent("tick", heSuccess, observedAt = recoveredAt)
+    emitJobEvent("tick", heSuccess, observedAt = recoveredAt)
     waitFor drainNotifications()
     check dispatched.mapIt(it["event"].getStr) == @["timeout", "recovered"]
+    let recovery = dispatched[1]
+    check recovery["failedSince"].getStr == "2030-01-01T10:00:00Z"
+    check recovery["failureDurationSeconds"].getInt == 912
+    check recovery["consecutiveFailures"].getInt == 3
+    check recovery["message"].getStr.contains("Failed for: 15 minutes and 12 seconds")
     check recentNotificationDeliveries().len == 2
+
+  test "job failure timing survives restart and begins again after recovery":
+    let directory = createTempDir("metronome-hook-state-", "")
+    defer:
+      closeDatabase()
+      removeDir(directory)
+    let path = directory / "state.db"
+    initDatabase(path)
+    let firstFailure = dateTime(2030, mJan, 1, 10, zone = utc()).toTime
+    emitJobEvent("tick", heFailed, observedAt = firstFailure)
+    initDatabase(path)
+    saveNotificationChannel(NotificationChannel(id: "alerts", name: "Alerts",
+      kind: ckCommand, target: "true"))
+    replaceJobNotifications("tick", @[JobNotification(channelId: "alerts")])
+    let nextFailure = firstFailure + initDuration(days = 9)
+    emitJobEvent("tick", heFailed, observedAt = nextFailure)
+    emitJobEvent("tick", heSuccess, observedAt = nextFailure)
+    emitJobEvent("tick", heFailed, observedAt = nextFailure + initDuration(hours = 1))
+    waitFor drainNotifications()
+    check dispatched.mapIt(it["failureDurationSeconds"].getInt) == @[777600, 777600, 0]
+    check dispatched.mapIt(it["consecutiveFailures"].getInt) == @[2, 2, 1]
 
   test "blackout uses inclusive start exclusive end and target scope":
     saveMaintenanceWindow(MaintenanceWindow(id: "deploy", name: "Deploy", scope: msJob,
@@ -256,3 +291,115 @@ printf '127.0.0.1 STREAM %s\n' "$2"
       check delivery.status == (if response.len == 0: "timeout" else: "failed")
     waitFor exercise("HTTP/1.1 200 OK\r\n" & repeat("X-Large: " & repeat('x', 990) & "\r\n", 9) & "\r\n")
     waitFor exercise("")
+
+  test "email hooks use verified TLS and deliver a plain-text lifecycle summary":
+    resetHookDispatcher()
+    let certDir = createTempDir("metronome-smtp-", "")
+    defer: removeDir(certDir)
+    let cert = certDir / "relay.pem"
+    let key = certDir / "relay-key.pem"
+    let (output, code) = execCmdEx("openssl req -x509 -newkey rsa:2048 -nodes -days 1 " &
+      "-subj /CN=metronome-test-relay -addext subjectAltName=IP:127.0.0.1 -out " &
+      quoteShell(cert) & " -keyout " & quoteShell(key))
+    if code != 0: raise newException(IOError, output)
+    let tls = newContext(verifyMode = CVerifyNone, certFile = cert, keyFile = key)
+    let server = newAsyncSocket()
+    server.bindAddr(Port(0), "127.0.0.1")
+    server.listen()
+    defer: server.close()
+
+    const Password = "fixture:\"\\$() password"
+    let settings = [("METRONOME_SMTP_HOST", "127.0.0.1"),
+      ("METRONOME_SMTP_PORT", $server.getLocalAddr()[1]), ("METRONOME_SMTP_TLS", "starttls"),
+      ("METRONOME_SMTP_FROM", "metronome@example.test"), ("METRONOME_SMTP_USERNAME", "relay-user"),
+      ("METRONOME_SMTP_PASSWORD", Password), ("CURL_CA_BUNDLE", cert)]
+    let previous = settings.mapIt((it[0], existsEnv(it[0]), getEnv(it[0])))
+    defer:
+      for (name, existed, value) in previous:
+        if existed: putEnv(name, value)
+        else: delEnv(name)
+    for (name, value) in settings: putEnv(name, value)
+
+    saveNotificationChannel(NotificationChannel(id: "alerts", name: "Email alerts",
+      kind: ckEmail, target: "ops+alerts@example.test"))
+    renameJob("tick", "heartbeat-check")
+    proc exchangeMail(mode: string): Future[void] {.async.} =
+      putEnv("METRONOME_SMTP_TLS", mode)
+      let accepted = server.accept()
+      if mode == "starttls":
+        emitJobEvent("tick", heFailed)
+        emitJobEvent("tick", heFailed)
+      else:
+        testNotificationChannel("alerts")
+      if not await accepted.withTimeout(HookTimeoutMs + 1000):
+        raise newException(IOError, "SMTP relay fixture did not receive a connection")
+      let client = await accepted
+      defer: client.close()
+      if mode == "implicit": tls.wrapConnectedSocket(client, handshakeAsServer)
+      await client.send("220 relay.example.test ESMTP\r\n")
+      if mode == "starttls":
+        check (await client.recvLine()).startsWith("EHLO ")
+        await client.send("250-relay.example.test\r\n250 STARTTLS\r\n")
+        check (await client.recvLine()) == "STARTTLS"
+        await client.send("220 Ready for TLS\r\n")
+        tls.wrapConnectedSocket(client, handshakeAsServer)
+      check (await client.recvLine()).startsWith("EHLO ")
+      await client.send("250-relay.example.test\r\n250 AUTH PLAIN\r\n")
+      let auth = await client.recvLine()
+      var token = auth.split(' ')[^1]
+      if auth == "AUTH PLAIN":
+        await client.send("334 \r\n")
+        token = await client.recvLine()
+      check auth.startsWith("AUTH PLAIN")
+      check token == encode("\0relay-user\0" & Password)
+      await client.send("235 Authenticated\r\n")
+      check (await client.recvLine()).startsWith("MAIL FROM:<metronome@example.test>")
+      await client.send("250 Sender OK\r\n")
+      check (await client.recvLine()) == "RCPT TO:<ops+alerts@example.test>"
+      await client.send("250 Recipient OK\r\n")
+      check (await client.recvLine()) == "DATA"
+      await client.send("354 End with a dot\r\n")
+      var message: seq[string]
+      while true:
+        let line = await client.recvLine()
+        if line == ".": break
+        if line.len == 0: raise newException(IOError, "SMTP client closed before completing the message")
+        message.add(line)
+      check "To: ops+alerts@example.test" in message
+      if mode == "starttls":
+        check "Subject: [Metronome] Job failed - heartbeat-check" in message
+        check "Failed executions: 2" in message
+      else:
+        check "Subject: [Metronome] Test notification" in message
+      await client.send("250 Accepted\r\n")
+      if (await client.recvLine()) == "QUIT": await client.send("221 Bye\r\n")
+      await drainNotifications()
+    waitFor exchangeMail("starttls")
+    waitFor exchangeMail("implicit")
+    let deliveries = recentNotificationDeliveries()
+    check deliveries.mapIt(it.eventKind) == @["test", "failed"]
+    check deliveries.mapIt(it.status) == @["success", "success"]
+
+    putEnv("METRONOME_SMTP_HOST", "localhost")
+    proc rejectMismatchedHost(): Future[void] {.async.} =
+      let accepted = server.accept()
+      testNotificationChannel("alerts")
+      if not await accepted.withTimeout(HookTimeoutMs + 1000):
+        raise newException(IOError, "SMTP relay fixture did not receive a connection")
+      let client = await accepted
+      defer: client.close()
+      tls.wrapConnectedSocket(client, handshakeAsServer)
+      try: await client.send("220 relay.example.test ESMTP\r\n")
+      except SslError: discard
+    waitFor rejectMismatchedHost()
+    waitFor drainNotifications()
+    let rejected = recentNotificationDeliveries()[0]
+    check rejected.status == "failed"
+    check rejected.detail == "SMTP delivery failed (curl exit 60)"
+
+    delEnv("METRONOME_SMTP_HOST")
+    testNotificationChannel("alerts")
+    waitFor drainNotifications()
+    let failed = recentNotificationDeliveries()[0]
+    check failed.status == "failed"
+    check failed.detail.contains("METRONOME_SMTP_HOST")

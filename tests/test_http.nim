@@ -540,6 +540,26 @@ suite "Production HTTP routes and handlers":
     check window.response.body.contains("value=\"invalid\"")
     check listMaintenanceWindows().len == 0
 
+  test "email is a built-in channel type and requires one recipient address":
+    let page = app.request(HttpGet, "/notifications", session.cookie)
+    check page.response.body.contains("value=\"email\"")
+    let fields = @[("id", "email-alert"), ("name", "Email alerts"), ("kind", "email"),
+      ("enabled", "true")]
+    for target in ["no-address", "ops@example.test,other@example.test",
+        "ops@example.test\r\nBcc: other@example.test", "ops@example.test>"]:
+      let response = app.request(HttpPost, "/notifications", session.cookie, session.token,
+        fields = fields & @[("target", target)])
+      check response.response.code == Http400
+      check response.response.body.contains("Email channel requires a single recipient address")
+    check getNotificationChannel("email-alert").isNone
+    let response = app.request(HttpPost, "/notifications", session.cookie, session.token,
+      fields = fields & @[("target", "ops+alerts@example.test")])
+    check response.response.code == Http303
+    let channel = getNotificationChannel("email-alert")
+    require channel.isSome
+    check channel.get.kind == ckEmail
+    check channel.get.target == "ops+alerts@example.test"
+
   test "history pagination, retained output and tool-agnostic trend JSON":
     for index in 1..26:
       addRun(Run(jobId: "ingest_logs", status: "failed", startedAt: timestamp(),

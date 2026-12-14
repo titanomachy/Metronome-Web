@@ -20,6 +20,24 @@ suite "Metronome dashboard persistence":
   teardown:
     removeTestDatabase()
 
+  test "v9 active job failures recover with unknown timing and then start a new streak":
+    saveNotificationChannel(NotificationChannel(id: "alerts", name: "Alerts",
+      kind: ckCommand, target: "true"))
+    replaceJobNotifications("tick", @[JobNotification(channelId: "alerts")])
+    saveHookState("tick", "alerts", HookState(consecutiveFailures: 2, inFailureState: true))
+    closeDatabase()
+    let db = openDatabase(TestDb)
+    db.exec("DROP TABLE job_failure_streaks")
+    db.exec("DELETE FROM schema_migrations WHERE version = 10")
+    db.close()
+
+    initDatabase()
+    let eventTime = "2030-01-01T10:00:00"
+    check getHookState("tick", "alerts").inFailureState
+    check recordJobOutcome("tick", heFailed, eventTime) == ("", 0'i64)
+    check recordJobOutcome("tick", heSuccess, eventTime) == ("", 0'i64)
+    check recordJobOutcome("tick", heTimeout, eventTime) == (eventTime, 1'i64)
+
   test "v6 host extension rolls back and backfills legacy samples exactly once":
     let db = openDatabase(TestDb)
     defer: db.close()

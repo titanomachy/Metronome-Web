@@ -109,6 +109,7 @@ type
   ChannelKind* = enum
     ckWebhook = "webhook"
     ckCommand = "command"
+    ckEmail = "email"
 
   HookEvent* = enum
     heSuccess = "success"

@@ -1,8 +1,8 @@
 ## Lifecycle hook edges and bounded, nonblocking delivery on the async dispatcher.
 ## State is persisted before I/O. Hook failures never change a job's run result.
 import std/[asyncdispatch, asyncnet, json, net, options, os, sequtils, strtabs,
-  strutils, uri]
-import commands, config, database, models
+  strutils, times, uri]
+import commands, config, database, email_notifications, models
 
 const
   HookTimeoutMs* = 5000
@@ -77,10 +77,15 @@ proc validateWebhookUrl*(target: string; allowedHosts: seq[string] = @[]): Uri =
       raise newException(ValueError, "Local webhook hostname is not allowlisted")
 
 proc validateNotificationChannel*(channel: NotificationChannel) =
-  if channel.kind == ckWebhook:
+  case channel.kind
+  of ckWebhook:
     discard validateWebhookUrl(channel.target, activeAppConfig().notificationAllowedHosts)
-  elif channel.target.len notin 1..4096 or '\0' in channel.target:
-    raise newException(ValueError, "Command hook requires a command of at most 4096 characters")
+  of ckCommand:
+    if channel.target.len notin 1..4096 or '\0' in channel.target:
+      raise newException(ValueError, "Command hook requires a command of at most 4096 characters")
+  of ckEmail:
+    if not validMailAddress(channel.target):
+      raise newException(ValueError, "Email channel requires a single recipient address")
 
 proc maintenancePolicy*(jobId: string; asOf = ""): MaintenancePolicy =
   ## Windows are UTC, inclusive at start and exclusive at end; matching policies OR.
@@ -177,8 +182,7 @@ proc sendWebhook(channel: NotificationChannel; payload: JsonNode; task: HookTask
   return await pending
 
 proc sendCommand(channel: NotificationChannel; payload: JsonNode; task: HookTask): Future[HookResult] {.async.} =
-  let environment = newStringTable(modeCaseSensitive)
-  for key, value in envPairs(): environment[key] = value
+  let environment = childEnvironment()
   environment["METRONOME_HOOK_PAYLOAD"] = $payload
   # Browser form submissions store textarea line breaks as CRLF.
   let command = channel.target.replace("\r\n", "\n")
@@ -190,13 +194,31 @@ proc sendCommand(channel: NotificationChannel; payload: JsonNode; task: HookTask
   return HookResult(status: (if output.exitCode == some(0): "success" else: "failed"),
     detail: (if output.launchError.len > 0: "Command launch failed" else: "Command exit " & $output.exitCode.get(-1)))
 
+proc sendEmail(channel: NotificationChannel; payload: JsonNode; task: HookTask): Future[HookResult] {.async.} =
+  let spec = try:
+    emailCommand(channel.target, payload, HookTimeoutMs)
+  except ValueError as exc:
+    return HookResult(status: "failed", detail: exc.msg)
+  let output = await spawnAndMonitorCommand(spec, task.control)
+  if output.cancelled: return HookResult(status: "cancelled", detail: "Delivery cancelled")
+  if output.timedOut or output.exitCode == some(28):
+    return HookResult(status: "timeout", detail: "SMTP deadline exceeded")
+  if output.exitCode == some(0):
+    return HookResult(status: "success", detail: "Accepted by SMTP relay")
+  if output.launchError.len > 0 or output.exitCode == some(127):
+    return HookResult(status: "failed", detail: "Could not start SMTP transport (curl)")
+  return HookResult(status: "failed", detail: "SMTP delivery failed (curl exit " & $output.exitCode.get(-1) & ")")
+
 proc deliver(channel: NotificationChannel; payload: JsonNode; task: HookTask) {.async.} =
   var outcome: HookResult
   try:
     validateNotificationChannel(channel)
     if dispatcher != nil: outcome = await dispatcher(channel, payload)
-    elif channel.kind == ckCommand: outcome = await sendCommand(channel, payload, task)
-    else: outcome = await sendWebhook(channel, payload, task)
+    else:
+      case channel.kind
+      of ckWebhook: outcome = await sendWebhook(channel, payload, task)
+      of ckCommand: outcome = await sendCommand(channel, payload, task)
+      of ckEmail: outcome = await sendEmail(channel, payload, task)
   except CatchableError:
     outcome = HookResult(status: "failed", detail: "Delivery failed (target or transport rejected)")
   try:
@@ -222,9 +244,41 @@ proc dispatchHook(channel: NotificationChannel; payload: JsonNode; jobId = ""; w
   tasks.add(task)
   task.future = deliver(channel, payload, task)
 
-proc hookPayload(jobId: string; event: HookEvent): JsonNode =
-  %* {"schemaVersion": 1, "targetKey": (if jobId.len > 0: "job:" & jobId else: "channel-test"),
-    "jobId": jobId, "event": $event, "time": timestamp() & "Z"}
+proc jobHookPayload(job: Job; event: HookEvent; observedAt: string): JsonNode =
+  let summary = case event
+    of heFailed: "Job failed"
+    of heTimeout: "Job timed out"
+    of heLaunchError: "Job could not start"
+    of heSkipped: "Job skipped"
+    of heRecovered: "Job recovered"
+    of heSuccess: "Job succeeded"
+    of heTest: "Test notification"
+  %*{"schemaVersion": 1, "targetKey": "job:" & job.id, "jobId": job.id,
+    "jobName": job.displayName, "event": $event, "time": observedAt & "Z",
+    "title": summary & " - " & job.displayName, "message": "Time: " & observedAt & "Z"}
+
+proc addFailureDetails(payload: JsonNode; failedSince, observedAt: string; failureCount: int64) =
+  let timeFormat = "yyyy-MM-dd'T'HH:mm:ss"
+  let elapsed = parseTime(observedAt, timeFormat, utc()) - parseTime(failedSince, timeFormat, utc())
+  let seconds = max(0'i64, elapsed.inSeconds)
+  payload["failedSince"] = %(failedSince & "Z")
+  payload["failureDurationSeconds"] = %seconds
+  payload["consecutiveFailures"] = %failureCount
+  var message = payload["message"].getStr
+  message.add("\nFirst failure: " & failedSince & "Z")
+  if payload["event"].getStr == $heRecovered:
+    let duration = if seconds == 0: "0 seconds" else: $initDuration(seconds = seconds)
+    message.add("\nFailed for: " & duration)
+  message.add("\nFailed executions: " & $failureCount)
+  payload["message"] = %message
+
+proc addExecutionDetails(payload: JsonNode; run: Run) =
+  payload["attempts"] = %run.attempt
+  var message = payload["message"].getStr & "\nAttempts in latest execution: " & $run.attempt
+  if run.exitCode.isSome and payload["event"].getStr != $heRecovered:
+    payload["exitCode"] = %run.exitCode.get
+    message.add("\nExit code: " & $run.exitCode.get)
+  payload["message"] = %message
 
 proc advanceHookState(state: var HookState; hook: JobNotification; event: HookEvent): Option[HookEvent] =
   if event == heSuccess:
@@ -240,20 +294,27 @@ proc advanceHookState(state: var HookState; hook: JobNotification; event: HookEv
       state.inFailureState = true
       result = some(event)
 
-proc emitJobEvent*(jobId: string; event: HookEvent) =
+proc emitJobEvent*(jobId: string; event: HookEvent; run = none(Run); observedAt = getTime()) =
   ## Emit once per settled retry chain. Skips are independent notifications;
   ## they neither increment failures nor recover a previously failing job.
   try:
+    let instant = timestamp(observedAt.utc)
+    let streak = recordJobOutcome(jobId, event, instant)
+    var payload: JsonNode
     for hook in jobNotifications(jobId):
       var state = getHookState(jobId, hook.channelId)
       let edge = advanceHookState(state, hook, event)
+      let channel = if edge.isSome: getNotificationChannel(hook.channelId) else: none(NotificationChannel)
+      let shouldDispatch = channel.isSome and channel.get.enabled and not maintenancePolicy(jobId, instant).suppressHooks
+      if shouldDispatch: state.lastNotifiedAt = instant
       saveHookState(jobId, hook.channelId, state)
-      let channel = getNotificationChannel(hook.channelId)
-      if edge.isSome and channel.isSome and channel.get.enabled and not maintenancePolicy(jobId).suppressHooks:
-        var state = getHookState(jobId, hook.channelId)
-        state.lastNotifiedAt = timestamp()
-        saveHookState(jobId, hook.channelId, state)
-        dispatchHook(channel.get, hookPayload(jobId, edge.get), jobId)
+      if shouldDispatch:
+        if payload.isNil:
+          payload = jobHookPayload(getJob(jobId), edge.get, instant)
+          if streak.failedSince.len > 0:
+            addFailureDetails(payload, streak.failedSince, instant, streak.consecutiveFailures)
+          if run.isSome: addExecutionDetails(payload, run.get)
+        dispatchHook(channel.get, payload.copy, jobId)
   except CatchableError:
     logHookWarning(jobId, "Lifecycle hook evaluation failed")
 
@@ -281,7 +342,8 @@ proc testNotificationChannel*(id: string) =
   let channel = getNotificationChannel(id)
   if channel.isNone: raise newException(ValueError, "Unknown notification channel")
   if not channel.get.enabled: raise newException(ValueError, "Enable this channel before testing it")
-  dispatchHook(channel.get, hookPayload("", heTest))
+  dispatchHook(channel.get, %*{"schemaVersion": 1, "targetKey": "channel-test",
+    "jobId": "", "event": $heTest, "time": timestamp() & "Z"})
 
 proc setHookDispatcher*(value: HookDispatcher) =
   ## Install a local deterministic boundary before emitting events in tests.

@@ -286,8 +286,9 @@ use the dashboard's existing authentication and are available to viewers.
 
 ## Lifecycle hooks and maintenance
 
-Admins manage channels and delivery history at `/notifications` (also linked
-from the bell), and attach channels in the Job Editor. Each attachment selects
+Admins manage email, webhook and local command channels and their delivery
+history at `/notifications` (also linked from the bell). Attach channels in the
+Job or Workflow Editor. Each attachment selects
 failure/launch error, timeout, skipped, and recovery events plus a consecutive
 failure threshold of 1–1000. A settled retry chain counts once. The threshold
 emits one failure edge; the next successful execution emits one recovery edge.
@@ -297,8 +298,31 @@ state survives restart; removing an attachment resets its state.
 Webhook channels POST versioned JSON:
 
 ```json
-{"schemaVersion":1,"targetKey":"job:tick","jobId":"tick","event":"failed","time":"2030-01-01T10:00:00Z"}
+{
+  "schemaVersion": 1,
+  "targetKey": "job:tick",
+  "jobId": "tick",
+  "jobName": "heartbeat-check",
+  "event": "recovered",
+  "time": "2030-01-01T10:15:12Z",
+  "title": "Job recovered - heartbeat-check",
+  "message": "Time: 2030-01-01T10:15:12Z\nFirst failure: 2030-01-01T10:00:00Z\nFailed for: 15 minutes and 12 seconds\nFailed executions: 3\nAttempts in latest execution: 1",
+  "failedSince": "2030-01-01T10:00:00Z",
+  "failureDurationSeconds": 912,
+  "consecutiveFailures": 3,
+  "attempts": 1
+}
 ```
+
+`jobId` and `targetKey` remain stable when a job is renamed. The failure streak
+starts when the first unsuccessful execution settles after retries. It ends
+when an execution succeeds. It spans restarts, skipped executions, maintenance
+windows and changes to channel attachments. Timing and streak counts are
+available for failure and recovery events whose first failure was recorded.
+An active streak carried over from an older database can still produce a
+recovery notification. Its timing and count become available with the next
+streak. Execution-backed events include `attempts`, with `exitCode` for an
+unsuccessful execution that returned one.
 
 Only HTTP(S) URLs without credentials, fragments, or control characters are
 accepted. DNS runs in a supervised `getent ahosts` child on Linux, and every
@@ -319,11 +343,38 @@ keep notification work bounded; overflow records a failed delivery.
 Delivery failures do not change job results, and hooks are never retried.
 In-flight delivery work is in memory; restart does not replay pending edges.
 
+Email channels send plain-text lifecycle summaries to one recipient address per
+channel. Configure the SMTP relay in the Metronome Web service environment:
+
+| Variable | Value |
+| --- | --- |
+| `METRONOME_SMTP_HOST` | Relay hostname or IP address |
+| `METRONOME_SMTP_FROM` | Sender email address |
+| `METRONOME_SMTP_TLS` | `starttls` (default) or `implicit` |
+| `METRONOME_SMTP_PORT` | Defaults to `587` for STARTTLS or `465` for implicit TLS |
+| `METRONOME_SMTP_USERNAME`, `METRONOME_SMTP_PASSWORD` | Set both if the relay requires SMTP authentication |
+
+Email delivery requires curl with SMTP and TLS support. It verifies the relay
+certificate and requires TLS before authentication or sending mail. After
+setting the service environment, restart Metronome Web, add an `email` channel
+at `/notifications`, and use **Test Channel** to verify relay acceptance.
+
 Local command hooks run as the server's OS account and receive the same JSON
 in `METRONOME_HOOK_PAYLOAD`, without shell interpolation. For example:
 
 ```sh
 printf '%s\n' "$METRONOME_HOOK_PAYLOAD" >> /tmp/metronome-events.jsonl
+```
+
+For a Pushover command channel using `jq`, map these fields into the request
+object alongside its credentials and delivery settings. This example includes
+fallback text for channel tests and workflow events.
+[Pushover Message API](https://pushover.net/api#messages)
+
+```jq
+title: (.title // "Metronome"),
+message: (.message // (if .event == "test" then "Metronome test notification"
+  else "\(.event) - \(.workflowId // .jobId) at \(.time)" end))
 ```
 
 Treat hook commands as trusted administrator code. Delivery diagnostics exclude

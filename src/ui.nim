@@ -2637,7 +2637,7 @@ proc channelForm(channel: NotificationChannel; csrf: string): VNode =
             option(value = $kind): text $kind
     label(class = "field-label"):
       span:
-        text "WEBHOOK URL OR LOCAL SHELL COMMAND"
+        text "WEBHOOK URL, LOCAL SHELL COMMAND, OR RECIPIENT EMAIL"
       textarea(name = "target", required = "", rows = "2"):
         text channel.target
     hookCheckbox("enabled", "Enabled", channel.enabled)
@@ -2650,7 +2650,7 @@ proc notificationsPage*(csrf = ""; user = ""; error = "";
     h1:
       text "Lifecycle notifications"
     p:
-      text "Manage webhook and local command channels. Attach channels in the Job Editor."
+      text "Attach channels in a Job or Workflow Editor. Email requires an SMTP relay configured on the server."
     if error.len > 0:
       p(class = "form-error", role = "alert"): text error
     section(class = "hook-grid"):

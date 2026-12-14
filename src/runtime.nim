@@ -285,7 +285,7 @@ proc runExecution(job: Job; execution: CommandExecution; jitterMs: int): Future[
           let event = if attemptResult.launchFailed: heLaunchError
             elif run.status == "timeout": heTimeout
             elif run.status == "success": heSuccess else: heFailed
-          emitJobEvent(job.id, event)
+          emitJobEvent(job.id, event, some(run))
         return
       # Retain this reservation across retries: both queue memory and per-job
       # overlap stay bounded even when every pending-queue position is occupied.

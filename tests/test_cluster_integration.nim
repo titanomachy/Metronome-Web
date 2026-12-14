@@ -558,7 +558,7 @@ suite "Multi-site Category 10: end-to-end 2/3/4-runner integration behind Caddy 
     # Downgrade the file cleanly to an exact v7 schema (no v8/v9 tables or cluster columns).
     let rawDb = openDatabase(legacyDb)
     for tbl in ["cluster_report_outbox", "cluster_grant_consumptions",
-        "cluster_job_secret_refs", "cluster_sync_state"]:
+        "cluster_job_secret_refs", "cluster_sync_state", "job_failure_streaks"]:
       rawDb.exec("DROP TABLE IF EXISTS " & tbl)
     for col in ["cluster_id", "cluster_managed", "cluster_job_revision",
         "placement_mode", "target_runner_id", "run_on_online", "cluster_retired"]:
@@ -567,7 +567,7 @@ suite "Multi-site Category 10: end-to-end 2/3/4-runner integration behind Caddy 
     check rawDb.value("SELECT MAX(version) FROM schema_migrations").get.fromDb(int) == 7
     rawDb.close()
 
-    # Reopen with initDatabase() -> atomic upgrade to CurrentSchemaVersion (9).
+    # Reopen with initDatabase() to upgrade atomically to the current schema.
     initDatabase()
     let checkDb = openDatabase(legacyDb)
     check checkDb.value("SELECT MAX(version) FROM schema_migrations").get.fromDb(int) == CurrentSchemaVersion

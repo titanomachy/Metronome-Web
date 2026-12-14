@@ -39,7 +39,7 @@ type
     collisions*: seq[string]
 
 const
-  CurrentSchemaVersion* = 9
+  CurrentSchemaVersion* = 10
   DefaultDbPath = "metronome.db"
   HistoryRetentionDays* = 7 ## Maximum age of completed runs and log entries.
   MaxHistoryRows* = 10_000 ## Maximum retained rows in each history table.
@@ -679,6 +679,16 @@ proc migrateSchema(db: DbConn) =
     """)
     db.exec("INSERT INTO schema_migrations(version, name, applied_at) VALUES (9, ?, ?)",
       "Durable cluster grant consumption and terminal report outbox", timestamp())
+  if version < 10:
+    db.exec("""CREATE TABLE IF NOT EXISTS job_failure_streaks (
+      job_id TEXT PRIMARY KEY NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+      failed_since TEXT, consecutive_failures INTEGER)""")
+    # Older hook state records the streak but lacks its actual start time.
+    db.exec("""INSERT OR IGNORE INTO job_failure_streaks(job_id)
+      SELECT DISTINCT job_id FROM job_hook_state
+      WHERE consecutive_failures > 0 OR in_failure_state = 1""")
+    db.exec("INSERT INTO schema_migrations(version, name, applied_at) VALUES (10, ?, ?)",
+      "Job failure streaks for lifecycle notifications", timestamp())
 
 proc seedDemoData(db: DbConn) =
   let current = timestamp()
@@ -1308,6 +1318,24 @@ proc saveHookState*(jobId, channelId: string; state: HookState) {.gcsafe.} =
       in_failure_state=excluded.in_failure_state, last_notified_at=excluded.last_notified_at""",
       "job:" & jobId & ":channel:" & channelId, jobId, channelId,
       state.consecutiveFailures, state.inFailureState, state.lastNotifiedAt)
+
+proc recordJobOutcome*(jobId: string; event: HookEvent;
+    observedAt: string): tuple[failedSince: string, consecutiveFailures: int64] {.gcsafe.} =
+  ## Record one settled execution and return the streak to include in its notification.
+  {.cast(gcsafe).}:
+    let db = databaseConnection()
+    let row = case event
+      of heFailed, heTimeout, heLaunchError:
+        db.one("""INSERT INTO job_failure_streaks(job_id, failed_since, consecutive_failures)
+          VALUES (?, ?, 1) ON CONFLICT(job_id) DO UPDATE SET
+          consecutive_failures = consecutive_failures + 1
+          RETURNING COALESCE(failed_since, ''), COALESCE(consecutive_failures, 0)""", jobId, observedAt)
+      of heSuccess:
+        db.one("""DELETE FROM job_failure_streaks WHERE job_id = ?
+          RETURNING COALESCE(failed_since, ''), COALESCE(consecutive_failures, 0)""", jobId)
+      else: return
+    if row.isSome:
+      result = row.get.unpack((string, int64))
 
 proc addNotificationDelivery*(delivery: NotificationDelivery; jobId = ""; workflowId = "") {.gcsafe.} =
   {.cast(gcsafe).}:

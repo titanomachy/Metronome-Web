@@ -140,9 +140,9 @@ suite "Metronome dashboard runtime":
     check schedulerStatus().occupiedSlots == 0
 
   test "runtime hooks count settled retry chains and emit recovery once":
-    var events: seq[string]
+    var events: seq[JsonNode]
     proc record(channel: NotificationChannel; payload: JsonNode): Future[HookResult] {.async, gcsafe.} =
-      {.cast(gcsafe).}: events.add(payload["event"].getStr)
+      {.cast(gcsafe).}: events.add(payload)
       return HookResult(status: "success", detail: "local mock")
     setHookDispatcher(record)
     defer: resetHookDispatcher()
@@ -157,13 +157,17 @@ suite "Metronome dashboard runtime":
     check getHookState(job.id, "alerts").consecutiveFailures == 1
     waitFor executeJob(job.id)
     waitFor drainNotifications()
-    check events == @["failed"]
+    check events.mapIt(it["event"].getStr) == @["failed"]
+    check events[0]["attempts"].getInt == 2
+    check events[0]["consecutiveFailures"].getInt == 2
+    check events[0]["exitCode"].getInt == 7
     job.executionCommand = "true"
     updateJob(job)
     waitFor executeJob(job.id)
     waitFor executeJob(job.id)
     waitFor drainNotifications()
-    check events == @["failed", "recovered"]
+    check events.mapIt(it["event"].getStr) == @["failed", "recovered"]
+    check events[1]["attempts"].getInt == 1
 
   test "scheduled maintenance suppresses at admission and after pre-run delay; manual triggers work":
     let job = commandJob("blackout-job", "printf ok")

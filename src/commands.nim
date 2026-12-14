@@ -9,6 +9,8 @@ export models.MaxCapturedOutput
 const
   ProcessPollMs = 10
   TerminationGraceMs = 200
+  PrivateEnvKeys = ["METRONOME_SECRET_KEY", "METRONOME_SECRET_KEY_FILE",
+    "METRONOME_SMTP_USERNAME", "METRONOME_SMTP_PASSWORD"]
 
 type
   CommandResult* = object
@@ -134,17 +136,17 @@ proc drainPipes(stdoutFd, stderrFd: cint; captured: var CommandResult): bool =
   stdoutEof and stderrEof
 
 proc childEnvironment*(): StringTableRef =
-  ## Copy the host environment, excluding the server's encryption key settings.
+  ## Copy the host environment without server credentials.
   result = newStringTable(modeCaseSensitive)
   for key, value in envPairs():
-    if key notin ["METRONOME_SECRET_KEY", "METRONOME_SECRET_KEY_FILE"]:
+    if key notin PrivateEnvKeys:
       result[key] = value
 
 proc commandEnvironment(spec: CommandSpec): StringTableRef =
   result = if spec.environment == nil: childEnvironment() else: newStringTable(modeCaseSensitive)
   if spec.environment != nil:
     for key, value in spec.environment:
-      if key notin ["METRONOME_SECRET_KEY", "METRONOME_SECRET_KEY_FILE"]:
+      if key notin PrivateEnvKeys:
         result[key] = value
 
 proc envStrings(environment: StringTableRef): seq[string] =
