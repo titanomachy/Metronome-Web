@@ -620,6 +620,18 @@ suite "Production HTTP routes and handlers":
     check payload["recentRuns"][0]["time"].getStr.endsWith("Z")
     check not trends.response.body.contains("stdout")
     check app.request(HttpGet, "/api/jobs/missing/run-trends", session.cookie).response.code == Http404
+    let history = parseHtml(detail.response.body).findAll("section").filterIt(it.attr("id") == "run-history")
+    require history.len == 1
+    let pollUrl = history[0].attr("hx-get")
+    let unchanged = app.request(HttpGet, pollUrl, session.cookie)
+    check unchanged.response.code == Http204
+    check unchanged.response.body.len == 0
+    addRun("ingest_logs", "success", "Another run completed", timestamp(), 42)
+    let refreshed = app.request(HttpGet, pollUrl, session.cookie)
+    check refreshed.response.code == Http200
+    check refreshed.response.body.contains("27 retained attempts")
+    check refreshed.response.body.contains("Page 2 of 2")
+    check app.request(HttpGet, "/partials/jobs/missing/run-history", session.cookie).response.code == Http404
 
   test "log filter pages, polling and safe plain text or JSONL export":
     addLog("tick", "error", "100%_ +\nquoted \"text\"")

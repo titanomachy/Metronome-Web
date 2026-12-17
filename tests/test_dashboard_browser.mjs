@@ -11,6 +11,8 @@ const execute = promisify(execFile);
 const telemetryPaths = ['/partials/server-status', '/partials/scheduler-runtime'];
 const failedPolls = new Set();
 let metricsUnavailable = false;
+let runHistoryUpdated = false;
+let fixtureTimezone = '';
 let reportResult;
 const pathKey = (path) => {
   const url = new URL(path, 'http://localhost');
@@ -41,7 +43,7 @@ const scripts = Object.fromEntries(await Promise.all(Object.entries({
   '/echarts.min.js': 'node_modules/echarts/dist/echarts.min.js',
   '/browser-checks.js': 'tests/dashboard_browser_checks.js',
 }).map(async ([url, file]) => [url, await readFile(file)])));
-const server = createServer((request, response) => {
+const server = createServer(async (request, response) => {
   const route = pathKey(request.url);
   if (scripts[new URL(request.url, 'http://localhost').pathname]) {
     response.setHeader('Content-Type', 'text/javascript');
@@ -60,6 +62,15 @@ const server = createServer((request, response) => {
   } else if (route.startsWith('/fixture/metrics-')) {
     metricsUnavailable = route.endsWith('unavailable');
     response.end('ok');
+  } else if (route === '/fixture/complete-run') {
+    runHistoryUpdated = true;
+    response.writeHead(204).end();
+  } else if (route.startsWith('/partials/jobs/tick/run-history?')) {
+    const args = runHistoryUpdated ? [route, 'run-history-updated'] : [route];
+    const { stdout } = await execute('./build/tests/dashboard_fixture', args, {
+      env: { ...process.env, METRONOME_TIMEZONE: fixtureTimezone },
+    });
+    response.writeHead(stdout ? 200 : 204, { 'Content-Type': 'text/html' }).end(stdout);
   } else if (route.startsWith('/api/system-load')) {
     if (metricsUnavailable) { response.writeHead(503).end(); return; }
     response.setHeader('Content-Type', 'application/json');
@@ -98,6 +109,8 @@ try {
     '/logs?job=tick&level=error&q=100%25_%20%2B&limit=50']) {
     failedPolls.clear();
     metricsUnavailable = false;
+    runHistoryUpdated = false;
+    fixtureTimezone = path === amsterdamPath ? 'Europe/Amsterdam' : '';
     // Let polling, requests and native dialog events finish on the browser's real clock.
     const result = new Promise((resolve) => { reportResult = resolve; });
     const timeout = 45000;

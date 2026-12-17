@@ -126,6 +126,17 @@ proc runOutputPartial(ctx: Context) {.async, gcsafe.} =
   else:
     resp htmlResponse($runOutput(run.get))
 
+proc runHistoryPartial(ctx: Context) {.async, gcsafe.} =
+  let jobId = ctx.getPathParams("id")
+  if not jobExists(jobId):
+    resp plainTextResponse("Unknown job", Http404)
+    return
+  let history = runHistory(jobId, ctx.queryParam("page").parseIntOr(1), ctx.queryParam("version"))
+  if history.isNil:
+    resp plainTextResponse("", Http204)
+  else:
+    resp htmlResponse($history)
+
 proc systemLoadJson(sample: SystemLoadSample): JsonNode =
   %* {"time": sample.sampledAt & "Z", "oneMinute": sample.oneMinute,
     "fiveMinutes": sample.fiveMinutes, "fifteenMinutes": sample.fifteenMinutes,
@@ -1694,6 +1705,7 @@ proc newDashboardApp*(cfg: AppConfig; installShutdownHook = true): Prologue =
   app.addRoute("/jobs/{id}/action", jobAction, HttpPost, middlewares = [requireRole(operator)])
   app.addRoute("/partials/activity", activityPartial, HttpGet)
   app.addRoute("/partials/jobs/runtime", inventoryRuntimePartial, HttpGet)
+  app.addRoute("/partials/jobs/{id}/run-history", runHistoryPartial, HttpGet)
   app.addRoute("/partials/logs", logsPartial, HttpGet)
   app.addRoute("/partials/runs/{id}", runOutputPartial, HttpGet)
   app.addRoute("/partials/server-status", serverStatusPartial, HttpGet)

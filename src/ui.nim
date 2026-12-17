@@ -1,4 +1,4 @@
-import std/[algorithm, json, nativesockets, options, os, sequtils, strformat, strutils, tables, times, uri]
+import std/[algorithm, hashes, json, nativesockets, options, os, sequtils, strformat, strutils, tables, times, uri]
 
 import karax/[karaxdsl, vdom]
 
@@ -1442,10 +1442,18 @@ proc runOutput*(run: Run): VNode =
           span:
             text run.stderr
 
-proc runHistory(jobId: string; requestedPage: int): VNode =
+proc runHistory*(jobId: string; requestedPage: int; knownVersion = ""): VNode =
   let history = recentRunsPage(jobId, requestedPage)
+  # Retained attempts are immutable. Compare the visible IDs as well as the
+  # count, since retention can replace rows without changing the count.
+  let version = $hash((history.page, history.total, history.items.mapIt(it.id), displayTimezoneName()))
+  if version == knownVersion:
+    return nil
+  let pollUrl = "/partials/jobs/" & jobId & "/run-history?" &
+    encodeQuery([("page", $history.page), ("version", version)])
   let pageCount = max(1, (history.total + history.pageSize - 1) div history.pageSize)
-  buildHtml(section(class = "panel run-history", id = "run-history")):
+  buildHtml(section(class = "panel run-history", id = "run-history", `hx-get` = pollUrl,
+      `hx-trigger` = TelemetryPollInterval, `hx-swap` = "outerHTML", `hx-request` = TelemetryRequestOptions)):
     tdiv(class = "panel-header"):
       h3:
         text "Run History"
@@ -1475,12 +1483,13 @@ proc runHistory(jobId: string; requestedPage: int): VNode =
               td:
                 text formatDuration(run.durationMs.float)
               td:
-                button(`type` = "button", class = "ghost-button",
+                button(`type` = "button", class = "ghost-button", id = "inspect-run-" & $run.id,
+                    `hx-preserve` = "",
                     `hx-get` = "/partials/runs/" & $run.id,
                     `hx-target` = "#run-output-" & $run.id, `hx-swap` = "innerHTML",
                     `hx-trigger` = "click once", `aria-controls` = "run-output-" & $run.id):
                   text "Inspect output"
-            tr(id = "run-output-" & $run.id)
+            tr(id = "run-output-" & $run.id, `hx-preserve` = "")
           if history.items.len == 0:
             tr:
               td(colspan = "7", class = "empty-state"):

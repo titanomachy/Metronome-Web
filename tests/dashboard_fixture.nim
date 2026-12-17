@@ -19,6 +19,8 @@ proc main() =
   addLog("atick", "error", "Not selected")
   if paramCount() > 1 and paramStr(2) == "logs-updated":
     addLog("tick", "info", "Refreshed polling entry")
+  if paramCount() > 1 and paramStr(2) == "run-history-updated":
+    addRun("tick", "success", "New run in history", timestamp(), 73)
 
   saveNotificationChannel(NotificationChannel(id: "browser-alerts", name: "Browser alerts", kind: ckCommand, target: "true"))
   replaceJobNotifications("tick", @[JobNotification(channelId: "browser-alerts", failureThreshold: 3)])

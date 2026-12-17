@@ -197,6 +197,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     const input = panel.querySelector('#terminal-command-input');
     const originalEntries = viewport.firstElementChild;
     const jobLogs = panel.id === 'job-terminal';
+    const history = document.getElementById('run-history');
     const orderToggle = panel.querySelector('#job-log-order');
     const logLines = () => [...viewport.querySelectorAll('.log-line')];
     if (jobLogs) {
@@ -330,15 +331,32 @@ document.addEventListener('DOMContentLoaded', async () => {
         'Rollup outcome count missing');
       check(options.series.find((series) => series.name === 'Recent attempts').data.length === 27,
         'Recent duration samples missing');
-      const button = document.querySelector('button[hx-get^="/partials/runs/"]');
+      check(history.isConnected, 'Polling replaced an unchanged history');
+      const buttons = 'button[hx-get^="/partials/runs/"]';
+      const button = history.querySelector(buttons);
       button.click();
-      await until(() => document.querySelector('[data-run-stdout]'));
-      check(document.querySelector('[data-run-stdout]').textContent === '\n<output>\n\nlast\n',
+      await until(() => history.querySelector('[data-run-stdout]'));
+      const output = history.querySelector('[data-run-stdout]');
+      check(output.textContent === '\n<output>\n\nlast\n',
         'Expanded stdout lost whitespace or escaped content');
-      check(document.querySelector('[data-run-stderr]').textContent === '\nproblem\n', 'Expanded stderr missing');
+      check(history.querySelector('[data-run-stderr]').textContent === '\nproblem\n', 'Expanded stderr missing');
       const pageTwo = new URLSearchParams(location.search).get('page') === '2';
-      check(document.querySelectorAll('button[hx-get^="/partials/runs/"]').length === (pageTwo ? 2 : 25),
+      check(history.querySelectorAll(buttons).length === (pageTwo ? 2 : 25),
         'History pagination did not bound rows');
+      await fetch('/fixture/complete-run');
+      const currentHistory = () => document.getElementById('run-history');
+      await until(() => currentHistory().textContent.includes('28 retained attempts'), 'the run history to refresh');
+      const refreshed = currentHistory();
+      check(refreshed.textContent.includes(pageTwo ? 'Page 2 of 2' : 'Page 1 of 2'), 'Polling changed history page');
+      check(refreshed.querySelectorAll(buttons).length === (pageTwo ? 3 : 25), 'Live history broke pagination');
+      if (!pageTwo) {
+        const latest = refreshed.querySelector('tbody tr');
+        check(latest.querySelector('.status-pill').textContent === 'success' && latest.textContent.includes('73ms'),
+          'The new run did not appear at the top');
+        check(latest.querySelector('td').textContent.endsWith(amsterdam ? 'Europe/Amsterdam' : 'UTC'),
+          'The live history ignored the configured timezone');
+      }
+      check(output.isConnected && button.isConnected, 'Polling closed the inspected run output');
     }
   } catch (error) {
     result = error.stack || error.message;
