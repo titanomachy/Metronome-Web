@@ -729,14 +729,24 @@ suite "Production HTTP routes and handlers":
     let initial = runtimeFragment()
     check elementById(initial, "scheduler-state").innerText == "Running"
     check elementById(initial, "execution-slots").innerText == "0" & capacity
+    check elementById(initial, "scheduler-uptime").innerText.endsWith("s")
+    check elementById(initial, "runtime-active").innerText.contains("No active jobs")
+    check elementById(initial, "runtime-total").innerText == "6"
+    check elementById(initial, "runtime-success").innerText == "83.3%"
+    check elementById(initial, "runtime-duration").innerText == "44.7s"
     var job = getJob("tick")
     job.throttleMs = 60_000
     updateJob(job)
     require triggerJob(job.id)
-    check elementById(runtimeFragment(), "execution-slots").innerText == "1" & capacity
+    let busy = runtimeFragment()
+    check elementById(busy, "execution-slots").innerText == "1" & capacity
+    check elementById(busy, "runtime-active").innerText.contains(job.displayName)
+    check busy.contains("""<progress value="1" max="8" """)
     waitFor stopRuntime()
     let stopped = runtimeFragment()
     check elementById(stopped, "scheduler-state").innerText == "Offline"
+    check elementById(stopped, "scheduler-uptime").innerText == "—"
+    check elementById(stopped, "runtime-active").innerText.contains("No active jobs")
     check elementById(stopped, "execution-slots").innerText == "0" & capacity
 
   test "creation persists execution settings and redirects to the live detail":
@@ -814,6 +824,8 @@ suite "Production HTTP routes and handlers":
     let fragment = app.request(HttpGet, "/partials/scheduler-runtime", session.cookie).response.body
     check elementById(fragment, "execution-slots").innerText == "1 / 1"
     check elementById(fragment, "queued-executions").innerText == "1 / 1"
+    check elementById(fragment, "runtime-active").innerText.count(job.displayName) == 1
+    check fragment.count("""<progress value="1" max="1" """) == 2
     check stopJob(job.id)
     waitFor stopRuntime()
     check schedulerStatus().queuedCount == 0

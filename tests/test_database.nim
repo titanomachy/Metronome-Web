@@ -208,7 +208,11 @@ suite "Metronome dashboard persistence":
     for (status, duration) in [("success", 10), ("failed", 20), ("timeout", 30), ("cancelled", 0)]:
       db.exec("""INSERT INTO runs(job_id, started_at, completed_at, status, duration_ms)
         VALUES ('tick', '2030-01-02T03:04:05', '2030-01-02T04:05:06', ?, ?)""", status, duration)
+    check dailyRunStats("2030-01-02T04:05:05") == (0, 0, 0)
+    check dailyRunStats("2030-01-03T04:05:06") == (4, 1, 60)
+    check dailyRunStats("2030-01-03T04:05:07") == (0, 0, 0)
     pruneHistory("2030-01-12T04:05:06")
+    check dailyRunStats("2030-01-03T04:00:00") == (4, 1, 60)
     check recentRuns(10, "tick").len == 0
     let rollups = jobRunRollups("tick", asOf = "2030-01-12T04:05:06")
     require rollups.len == 1

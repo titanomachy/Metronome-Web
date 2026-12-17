@@ -30,6 +30,7 @@ type
 
   CommandExecution = ref object
     jobId: string
+    label: string
     grantId: string
     source: ExecutionSource
     reserved: bool
@@ -69,6 +70,7 @@ type
 var
   beaters {.threadvar.}: Table[string, Beater]
   runtimeStarted {.threadvar.}: bool
+  runtimeStartTime {.threadvar.}: MonoTime
   runtimeStopping {.threadvar.}: bool
   liveBeaters {.threadvar.}: seq[LiveBeater]
   executions {.threadvar.}: seq[CommandExecution]
@@ -307,7 +309,8 @@ proc enqueueOrLaunch(job: Job): Option[CommandExecution] =
     executions.countIt(it.jobId == job.id and not it.reserved and not it.control.cancelled) else: 0
   if not canLaunch and queuedCount() - supersededQueued >= cfg.maxQueueSize: return
   if job.id.len > 0 and job.overlapPolicy == opCancelPrevious: cancelCommands(job.id)
-  let execution = CommandExecution(jobId: job.id, reserved: canLaunch, control: CommandControl())
+  let execution = CommandExecution(jobId: job.id, label: job.displayName,
+    reserved: canLaunch, control: CommandControl())
   executions.add(execution)
   reserveAvailableSlots()
   some(execution)
@@ -371,6 +374,7 @@ proc executeGrantedJob*(req: GrantedExecutionRequest): Future[GrantedExecutionRe
     executions.add(execution)
   else:
     execution.grantId = req.grant.id
+  execution.label = req.job.displayName
 
   defer:
     executions.keepItIf(it != execution)
@@ -531,6 +535,7 @@ proc initRuntime*() =
   beaters = initTable[string, Beater]()
   for job in listJobs():
     registerJob(job)
+  runtimeStartTime = getMonoTime()
   runtimeStarted = true
   for beater in beaters.values:
     startBeater(beater)
@@ -561,6 +566,17 @@ proc schedulerStatus*(): tuple[running: bool; occupiedSlots, queuedCount, maxSlo
   ## Reservations include pre-run/jitter/retry waits and process reaping.
   let cfg = activeAppConfig()
   (runtimeStarted, occupiedSlots(), queuedCount(), cfg.maxConcurrentCommands, cfg.maxQueueSize)
+
+proc schedulerUptime*(): int64 =
+  if runtimeStarted:
+    result = (getMonoTime() - runtimeStartTime).inSeconds
+
+proc jobsUsingSlots*(): seq[string] =
+  for execution in executions:
+    if execution.reserved:
+      result.add(if execution.label.len > 0: execution.label
+                 elif execution.jobId.len > 0: execution.jobId
+                 else: "Workflow node")
 
 proc runtimeState*(jobId: string; savedState: JobState): JobState =
   if not beaters.hasKey(jobId):

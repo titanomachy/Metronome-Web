@@ -1236,6 +1236,33 @@ proc jobStats*(asOf = "now"): tuple[total, running, paused, failed: int] {.gcsaf
       WHERE latest_failure >= strftime('%Y-%m-%dT%H:%M:%S', ?, '-1 day')
     """, asOf).get.fromDb(int)
 
+proc dailyRunStats*(asOf = "now"): tuple[total, succeeded, durationMs: int] {.gcsafe.} =
+  ## Use hourly summaries even after detail pruning. Only the partial hour
+  ## at the start needs retained attempts for live data. Historical queries
+  ## also use details for the last hour to exclude later completions.
+  {.cast(gcsafe).}:
+    result = databaseConnection().one("""
+      WITH reference(stamp) AS (VALUES (?)), bounds AS (
+        SELECT strftime('%Y-%m-%dT%H:%M:%S', stamp, '-24 hours') AS cutoff,
+               strftime('%Y-%m-%dT%H:00:00', stamp, '-23 hours', '-1 second') AS first_hour,
+               strftime('%Y-%m-%dT%H:00:00', stamp,
+                 CASE WHEN stamp = 'now' THEN '+1 hour' ELSE '+0 hours' END) AS end_hour,
+               strftime('%Y-%m-%dT%H:%M:%S', stamp) AS until_time
+        FROM reference
+      ), attempts AS (
+        SELECT succeeded + failed + timed_out + cancelled AS count,
+               succeeded, duration_ms_sum AS duration
+        FROM run_rollups, bounds WHERE bucket_hour >= first_hour AND bucket_hour < end_hour
+        UNION ALL
+        SELECT 1, status = 'success', duration_ms FROM runs, bounds
+        WHERE ((completed_at >= cutoff AND completed_at < first_hour)
+            OR (completed_at >= end_hour AND completed_at <= until_time))
+          AND status IN ('success', 'failed', 'timeout', 'cancelled')
+      )
+      SELECT COALESCE(SUM(count), 0), COALESCE(SUM(succeeded), 0),
+             COALESCE(SUM(duration), 0) FROM attempts
+    """, asOf).get.unpack((int, int, int))
+
 proc runTotals*(jobId: string): tuple[total, failed: int; avgDuration: float] {.gcsafe.} =
   ## Aggregate all executions tracked since migration, including retained
   ## history backfilled when upgrading an existing database.

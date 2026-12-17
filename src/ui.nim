@@ -557,28 +557,69 @@ proc loadChart(): VNode =
       span(id = "system-load-meta"):
         text "Collecting host metrics..."
 
+proc formatUptime(seconds: int64): string =
+  let hours = seconds div 3600
+  let minutes = seconds div 60 mod 60
+  if hours >= 24: &"{hours div 24}d {hours mod 24}h {minutes}m"
+  elif hours > 0: &"{hours}h {minutes}m"
+  else: &"{minutes}m {seconds mod 60}s"
+
+proc runtimeCapacity(id, label: string; used, limit: int): VNode =
+  buildHtml(tdiv(class = "runtime-capacity")):
+    span:
+      text label
+    strong(id = id):
+      text &"{used} / {limit}"
+    if limit > 0:
+      progress(value = $used, max = $limit, `aria-label` = label)
+    else:
+      span(class = "runtime-disabled"):
+        text "Queue disabled"
+
+proc runtimeMetric(id, label, value: string): VNode =
+  buildHtml(tdiv(class = "runtime-metric")):
+    span:
+      text label
+    strong(id = id):
+      text value
+
 proc schedulerRuntimeCard*(): VNode =
   let status = schedulerStatus()
+  let stats = dailyRunStats()
+  let active = jobsUsingSlots()
+  let rate = if stats.total == 0: "—" else: &"{100.0 * stats.succeeded.float / stats.total.float:.1f}%"
+  let average = if stats.total == 0: "—" else: formatDuration(stats.durationMs / stats.total)
   buildHtml(section(class = "panel runtime-card", id = "scheduler-runtime",
       `hx-get` = "/partials/scheduler-runtime", `hx-trigger` = TelemetryPollInterval,
       `hx-swap` = "outerHTML", `hx-request` = TelemetryRequestOptions,
       `data-telemetry-poll` = "")):
     h3(class = "eyebrow"):
       text "SCHEDULER RUNTIME"
-    tdiv(class = "runtime-state", `data-telemetry-value` = ""):
-      statusDot(if status.running: "dot dot-running" else: "dot dot-stopped")
-      strong(id = "scheduler-state"):
-        text (if status.running: "Running" else: "Offline")
-    tdiv(class = "runtime-capacity", `data-telemetry-value` = ""):
-      span:
-        text "Execution slots in use"
-      strong(id = "execution-slots"):
-        text &"{status.occupiedSlots} / {status.maxSlots}"
-    tdiv(class = "runtime-capacity", `data-telemetry-value` = ""):
-      span:
-        text "Queued executions"
-      strong(id = "queued-executions"):
-        text &"{status.queuedCount} / {status.maxQueue}"
+    tdiv(class = "runtime-details", `data-telemetry-value` = ""):
+      tdiv(class = "runtime-state"):
+        statusDot(if status.running: "dot dot-running" else: "dot dot-stopped")
+        strong(id = "scheduler-state"):
+          text (if status.running: "Running" else: "Offline")
+        runtimeMetric("scheduler-uptime", "Uptime", if status.running: formatUptime(schedulerUptime()) else: "—")
+      tdiv(class = "runtime-history"):
+        h4(class = "eyebrow"):
+          text "JOB ATTEMPTS · LAST 24H"
+        tdiv(class = "runtime-metrics"):
+          runtimeMetric("runtime-total", "Executions", $stats.total)
+          runtimeMetric("runtime-success", "Success rate", rate)
+          runtimeMetric("runtime-duration", "Avg. duration", average)
+      runtimeCapacity("execution-slots", "Execution slots in use", status.occupiedSlots, status.maxSlots)
+      runtimeCapacity("queued-executions", "Queued executions", status.queuedCount, status.maxQueue)
+      tdiv(class = "runtime-active", id = "runtime-active"):
+        h4(class = "eyebrow"):
+          text "JOBS USING SLOTS"
+        if active.len == 0:
+          span:
+            text "No active jobs"
+        for name in active:
+          span(class = "runtime-job"):
+            statusDot()
+            text name
     telemetryUnavailable()
 
 proc nextFireSummary(jobs: seq[Job]): tuple[value, caption: string] =

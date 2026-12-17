@@ -2,7 +2,7 @@
 
 [![Nim line coverage](https://titanomachy.github.io/Metronome-Web/coverage.svg)](https://github.com/titanomachy/Metronome-Web/actions/workflows/coverage.yml)
 
-![Metronome Web dashboard with host metrics, scheduler status, and recent job activity](./assets/screenshot-metronome-dashboard.png)
+![Metronome Web dashboard with host metrics, scheduler uptime, 24-hour job statistics, and live execution capacity](./assets/screenshot-metronome-dashboard.png)
 
 A web scheduler dashboard for [Metronome](https://github.com/titanomachy/Metronome).
 
@@ -180,6 +180,7 @@ Every job can run on schedule or on demand via **Trigger Now**, with an optional
 | Schedule jitter | `0` ms | Random `0..86400000` ms delay before scheduled launches |
 | Pre-run delay | `0` ms | Wait before command launch (applies to scheduled and manual runs; timeout starts after launch) |
 
+- **Scheduler Runtime** refreshes every five seconds. Uptime starts when the scheduler starts. The 24-hour totals, success rate and average duration include completed job attempts, counting retries separately. Jobs using slots can be waiting through a delay or retry. Short jobs may finish between refreshes.
 - **Concurrency**: 8 execution slots and a 64-entry FIFO queue by default (configurable in `[runtime]`). Full queues return HTTP 409 on manual triggers and log skipped scheduled runs.
 - **Output capture**: `stdin` is closed; `stdout` and `stderr` each retain up to 16 KiB with newlines preserved.
 - **Lifecycle**: **Pause** lets running commands finish; **Stop**, configuration replacement, and `SIGINT`/`SIGTERM` shutdown cancel active commands, queued entries, and pending delays cleanly before closing SQLite. Saving a stopped job in the editor restarts it.

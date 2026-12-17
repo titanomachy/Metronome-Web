@@ -669,9 +669,24 @@
   .load-card-footer { @apply flex flex-wrap items-center justify-between gap-2 border-t border-border pt-3 font-mono text-[9px] font-bold tracking-wider text-muted; }
   .load-card-footer > span:first-child { @apply flex items-center gap-2 text-green; }
   .runtime-card { @apply flex min-h-40 min-w-0 flex-col p-4 sm:p-5; }
-  .runtime-state { @apply mb-4 mt-3 flex items-center gap-3 text-2xl sm:mb-5 sm:mt-4 sm:text-3xl; }
-  .runtime-capacity { @apply mt-auto flex flex-wrap justify-between gap-2 border-t border-border pt-3 text-sm text-muted; }
+  .runtime-details { @apply mt-4 flex flex-1 flex-col justify-between gap-5; }
+  .runtime-state { @apply flex flex-wrap items-center gap-3 text-2xl sm:text-3xl; }
+  .runtime-state .runtime-metric { @apply ml-auto items-end; }
+  .runtime-state .runtime-metric strong { @apply text-base; }
+  .runtime-history { @apply border-y border-border py-5; }
+  .runtime-metrics { @apply mt-4 grid grid-cols-3 gap-2; }
+  .runtime-metric { @apply flex flex-col justify-between gap-1 text-xs text-muted; }
+  .runtime-metric strong { @apply font-mono text-lg text-cyan sm:text-xl; overflow-wrap: anywhere; }
+  .runtime-capacity { @apply flex flex-wrap justify-between gap-2 text-sm text-muted; }
   .runtime-capacity strong { @apply font-mono text-white; }
+  .runtime-capacity progress { @apply h-2 w-full appearance-none overflow-hidden rounded-full bg-surface-lowest; }
+  .runtime-capacity progress::-webkit-progress-bar { @apply bg-surface-lowest; }
+  .runtime-capacity progress::-webkit-progress-value { @apply rounded-full bg-cyan; }
+  .runtime-capacity progress::-moz-progress-bar { @apply rounded-full bg-cyan; }
+  .runtime-disabled { @apply w-full text-xs; }
+  .runtime-active { @apply flex flex-wrap items-center gap-3 border-t border-border pt-5 text-sm text-muted; }
+  .runtime-active h4 { @apply w-full; }
+  .runtime-job { @apply flex min-w-0 items-center gap-2 rounded bg-surface-lowest px-3 py-2 font-mono text-xs text-ink; overflow-wrap: anywhere; }
   .dot { @apply inline-block size-2 shrink-0 rounded-full; }
   .dot-running { @apply bg-green; box-shadow: 0 0 10px color-mix(in srgb, var(--color-green) 48%, transparent); }
   .dot-paused { @apply bg-yellow; }
