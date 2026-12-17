@@ -202,9 +202,11 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (jobLogs) {
       check(orderToggle?.textContent.includes('Newest first'), 'Job log order toggle must start newest first');
       check(logLines()[0].textContent.endsWith('Literal 100%_ + failure'), 'Newest log must start at the top');
+      check(originalEntries.firstElementChild.matches('.listening'), 'Listening status must start at the top');
       orderToggle.click();
       check(orderToggle.textContent.includes('Oldest first'), 'Job log order toggle did not show oldest first');
       check(logLines().at(-1).textContent.endsWith('Literal 100%_ + failure'), 'Oldest first did not reverse the logs');
+      check(originalEntries.lastElementChild.matches('.listening'), 'Oldest first must move the listening status to the bottom');
     }
     const footer = document.getElementById('server-status');
     const identity = document.getElementById('server-identity');
@@ -242,11 +244,14 @@ document.addEventListener('DOMContentLoaded', async () => {
     check(viewport.firstElementChild !== originalEntries, 'Entries did not refresh');
     check(viewport.scrollTop === scrollTop, 'Scroll position changed');
     if (jobLogs) {
+      const refreshedEntries = viewport.firstElementChild;
       check(orderToggle.textContent.includes('Oldest first'), 'Polling reset the job log order toggle');
       check(logLines().at(-1).textContent.endsWith('Refreshed polling entry'), 'New log did not go to the bottom');
+      check(refreshedEntries.lastElementChild.matches('.listening'), 'Polling moved the listening status away from the bottom');
       orderToggle.click();
       check(orderToggle.textContent.includes('Newest first'), 'Job log order toggle did not return to newest first');
       check(logLines()[0].textContent.endsWith('Refreshed polling entry'), 'Newest first did not put the new log on top');
+      check(refreshedEntries.firstElementChild.matches('.listening'), 'Newest first must move the listening status back to the top');
     }
     if (input) {
       check(panel.querySelector('#terminal-command-input') === input, 'Command input replaced');

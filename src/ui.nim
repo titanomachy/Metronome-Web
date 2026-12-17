@@ -456,12 +456,16 @@ proc logEntries*(jobId = ""; polling = true; filter = LogFilter()): VNode =
   if jobId.len > 0: selected.jobId = jobId
   var entries = filteredLogs(selected)
   if jobId.len == 0: entries.reverse()
+  let listening = buildHtml(p(class = "listening")):
+    text "Listening for events..."
   result = buildHtml(tdiv(class = "log-entries",
       id = if jobId.len > 0: "job-log-entries" else: "runtime-log-entries")):
+    if jobId.len > 0:
+      listening
     for entry in entries:
       logLine(entry)
-    p(class = "listening"):
-      text "Listening for events..."
+    if jobId.len == 0:
+      listening
   if polling:
     discard result.setAttrs({
       "hx-get": "/partials/logs" & logFilterQuery(selected) &

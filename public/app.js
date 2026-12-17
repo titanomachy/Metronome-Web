@@ -960,17 +960,18 @@
     const label = toggle.querySelector('[data-log-order-label]');
     let newestFirst = true;
 
-    const reverseLines = (entries) => {
-      entries.prepend(...Array.from(entries.querySelectorAll('.log-line')).reverse());
+    const reverseEntries = (entries) => {
+      const reversed = Array.from(entries.children).reverse();
+      entries.append(...reversed);
     };
 
     toggle.addEventListener('click', () => {
       newestFirst = !newestFirst;
       label.textContent = newestFirst ? 'Newest first' : 'Oldest first';
-      reverseLines(panel.querySelector('#job-log-entries'));
+      reverseEntries(panel.querySelector('#job-log-entries'));
     });
     panel.addEventListener('htmx:afterSwap', ({ target }) => {
-      if (!newestFirst && target.id === 'job-log-entries') reverseLines(target);
+      if (!newestFirst && target.id === 'job-log-entries') reverseEntries(target);
     });
   };
 
