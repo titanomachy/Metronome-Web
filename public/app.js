@@ -953,10 +953,32 @@
     window.setInterval(update, 1000);
   };
 
+  const initializeJobLogOrder = () => {
+    const toggle = document.getElementById('job-log-order');
+    if (!toggle) return;
+    const panel = document.getElementById('job-terminal');
+    const label = toggle.querySelector('[data-log-order-label]');
+    let newestFirst = true;
+
+    const reverseLines = (entries) => {
+      entries.prepend(...Array.from(entries.querySelectorAll('.log-line')).reverse());
+    };
+
+    toggle.addEventListener('click', () => {
+      newestFirst = !newestFirst;
+      label.textContent = newestFirst ? 'Newest first' : 'Oldest first';
+      reverseLines(panel.querySelector('#job-log-entries'));
+    });
+    panel.addEventListener('htmx:afterSwap', ({ target }) => {
+      if (!newestFirst && target.id === 'job-log-entries') reverseLines(target);
+    });
+  };
+
   const initializeUi = () => {
     initializeNavigationDrawer();
     initializeMobileSearch();
     initializeInventoryCountdowns();
+    initializeJobLogOrder();
     refreshFormUi();
   };
 

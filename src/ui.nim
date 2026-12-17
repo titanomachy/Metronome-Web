@@ -1,4 +1,4 @@
-import std/[json, nativesockets, options, os, sequtils, strformat, strutils, tables, times, uri]
+import std/[algorithm, json, nativesockets, options, os, sequtils, strformat, strutils, tables, times, uri]
 
 import karax/[karaxdsl, vdom]
 
@@ -454,11 +454,12 @@ proc logEntries*(jobId = ""; polling = true; filter = LogFilter()): VNode =
   ## must remain mounted so refreshes preserve scrolling, focus, and typed text.
   var selected = filter
   if jobId.len > 0: selected.jobId = jobId
-  let entries = filteredLogs(selected)
+  var entries = filteredLogs(selected)
+  if jobId.len == 0: entries.reverse()
   result = buildHtml(tdiv(class = "log-entries",
       id = if jobId.len > 0: "job-log-entries" else: "runtime-log-entries")):
-    for i in countdown(entries.high, 0):
-      logLine(entries[i])
+    for entry in entries:
+      logLine(entry)
     p(class = "listening"):
       text "Listening for events..."
   if polling:
@@ -491,6 +492,12 @@ proc logsPanel*(jobId = ""; polling = true; csrf = ""; terminalOutput = "";
       span(class = "eyebrow"):
         text (if jobId.len > 0: "JOB RUNTIME LOGS" else: "RUNTIME LOGS")
       tdiv(class = "terminal-tools"):
+        if jobId.len > 0:
+          button(id = "job-log-order", `type` = "button", title = "Reverse log order",
+              `aria-controls` = "job-log-entries"):
+            icon("swap_vert")
+            span(`data-log-order-label` = ""):
+              text "Newest first"
         a(href = "/logs/export" & exportQuery & exportSeparator & "format=text", title = "Download filtered text logs"):
           icon("download")
           text "Text"

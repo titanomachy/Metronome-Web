@@ -24,10 +24,13 @@ const paths = ['/secrets', '/jobs', '/jobs?tag=ops', '/notifications', '/mainten
   '/partials/logs?job=tick&level=error&q=100%25_%20%2B&limit=50&scope=global',
   '/logs/export?job=tick&level=error&q=100%25_%20%2B&limit=50&format=jsonl',
   ...telemetryPaths];
-const pages = Object.fromEntries(await Promise.all(paths.map(async (path) =>
-  [pathKey(path), (await execute('./build/tests/dashboard_fixture', [path], {
+const pages = Object.fromEntries(await Promise.all(paths.map(async (path) => {
+  const args = path === '/partials/logs?job=tick' ? [path, 'logs-updated'] : [path];
+  const { stdout } = await execute('./build/tests/dashboard_fixture', args, {
     env: { ...process.env, METRONOME_TIMEZONE: path === amsterdamPath ? 'Europe/Amsterdam' : '' },
-  })).stdout])));
+  });
+  return [pathKey(path), stdout];
+})));
 const jobRuntimeUpdates = Object.fromEntries(await Promise.all(['/jobs', '/jobs?tag=ops'].map(async (path) => {
   const poll = pages[path].match(/hx-get="(\/partials\/jobs\/runtime\?[^"]+)"/)[1];
   return [pathKey(poll), (await execute('./build/tests/dashboard_fixture', [poll, 'jobs-updated'])).stdout];

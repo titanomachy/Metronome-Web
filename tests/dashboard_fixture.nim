@@ -17,6 +17,8 @@ proc main() =
       stdout: "\n<output>\n\nlast\n", stderr: "\nproblem\n"))
   addLog("tick", "error", "Literal 100%_ + failure")
   addLog("atick", "error", "Not selected")
+  if paramCount() > 1 and paramStr(2) == "logs-updated":
+    addLog("tick", "info", "Refreshed polling entry")
 
   saveNotificationChannel(NotificationChannel(id: "browser-alerts", name: "Browser alerts", kind: ckCommand, target: "true"))
   replaceJobNotifications("tick", @[JobNotification(channelId: "browser-alerts", failureThreshold: 3)])

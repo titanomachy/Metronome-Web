@@ -632,7 +632,7 @@
   .window-yellow { @apply bg-yellow/60; }
   .window-green { @apply bg-green/60; }
   .terminal-tools { @apply ml-auto flex items-center gap-2 text-xs text-muted; }
-  .terminal-tools a {
+  .terminal-tools a, .terminal-tools button {
     @apply inline-flex items-center gap-1 rounded-sm border border-border/60 bg-surface-container px-2.5 py-1.5 font-mono text-[11px] text-[#b9caca] transition-colors hover:border-cyan hover:text-white;
     min-block-size: var(--target-size);
   }

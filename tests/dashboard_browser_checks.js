@@ -196,6 +196,16 @@ document.addEventListener('DOMContentLoaded', async () => {
     const viewport = panel.querySelector('.terminal-content');
     const input = panel.querySelector('#terminal-command-input');
     const originalEntries = viewport.firstElementChild;
+    const jobLogs = panel.id === 'job-terminal';
+    const orderToggle = panel.querySelector('#job-log-order');
+    const logLines = () => [...viewport.querySelectorAll('.log-line')];
+    if (jobLogs) {
+      check(orderToggle?.textContent.includes('Newest first'), 'Job log order toggle must start newest first');
+      check(logLines()[0].textContent.endsWith('Literal 100%_ + failure'), 'Newest log must start at the top');
+      orderToggle.click();
+      check(orderToggle.textContent.includes('Oldest first'), 'Job log order toggle did not show oldest first');
+      check(logLines().at(-1).textContent.endsWith('Literal 100%_ + failure'), 'Oldest first did not reverse the logs');
+    }
     const footer = document.getElementById('server-status');
     const identity = document.getElementById('server-identity');
     const runtime = document.getElementById('scheduler-runtime');
@@ -231,6 +241,13 @@ document.addEventListener('DOMContentLoaded', async () => {
     check(panel.querySelector('.terminal-content') === viewport, 'Scroll viewport replaced');
     check(viewport.firstElementChild !== originalEntries, 'Entries did not refresh');
     check(viewport.scrollTop === scrollTop, 'Scroll position changed');
+    if (jobLogs) {
+      check(orderToggle.textContent.includes('Oldest first'), 'Polling reset the job log order toggle');
+      check(logLines().at(-1).textContent.endsWith('Refreshed polling entry'), 'New log did not go to the bottom');
+      orderToggle.click();
+      check(orderToggle.textContent.includes('Newest first'), 'Job log order toggle did not return to newest first');
+      check(logLines()[0].textContent.endsWith('Refreshed polling entry'), 'Newest first did not put the new log on top');
+    }
     if (input) {
       check(panel.querySelector('#terminal-command-input') === input, 'Command input replaced');
       check(document.activeElement === input, 'Command focus lost');
