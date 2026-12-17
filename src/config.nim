@@ -507,6 +507,16 @@ proc displayTimezoneName*(): string =
   let name = activeAppConfig().timezoneName
   if name.len > 0: name else: "UTC"
 
+proc formatDisplayTimestamp*(value: string; pattern = "yyyy-MM-dd HH:mm:ss"): string =
+  if value.len == 0:
+    return ""
+  try:
+    let raw = if value.endsWith("Z"): value[0 ..< value.high] else: value
+    let stamp = parse(raw, "yyyy-MM-dd'T'HH:mm:ss", utc())
+    stamp.inZone(activeTimezone().get(utc())).format(pattern) & " " & displayTimezoneName()
+  except TimeParseError:
+    value
+
 proc loadConfigFileOnly*(path: string): AppConfig =
   ## Parse a .cfg file onto built-in defaults without applying env or CLI overrides.
   result = defaultAppConfig()

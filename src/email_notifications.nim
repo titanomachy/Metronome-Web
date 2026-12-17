@@ -73,6 +73,11 @@ proc smtpPassword(secretName: string): string =
     raise newException(ValueError, "The configured SMTP password secret was not found")
   decryptSecret(secret.get)
 
+proc formatRfc2822Date(dt: DateTime): string =
+  let offset = dt.format("zzz")
+  let zoneOffset = if offset == "Z": "+0000" else: offset.replace(":", "")
+  dt.format("ddd, dd MMM yyyy HH:mm:ss ") & zoneOffset
+
 proc emailMessage(sender: string; recipients: seq[string]; payload: JsonNode): string =
   let target = payload["targetKey"].getStr
   let event = parseEnum[HookEvent](payload["event"].getStr)
@@ -93,9 +98,10 @@ proc emailMessage(sender: string; recipients: seq[string]; payload: JsonNode): s
   let body = if hasJobSummary:
     title & "\r\n" & payload["message"].getStr.replace("\n", "\r\n")
   else:
-    [summary, "Target: " & target, "Time: " & payload["time"].getStr].join("\r\n")
+    [summary, "Target: " & target, "Time: " & formatDisplayTimestamp(payload["time"].getStr)].join("\r\n")
+  let dateHeader = formatRfc2822Date(now().inZone(activeTimezone().get(utc())))
   ["From: " & sender, "To: " & recipients.join(",\r\n "), "Subject: " & subject,
-    "Date: " & now().utc.format("ddd, dd MMM yyyy HH:mm:ss") & " +0000",
+    "Date: " & dateHeader,
     "MIME-Version: 1.0", "Content-Type: text/plain; charset=us-ascii", "", body, ""].join("\r\n")
 
 proc environmentRelay(): SmtpRelay =

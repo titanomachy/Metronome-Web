@@ -1,7 +1,7 @@
 ## Offline lifecycle, persistence and delivery-boundary regressions.
 import std/[asyncdispatch, asyncnet, base64, json, net, options, os, osproc, sequtils, strformat,
-  strutils, tempfiles, times, unittest]
-import ../src/[config, database, models, notifications, secrets]
+  strtabs, strutils, tempfiles, times, unittest]
+import ../src/[config, database, email_notifications, models, notifications, secrets]
 
 var dispatched: seq[JsonNode]
 proc mockDispatch(channel: NotificationChannel; payload: JsonNode): Future[HookResult] {.async, gcsafe.} =
@@ -426,3 +426,86 @@ printf '127.0.0.1 STREAM %s\n' "$2"
     let failed = recentNotificationDeliveries()[0]
     check failed.status == "failed"
     check failed.detail.contains("METRONOME_SMTP_HOST")
+
+  test "notifications and email messages format display timestamps in the configured timezone":
+    var cfg = defaultAppConfig()
+    cfg.timezoneName = "Europe/Amsterdam"
+    setActiveConfig(cfg)
+    let firstFailure = dateTime(2030, mJan, 1, 10, 0, 0, zone = utc()).toTime
+    let secondFailure = dateTime(2030, mJan, 1, 10, 5, 0, zone = utc()).toTime
+    emitJobEvent("tick", heFailed, observedAt = firstFailure)
+    emitJobEvent("tick", heFailed, observedAt = secondFailure)
+    waitFor drainNotifications()
+    require dispatched.len == 1
+    check dispatched[0]["time"].getStr == "2030-01-01T10:05:00Z"
+    check dispatched[0]["failedSince"].getStr == "2030-01-01T10:00:00Z"
+    let msg = dispatched[0]["message"].getStr
+    check msg.contains("Time: 2030-01-01 11:05:00 Europe/Amsterdam")
+    check msg.contains("First failure: 2030-01-01 11:00:00 Europe/Amsterdam")
+
+    let emailChannel = NotificationChannel(id: "alerts", name: "Email", kind: ckEmail,
+      target: "ops@example.test",
+      smtp: SmtpRelay(host: "127.0.0.1", port: "465", tls: "implicit", sender: "metronome@example.test"))
+    let spec = emailCommand(emailChannel, dispatched[0], HookTimeoutMs)
+    let rawEmail = spec.environment["METRONOME_SMTP_MESSAGE"]
+    check rawEmail.contains("Time: 2030-01-01 11:05:00 Europe/Amsterdam")
+    check rawEmail.contains("First failure: 2030-01-01 11:00:00 Europe/Amsterdam")
+    check (rawEmail.contains(" +0100\r\n") or rawEmail.contains(" +0200\r\n"))
+
+    let testSpec = emailCommand(emailChannel, %*{"schemaVersion": 1, "targetKey": "channel-test",
+      "jobId": "", "event": $heTest, "time": "2030-07-01T10:00:00Z"}, HookTimeoutMs)
+    check testSpec.environment["METRONOME_SMTP_MESSAGE"].contains("Time: 2030-07-01 12:00:00 Europe/Amsterdam")
+
+  test "failed delivery reverts failure state per channel without breaking recovery":
+    saveNotificationChannel(NotificationChannel(id: "email", name: "Email",
+      kind: ckEmail, target: "ops@example.test"))
+    replaceJobNotifications("tick", @[
+      JobNotification(channelId: "alerts", failureThreshold: 1),
+      JobNotification(channelId: "email", failureThreshold: 1)])
+    var emailShouldFail = true
+    var delivered: seq[(string, string)] = @[]
+    setHookDispatcher(proc(channel: NotificationChannel; payload: JsonNode): Future[HookResult] {.async, gcsafe.} =
+      {.cast(gcsafe).}:
+        if channel.id == "email" and emailShouldFail:
+          return HookResult(status: "failed", detail: "SMTP delivery failed (curl exit 7)")
+        delivered.add((channel.id, payload["event"].getStr))
+      return HookResult(status: "success", detail: "ok"))
+
+    let t0 = dateTime(2030, mJan, 1, 10, 0, 0, zone = utc()).toTime
+    # First failure: alerts succeeds, email fails -> only email reverts inFailureState
+    emitJobEvent("tick", heFailed, observedAt = t0)
+    waitFor drainNotifications()
+    check getHookState("tick", "alerts").inFailureState
+    check not getHookState("tick", "email").inFailureState
+    check delivered == @[("alerts", "failed")]
+
+    # Immediate recovery: alerts receives recovered, email does not receive an orphaned recovered
+    emitJobEvent("tick", heSuccess, observedAt = t0 + initDuration(minutes = 1))
+    waitFor drainNotifications()
+    check not getHookState("tick", "alerts").inFailureState
+    check not getHookState("tick", "email").inFailureState
+    check delivered == @[("alerts", "failed"), ("alerts", "recovered")]
+
+    # New outage: email fails on first attempt, succeeds on second failure, then recovers cleanly
+    delivered = @[]
+    emitJobEvent("tick", heFailed, observedAt = t0 + initDuration(minutes = 5))
+    waitFor drainNotifications()
+    check delivered == @[("alerts", "failed")]
+    check not getHookState("tick", "email").inFailureState
+
+    emailShouldFail = false
+    emitJobEvent("tick", heFailed, observedAt = t0 + initDuration(minutes = 6))
+    waitFor drainNotifications()
+    check delivered == @[("alerts", "failed"), ("email", "failed")]
+    check getHookState("tick", "email").inFailureState
+
+    # Third consecutive failure must not duplicate alerts or email once delivered
+    emitJobEvent("tick", heFailed, observedAt = t0 + initDuration(minutes = 7))
+    waitFor drainNotifications()
+    check delivered == @[("alerts", "failed"), ("email", "failed")]
+
+    # Recovery notifies both channels that delivered the failure
+    emitJobEvent("tick", heSuccess, observedAt = t0 + initDuration(minutes = 8))
+    waitFor drainNotifications()
+    check delivered == @[("alerts", "failed"), ("email", "failed"),
+      ("alerts", "recovered"), ("email", "recovered")]

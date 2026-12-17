@@ -14,7 +14,8 @@ type
     status*, detail*: string
   HookDispatcher* = proc(channel: NotificationChannel; payload: JsonNode): Future[HookResult] {.closure, gcsafe.}
   HookTask = ref object
-    channelId, jobId, workflowId: string
+    channelId, jobId, workflowId, notifiedAt: string
+    failureEdge: bool
     control: CommandControl
     socket: Option[AsyncSocket]
     discardDelivery: bool
@@ -209,6 +210,18 @@ proc sendEmail(channel: NotificationChannel; payload: JsonNode; task: HookTask):
     return HookResult(status: "failed", detail: "Could not start SMTP transport (curl)")
   return HookResult(status: "failed", detail: "SMTP delivery failed (curl exit " & $output.exitCode.get(-1) & ")")
 
+proc revertFailedEdgeState(channelId, jobId, workflowId, notifiedAt: string) =
+  if jobId.len > 0 and jobExists(jobId):
+    var state = getHookState(jobId, channelId)
+    if state.inFailureState and state.lastNotifiedAt == notifiedAt:
+      state.inFailureState = false
+      saveHookState(jobId, channelId, state)
+  elif workflowId.len > 0 and getWorkflow(workflowId).isSome:
+    var state = workflowHookState(workflowId, channelId)
+    if state.inFailureState and state.lastNotifiedAt == notifiedAt:
+      state.inFailureState = false
+      saveWorkflowHookState(workflowId, channelId, state)
+
 proc deliver(channel: NotificationChannel; payload: JsonNode; task: HookTask) {.async.} =
   var outcome: HookResult
   try:
@@ -228,19 +241,25 @@ proc deliver(channel: NotificationChannel; payload: JsonNode; task: HookTask) {.
       addNotificationDelivery(NotificationDelivery(channelId: channel.id,
         targetKey: payload["targetKey"].getStr, eventKind: payload["event"].getStr,
         status: outcome.status, detail: outcome.detail), task.jobId, task.workflowId)
+      if task.failureEdge and outcome.status != "success":
+        revertFailedEdgeState(channel.id, task.jobId, task.workflowId, task.notifiedAt)
   except CatchableError:
     logHookWarning(task.jobId, "Could not persist notification delivery")
   finally:
     tasks.keepItIf(it != task)
 
-proc dispatchHook(channel: NotificationChannel; payload: JsonNode; jobId = ""; workflowId = "") =
+proc dispatchHook(channel: NotificationChannel; payload: JsonNode; jobId = ""; workflowId = "";
+    notifiedAt = ""; failureEdge = false) =
   if not channel.enabled: return
   if tasks.len >= MaxActiveHooks:
     addNotificationDelivery(NotificationDelivery(channelId: channel.id,
       targetKey: payload["targetKey"].getStr, eventKind: payload["event"].getStr,
       status: "failed", detail: "Hook capacity exhausted"), jobId, workflowId)
+    if failureEdge:
+      revertFailedEdgeState(channel.id, jobId, workflowId, notifiedAt)
     return
-  let task = HookTask(channelId: channel.id, jobId: jobId, workflowId: workflowId, control: CommandControl())
+  let task = HookTask(channelId: channel.id, jobId: jobId, workflowId: workflowId,
+    notifiedAt: notifiedAt, failureEdge: failureEdge, control: CommandControl())
   tasks.add(task)
   task.future = deliver(channel, payload, task)
 
@@ -255,7 +274,7 @@ proc jobHookPayload(job: Job; event: HookEvent; observedAt: string): JsonNode =
     of heTest: "Test notification"
   %*{"schemaVersion": 1, "targetKey": "job:" & job.id, "jobId": job.id,
     "jobName": job.displayName, "event": $event, "time": observedAt & "Z",
-    "title": summary & " - " & job.displayName, "message": "Time: " & observedAt & "Z"}
+    "title": summary & " - " & job.displayName, "message": "Time: " & formatDisplayTimestamp(observedAt)}
 
 proc addFailureDetails(payload: JsonNode; failedSince, observedAt: string; failureCount: int64) =
   let timeFormat = "yyyy-MM-dd'T'HH:mm:ss"
@@ -265,7 +284,7 @@ proc addFailureDetails(payload: JsonNode; failedSince, observedAt: string; failu
   payload["failureDurationSeconds"] = %seconds
   payload["consecutiveFailures"] = %failureCount
   var message = payload["message"].getStr
-  message.add("\nFirst failure: " & failedSince & "Z")
+  message.add("\nFirst failure: " & formatDisplayTimestamp(failedSince))
   if payload["event"].getStr == $heRecovered:
     let duration = if seconds == 0: "0 seconds" else: $initDuration(seconds = seconds)
     message.add("\nFailed for: " & duration)
@@ -314,7 +333,8 @@ proc emitJobEvent*(jobId: string; event: HookEvent; run = none(Run); observedAt 
           if streak.failedSince.len > 0:
             addFailureDetails(payload, streak.failedSince, instant, streak.consecutiveFailures)
           if run.isSome: addExecutionDetails(payload, run.get)
-        dispatchHook(channel.get, payload.copy, jobId)
+        dispatchHook(channel.get, payload.copy, jobId,
+          notifiedAt = instant, failureEdge = edge.get in [heFailed, heTimeout, heLaunchError])
   except CatchableError:
     logHookWarning(jobId, "Lifecycle hook evaluation failed")
 
@@ -322,17 +342,19 @@ proc emitWorkflowEvent*(workflowId: string; event: HookEvent) =
   ## One event per settled workflow, sharing the job threshold/recovery policy.
   ## Payloads contain identity/status only, never commands or captured output.
   try:
+    let instant = timestamp()
     for hook in workflowNotifications(workflowId):
       var state = workflowHookState(workflowId, hook.channelId)
       let edge = advanceHookState(state, hook, event)
       let channel = getNotificationChannel(hook.channelId)
       if edge.isSome and channel.isSome and channel.get.enabled and
-          not workflowMaintenancePolicy(workflowId).suppressHooks:
-        state.lastNotifiedAt = timestamp()
+          not workflowMaintenancePolicy(workflowId, instant).suppressHooks:
+        state.lastNotifiedAt = instant
         saveWorkflowHookState(workflowId, hook.channelId, state)
         dispatchHook(channel.get, %*{"schemaVersion": 1,
           "targetKey": "workflow:" & workflowId, "workflowId": workflowId,
-          "event": $edge.get, "time": timestamp() & "Z"}, workflowId = workflowId)
+          "event": $edge.get, "time": instant & "Z"}, workflowId = workflowId,
+          notifiedAt = instant, failureEdge = edge.get in [heFailed, heTimeout, heLaunchError])
       else:
         saveWorkflowHookState(workflowId, hook.channelId, state)
   except CatchableError:
