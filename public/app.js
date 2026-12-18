@@ -630,6 +630,22 @@
     let confirmed = false;
 
     const selectedCheckboxes = () => selectable.filter((cb) => cb.checked);
+    const groupForm = document.getElementById('jobs-group-form');
+    if (groupForm) {
+      const { group_choice: choice, group_label: label, group_color: color } = groupForm.elements;
+      const syncGroup = () => {
+        label.hidden = label.disabled = choice.value !== ':new';
+        color.hidden = color.disabled = choice.value === ':remove';
+        color.value = choice.selectedOptions[0].dataset.color || 'cyan';
+        color.className = 'group-' + color.value;
+      };
+      choice.addEventListener('change', syncGroup);
+      color.addEventListener('change', () => { color.className = 'group-' + color.value; });
+      groupForm.addEventListener('formdata', ({ formData }) => {
+        for (const cb of selectedCheckboxes()) formData.append('job_ids', cb.value);
+      });
+      syncGroup();
+    }
 
     const syncSelection = () => {
       const selected = selectedCheckboxes();
@@ -637,6 +653,7 @@
       const allSelected = selectable.length > 0 && count === selectable.length;
       const noun = count === 1 ? 'job' : 'jobs';
 
+      if (groupForm) groupForm.querySelector('button').disabled = count === 0;
       if (countEl) countEl.textContent = `${count} ${noun} selected`;
       if (bar) bar.classList.toggle('has-selection', count > 0);
       if (selectAll) {

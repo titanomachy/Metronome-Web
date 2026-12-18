@@ -1199,6 +1199,24 @@ scheduler schedules:
     check app.request(HttpPost, path, session.cookie, session.token,
       fields = [("confirm", id)]).response.code == Http404
 
+  test "inventory groups support protected batch assignment, filtering and removal":
+    const route = "/jobs/batch/group?sort=-name"
+    const fields = [("group_choice", ":new"), ("group_label", "Ops team"), ("group_color", "violet")]
+    check app.request(HttpPost, route, session.cookie, fields = fields).response.code == Http403
+    let saved = app.request(HttpPost, route, session.cookie, session.token,
+      fields = fields, body = "job_ids=tick&job_ids=index-sweep")
+    check saved.response.code == Http303
+    check saved.response.headers["location"][0].contains("sort=-name")
+    let html = app.request(HttpGet, "/jobs?group=Ops%20team&sort=-name", session.cookie).response.body
+    check html.count("job-group group-violet") == 2
+    check html.find(">tick</a>") < html.find(">index-sweep</a>")
+    check not html.contains(">atick</a>")
+    check app.request(HttpPost, route, session.cookie, session.token,
+      fields = [("group_choice", ":remove"), ("job_ids", "tick")]).response.code == Http303
+    let ungrouped = app.request(HttpGet, "/jobs?group=%3Anone", session.cookie).response.body
+    check ungrouped.contains(">tick</a>")
+    check not ungrouped.contains(">index-sweep</a>")
+
   test "batch delete removes multiple selected jobs, preserves filters, and skips workflow-linked jobs":
     check app.request(HttpPost, "/jobs/batch-delete", session.cookie,
       fields = [("confirm", "batch-delete"), ("job_ids", "tick")]).response.code == Http403

@@ -397,13 +397,13 @@
   }
 
   /* Jobs Inventory */
-  .jobs-page { @apply flex flex-col lg:min-h-[calc(100vh-10rem)]; }
+  .jobs-page { container-type: inline-size; @apply flex flex-col lg:min-h-[calc(100vh-10rem)]; }
   .jobs-overview-header {
-    @apply flex flex-col justify-between gap-4 rounded-lg border border-border bg-surface-low p-4 sm:gap-5 sm:p-6 xl:flex-row xl:items-end;
+    @apply flex flex-col justify-between gap-4 rounded-lg border border-border bg-surface-low p-4 sm:gap-5 sm:p-6;
   }
   .jobs-overview-heading h1 { @apply m-0 text-2xl font-bold tracking-tight text-white sm:text-3xl lg:text-4xl; }
   .jobs-overview-heading p { @apply mb-0 mt-1.5 max-w-lg text-sm text-muted sm:mt-2; }
-  .jobs-toolbar { @apply flex w-full flex-col items-stretch gap-3 sm:flex-row sm:flex-wrap sm:items-center sm:gap-3 xl:w-auto; }
+  .jobs-toolbar { @apply min-w-0 flex w-full flex-col items-stretch gap-3 sm:flex-row sm:flex-wrap sm:items-center sm:gap-3 xl:w-auto; }
   .inventory-status-filters {
     @apply flex w-full flex-wrap gap-1 rounded-sm border border-border bg-surface-container p-1 sm:w-auto;
   }
@@ -412,12 +412,12 @@
     min-block-size: var(--target-size);
   }
   .inventory-filter-active { @apply border-border bg-surface-highest text-white; }
-  .inventory-type-form { @apply m-0 flex w-full flex-wrap items-center gap-2 sm:w-auto; }
+  .inventory-type-form { @apply min-w-0 max-w-full m-0 flex w-full flex-wrap items-center gap-2 sm:w-auto; }
   .inventory-type-form input[name="tag"] {
     @apply min-w-0 flex-1 rounded-sm border border-border bg-surface-container px-3 py-2 text-base text-white placeholder:text-muted focus:border-cyan focus:ring-0 sm:w-36 sm:flex-initial sm:text-sm;
     min-block-size: var(--target-size);
   }
-  .inventory-type-filter { @apply relative w-full sm:w-auto; }
+  .inventory-type-filter { @apply relative min-w-0 w-full sm:w-52; }
   .inventory-type-filter select {
     @apply w-full appearance-none rounded-sm border border-border bg-surface-container py-2 pl-3.5 pr-10 text-base text-white focus:border-cyan focus:ring-0 sm:min-w-52 sm:text-sm;
     min-block-size: var(--target-size);
@@ -432,7 +432,7 @@
   .inventory-quick-add .material-symbols-outlined { @apply text-base; }
   .inventory-panel { @apply flex flex-1 flex-col overflow-hidden rounded-lg border border-border bg-surface-container md:min-h-[560px]; }
   .jobs-batch-bar {
-    @apply flex flex-col gap-3 border-b border-border bg-surface-low px-4 py-3 transition-colors sm:flex-row sm:items-center sm:justify-between sm:px-6;
+    @apply flex-wrap flex flex-col gap-3 border-b border-border bg-surface-low px-4 py-3 transition-colors sm:flex-row sm:items-center sm:justify-between sm:px-6;
   }
   .jobs-batch-bar.has-selection {
     background: color-mix(in srgb, var(--color-cyan) 7%, var(--color-surface-low));
@@ -481,8 +481,34 @@
   .inventory-row-selected:hover {
     background: color-mix(in srgb, var(--color-cyan) 12%, transparent);
   }
-  .inventory-job-name { @apply flex items-center gap-3; }
-  .inventory-job-name a { @apply min-w-0 break-words font-mono text-[13px] text-white hover:text-cyan; }
+  .inventory-sort-link { @apply inline-flex items-center gap-1 hover:text-cyan; }
+  .inventory-sort-link + .inventory-sort-link { margin-left: 1.25rem; }
+  .inventory-sort-link span { @apply text-sm text-cyan; }
+  .inventory-sort-menu { display: none; }
+  #jobs-group-form { @apply m-0 flex min-w-0 max-w-full flex-wrap items-center gap-2; }
+  #jobs-group-form input, #jobs-group-form select {
+    @apply w-36 min-w-0 rounded-sm border border-border bg-surface-container px-2 py-2 text-base text-white sm:text-sm;
+    min-block-size: var(--target-size);
+  }
+  #jobs-group-form select[name="group_color"] { border-left: 6px solid var(--group-color); }
+  #jobs-group-form button:disabled { @apply cursor-not-allowed opacity-50; }
+  .group-cyan { --group-color: #5de8e9; }
+  .group-blue { --group-color: #90bfff; }
+  .group-violet { --group-color: #c4a7ff; }
+  .group-pink { --group-color: #ffa3cc; }
+  .group-amber { --group-color: #ffd27b; }
+  .group-green { --group-color: #82e9ae; }
+  .job-group {
+    @apply max-w-full rounded-full border px-2.5 py-0.5 text-xs font-medium;
+    overflow-wrap: anywhere;
+    color: var(--group-color);
+    border-color: color-mix(in srgb, currentColor 35%, transparent);
+    background: color-mix(in srgb, currentColor 9%, transparent);
+  }
+  .inventory-job-name { @apply relative flex flex-wrap items-center gap-x-3 gap-y-1.5 pl-6; }
+  .inventory-job-name .inventory-state-dot { @apply absolute left-0 top-1; }
+  .inventory-job-name a, .job-tags span, .inventory-schedule { overflow-wrap: anywhere; }
+  .inventory-job-name a { @apply min-w-0 font-mono text-[13px] text-white hover:text-cyan; }
   .inventory-state-dot { @apply block size-3 shrink-0 rounded-full; }
   .inventory-state-running { @apply bg-green; box-shadow: 0 0 10px color-mix(in srgb, var(--color-green) 55%, transparent); }
   .inventory-state-paused { @apply bg-yellow; box-shadow: 0 0 10px color-mix(in srgb, var(--color-yellow) 45%, transparent); }
@@ -535,7 +561,11 @@
   .inventory-page-disabled { @apply cursor-not-allowed opacity-40 hover:bg-surface-container hover:text-[#b9caca]; }
 
   /* Responsive stacked job cards for Jobs Inventory on narrow containers */
-  @container (width < 760px) {
+  @container (width < 922px) {
+    .inventory-sort-menu { display: block; }
+    #jobs-group-form > :is(input, select, button) { flex: 1 1 10rem; }
+  }
+  @container (width < 920px) {
     .inventory-table {
       min-width: 0;
     }

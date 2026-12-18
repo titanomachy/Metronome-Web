@@ -29,6 +29,7 @@ proc main() =
 
   putEnv("METRONOME_SECRET_KEY", repeat("ab", 32))
   saveEncryptedSecret(encryptSecret("browser-token", "browser-private-value"))
+  assignJobGroup(@["tick"], "Production monitoring", "blue", false)
   replaceJobOrganization("tick", JobOrganization(tags: @["ops"],
     environment: @[EnvBinding(key: "REGION", value: "eu=west")],
     secretRefs: @[SecretRef(envKey: "TOKEN", secretName: "browser-token")]))

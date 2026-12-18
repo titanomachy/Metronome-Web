@@ -114,6 +114,37 @@ suite "Metronome dashboard UI":
       check links[0].innerText == "JOBS"
       check links[0].attr("href") == "/jobs"
 
+  test "group badges share colors, escape labels and survive invalid assignments":
+    assignJobGroup(@["tick"], "Ops & <DB>", "amber", false)
+    assignJobGroup(@["index-sweep"], "Ops & <DB>", "green", false)
+    expect ValueError:
+      assignJobGroup(@["tick", "unknown-job"], "Other", "pink", false)
+    expect ValueError:
+      assignJobGroup(@["tick"], "Other", "invalid", false)
+    let page = parseHtml(jobsPage(role = viewer, view = inventoryView("Ops & <DB>", "group")))
+    let badges = page.findAll("span").filterIt(it.attr("class") == "job-group group-green")
+    require badges.len == 2
+    check badges.allIt(it.innerText == "Ops & <DB>")
+    check page.findAll("form").allIt(it.attr("id") != "jobs-group-form")
+    check page.findAll("a").anyIt(it.attr("href").contains("sort=-group"))
+
+  test "inventory sorts numeric schedules before pagination and keeps the selected group":
+    var ids: seq[string]
+    for n in 1..30:
+      let id = "interval-" & $n
+      ids.add(id)
+      insertJob(Job(id: id, kind: jkInterval, intervalSeconds: n,
+        expression: "every " & $n & " seconds", state: jsRunning))
+    assignJobGroup(ids, "Timers", "cyan", false)
+    let page = parseHtml(jobsPage(page = 2, view = inventoryView("Timers", "-schedule")))
+    let names = page.findAll("div").filterIt(it.attr("class") == "inventory-job-name")
+    require names.len == 5
+    check names[0].findAll("a")[0].innerText == "interval-5"
+    check names[^1].findAll("a")[0].innerText == "interval-1"
+    check page.findAll("th").anyIt(it.attr("aria-sort") == "descending")
+    check page.findAll("a").anyIt(it.innerText == "Previous" and
+      it.attr("href").contains("group=Timers&sort=-schedule"))
+
   test "inventory actions retain filters and the displayed pagination page":
     for index in 1 .. 30:
       insertJob(Job(id: "paged-" & $index, kind: jkInterval,

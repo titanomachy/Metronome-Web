@@ -791,32 +791,47 @@ proc inventoryRuntimeUpdates*(jobIds: openArray[string]): string =
       node.setAttr("hx-swap-oob", "outerHTML")
       result.add($node)
 
-proc inventoryQuery(query, statusFilter, kindFilter: string; page: int; tag = ""): string =
+type InventoryView* = object
+  group, sort: string
+
+const InventoryColumns = [("name", "Job ID / Name"), ("group", "Group"),
+  ("type", "Type"), ("schedule", "Schedule"), ("next", "Next fire time"),
+  ("status", "Last run status")]
+
+proc inventoryView*(group, sort: string): InventoryView =
+  result.group = group
+  for (key, _) in InventoryColumns:
+    if sort == key or sort == "-" & key: result.sort = sort
+
+proc inventoryQuery(query, statusFilter, kindFilter: string; page: int; tag = ""; view = InventoryView()): string =
   result = encodeQuery([("q", query), ("status", statusFilter),
     ("kind", kindFilter), ("page", $page)])
   if tag.len > 0: result.add("&" & encodeQuery([("tag", tag)]))
 
-proc jobsHref*(query, statusFilter, kindFilter: string; page: int; tag = ""): string =
-  ## Local inventory URL preserving only search, status, kind, page and exact tag.
-  "/jobs?" & inventoryQuery(query, statusFilter, kindFilter, page, tag)
+  if view.group.len > 0: result.add("&" & encodeQuery([("group", view.group)]))
+  if view.sort.len > 0: result.add("&" & encodeQuery([("sort", view.sort)]))
+
+proc jobsHref*(query, statusFilter, kindFilter: string; page: int; tag = ""; view = InventoryView()): string =
+  ## Local inventory URL preserving filters and sort order.
+  "/jobs?" & inventoryQuery(query, statusFilter, kindFilter, page, tag, view)
 
 proc statusFilterLink(label, value, query, selectedStatus,
-    selectedKind: string; tag: string): VNode =
+    selectedKind: string; tag: string; view: InventoryView): VNode =
   let activeClass = if value == selectedStatus: " inventory-filter-active" else: ""
   buildHtml(a(class = "inventory-filter" & activeClass,
-      href = jobsHref(query, value, selectedKind, 1, tag))):
+      href = jobsHref(query, value, selectedKind, 1, tag, view))):
     text label
 
-proc statusFilters(query, selectedStatus, selectedKind, tag: string): VNode =
+proc statusFilters(query, selectedStatus, selectedKind, tag: string; view: InventoryView): VNode =
   result = buildHtml(nav(class = "inventory-status-filters")):
-    statusFilterLink("All", "all", query, selectedStatus, selectedKind, tag)
-    statusFilterLink("Running", "running", query, selectedStatus, selectedKind, tag)
-    statusFilterLink("Paused", "paused", query, selectedStatus, selectedKind, tag)
-    statusFilterLink("Stopped", "stopped", query, selectedStatus, selectedKind, tag)
-    statusFilterLink("Failed", "failed", query, selectedStatus, selectedKind, tag)
+    statusFilterLink("All", "all", query, selectedStatus, selectedKind, tag, view)
+    statusFilterLink("Running", "running", query, selectedStatus, selectedKind, tag, view)
+    statusFilterLink("Paused", "paused", query, selectedStatus, selectedKind, tag, view)
+    statusFilterLink("Stopped", "stopped", query, selectedStatus, selectedKind, tag, view)
+    statusFilterLink("Failed", "failed", query, selectedStatus, selectedKind, tag, view)
   result.setAttr("aria-label", "Filter jobs by status")
 
-proc kindFilterOption(value, label, selectedKind: string): VNode =
+proc filterOption(value, label, selectedKind: string): VNode =
   result = buildHtml(option(value = value)):
     text label
   if value == selectedKind:
@@ -824,11 +839,11 @@ proc kindFilterOption(value, label, selectedKind: string): VNode =
 
 proc kindFilterSelect(selectedKind: string): VNode =
   result = buildHtml(select(name = "kind")):
-    kindFilterOption("all", "All Scheduler Types", selectedKind)
-    kindFilterOption("cron", "Cron", selectedKind)
-    kindFilterOption("interval", "Interval", selectedKind)
-    kindFilterOption("timer", "Timer", selectedKind)
-    kindFilterOption("one-shot", "One-shot", selectedKind)
+    filterOption("all", "All Scheduler Types", selectedKind)
+    filterOption("cron", "Cron", selectedKind)
+    filterOption("interval", "Interval", selectedKind)
+    filterOption("timer", "Timer", selectedKind)
+    filterOption("one-shot", "One-shot", selectedKind)
   result.setAttr("aria-label", "Filter by scheduler type")
   result.setAttr("data-auto-submit", "true")
 
@@ -994,7 +1009,29 @@ proc inventoryJobCheckbox(job: Job; deletable: bool): VNode =
     result.setAttr("disabled", "disabled")
     result.setAttr("aria-label", "Read-only shared job " & job.displayName)
 
-proc batchDeleteBar(returnQuery, csrf: string; deletableCount: int): VNode =
+proc groupForm(returnQuery, csrf: string; labels: seq[string];
+    colors: Table[string, string]): VNode =
+  buildHtml(form(id = "jobs-group-form", `method` = "post",
+      action = "/jobs/batch/group?" & returnQuery)):
+    csrfField(csrf)
+    select(name = "group_choice", `aria-label` = "Assign group"):
+      option(value = ":new"):
+        text "New group"
+      for label in labels:
+        option(value = label, `data-color` = colors[label]):
+          text label
+      option(value = ":remove"):
+        text "Remove from group"
+    input(name = "group_label", placeholder = "Group label", maxlength = "48",
+      `aria-label` = "New group label", required = "required")
+    select(name = "group_color", `aria-label` = "Color for the whole group"):
+      for color in GroupColors:
+        option(value = color):
+          text color.capitalizeAscii()
+    button(class = "ghost-button", `type` = "submit"):
+      text "Apply group"
+
+proc batchDeleteBar(returnQuery, csrf: string; deletableCount: int; labels: seq[string]; colors: Table[string, string]): VNode =
   let selectPageBtn = buildHtml(button(class = "ghost-button jobs-batch-helper",
       `type` = "button")):
     text "Select page"
@@ -1020,6 +1057,7 @@ proc batchDeleteBar(returnQuery, csrf: string; deletableCount: int): VNode =
       tdiv(class = "jobs-batch-helpers"):
         selectPageBtn
         clearBtn
+    groupForm(returnQuery, csrf, labels, colors)
     form(id = "jobs-batch-delete-form", class = "jobs-batch-form", `method` = "post",
         action = "/jobs/batch-delete?" & returnQuery):
       csrfField(csrf)
@@ -1053,7 +1091,7 @@ proc batchDeleteDialog(): VNode =
 
 proc jobsInventory*(query = ""; statusFilter = "all"; kindFilter = "all";
     requestedPage = 1; csrf = ""; role = admin; tag = ""; notice = "";
-    error = ""): VNode =
+    error = ""; view = InventoryView()): VNode =
   ## Filter by running, paused, stopped, or failed (latest failure/timeout on a
   ## running job). A missing or unrecognized result is pending, never success.
   let selectedStatus = if statusFilter in ["running", "paused", "stopped", "failed"]:
@@ -1061,6 +1099,13 @@ proc jobsInventory*(query = ""; statusFilter = "all"; kindFilter = "all";
   let selectedKind = if kindFilter in ["cron", "interval", "timer", "one-shot"]:
       kindFilter else: "all"
   let latest = latestByJob(latestRuns())
+  let groups = inventoryGroups()
+  var colors: Table[string, string]
+  for group in groups.values: colors[group.label] = group.color
+  let labels = toSeq(colors.keys).sorted()
+  let sortKey = view.sort.strip(chars = {'-'})
+  let descending = view.sort.startsWith("-")
+  var keys: Table[string, tuple[number: int64, value: string]]
   var filtered: seq[Job]
   for job in listJobs(query, tag):
     if selectedStatus != "all" and
@@ -1068,13 +1113,55 @@ proc jobsInventory*(query = ""; statusFilter = "all"; kindFilter = "all";
       continue
     if selectedKind != "all" and $job.kind != selectedKind:
       continue
+    let label = groups.getOrDefault(job.id).label
+    if view.group == ":none":
+      if label.len > 0: continue
+    elif view.group.len > 0 and label != view.group: continue
     filtered.add(job)
+    if sortKey.len > 0:
+      var number = 0'i64
+      var value = ""
+      case sortKey
+      of "name": value = job.displayName
+      of "group": value = label
+      of "type": value = job.kind.jobKindName()
+      of "schedule":
+        number = job.intervalSeconds.int64
+        value = job.expression
+      of "next":
+        let fire = runtime.nextRun(job.id)
+        number = if fire.isSome: fire.get.toTime.toUnix else: high(int64)
+      of "status": value = inventoryResult(runtimeState(job), latest.getOrDefault(job.id).status).label
+      keys[job.id] = (number, value.toLowerAscii)
+  if sortKey.len > 0:
+    filtered.sort(proc(a, b: Job): int =
+      result = cmp(keys[a.id], keys[b.id])
+      if descending: result = -result
+      if result == 0: result = cmp(a.displayName, b.displayName))
 
   let pageCount = max(1, (filtered.len + JobsPerPage - 1) div JobsPerPage)
   let page = min(max(requestedPage, 1), pageCount)
   let startIndex = (page - 1) * JobsPerPage
   let endIndex = min(startIndex + JobsPerPage, filtered.len)
-  let returnQuery = inventoryQuery(query, selectedStatus, selectedKind, page, tag)
+  let returnQuery = inventoryQuery(query, selectedStatus, selectedKind, page, tag, view)
+  proc sortLink(key, title: string): VNode =
+    let active = key == sortKey
+    let target = inventoryView(view.group, if active and not descending: "-" & key else: key)
+    buildHtml(a(class = "inventory-sort-link",
+        href = jobsHref(query, selectedStatus, selectedKind, 1, tag, target))):
+      text title.toUpperAscii()
+      span(`aria-hidden` = "true"):
+        text (if not active: "↕" elif descending: "↓" else: "↑")
+
+  proc sortHeader(key, title: string): VNode =
+    result = buildHtml(th):
+      sortLink(key, title)
+      if key == "name":
+        sortLink("group", "Group")
+    result.setAttr("scope", "col")
+    if key == sortKey or (key == "name" and sortKey == "group"):
+      result.setAttr("aria-sort", if descending: "descending" else: "ascending")
+
   let cfg = activeAppConfig()
   let syncState = safeClusterSyncState()
   let diag = clusterSyncDiagnostics(cfg)
@@ -1101,10 +1188,26 @@ proc jobsInventory*(query = ""; statusFilter = "all"; kindFilter = "all";
         p:
           text "Manage, monitor, and execute scheduled tasks."
       tdiv(class = "jobs-toolbar"):
-        statusFilters(query, selectedStatus, selectedKind, tag)
+        statusFilters(query, selectedStatus, selectedKind, tag, view)
         form(id = "jobs-filter-form", class = "inventory-type-form", `method` = "get",
             action = "/jobs"):
           input(`type` = "hidden", name = "status", value = selectedStatus)
+          tdiv(class = "inventory-type-filter"):
+            select(name = "group", `aria-label` = "Filter by group", `data-auto-submit` = "true"):
+              filterOption("", "All groups", view.group)
+              filterOption(":none", "Ungrouped", view.group)
+              for label in labels:
+                filterOption(label, label, view.group)
+              if view.group.len > 0 and view.group != ":none" and view.group notin colors:
+                filterOption(view.group, view.group, view.group)
+            icon("arrow_drop_down")
+          tdiv(class = "inventory-type-filter inventory-sort-menu"):
+            select(name = "sort", `aria-label` = "Sort jobs", `data-auto-submit` = "true"):
+              filterOption("", "Default order", view.sort)
+              for (key, title) in InventoryColumns:
+                filterOption(key, title & " ↑", view.sort)
+                filterOption("-" & key, title & " ↓", view.sort)
+            icon("arrow_drop_down")
           input(`type` = "text", name = "tag", value = tag, placeholder = "Exact tag", `aria-label` = "Filter by tag")
           button(class = "ghost-button", `type` = "submit"):
             text "Filter"
@@ -1139,16 +1242,16 @@ proc jobsInventory*(query = ""; statusFilter = "all"; kindFilter = "all";
           `hx-get` = "/partials/jobs/runtime?" & encodeQuery([("ids", visibleIds.join(","))]),
           `hx-trigger` = InventoryPollInterval, `hx-swap` = "none", `hx-request` = TelemetryRequestOptions)
       if showSelection and filtered.len > 0:
-        batchDeleteBar(returnQuery, csrf, deletableCount)
+        batchDeleteBar(returnQuery, csrf, deletableCount, labels, colors)
       tdiv(class = "inventory-table-scroll", tabindex = "0", role = "region", `aria-label` = "Jobs inventory"):
         table(class = "inventory-table"):
           thead:
             tr:
               if showSelection:
                 inventorySelectHeaderCell(deletableCount)
-              for label in ["JOB ID / NAME", "TYPE", "SCHEDULE", "NEXT FIRE TIME",
-                  "LAST RUN STATUS"]:
-                inventoryHeaderCell(label)
+              for (key, title) in InventoryColumns:
+                if key != "group":
+                  sortHeader(key, title)
               if showActions:
                 inventoryHeaderCell("ACTIONS", "inventory-actions-heading")
           tbody:
@@ -1172,10 +1275,14 @@ proc jobsInventory*(query = ""; statusFilter = "all"; kindFilter = "all";
                     td(class = "inventory-cell-select"):
                       inventoryJobCheckbox(job, deletable)
                   td(class = "inventory-cell-job"):
+                    let group = groups.getOrDefault(job.id)
                     tdiv(class = "inventory-job-name"):
                       span(class = "inventory-state-dot inventory-state-" & category)
                       a(href = "/jobs/" & job.id):
                         text job.displayName
+                      if group.label.len > 0:
+                        span(class = "job-group group-" & group.color):
+                          text group.label
                     tdiv(class = "job-tags"):
                       if job.isClusterManaged:
                         let gs = grantSummaries.getOrDefault(job.id)
@@ -1224,14 +1331,14 @@ proc jobsInventory*(query = ""; statusFilter = "all"; kindFilter = "all";
         tdiv:
           if page > 1:
             a(class = "inventory-page-link",
-              href = jobsHref(query, selectedStatus, selectedKind, page - 1, tag)):
+              href = jobsHref(query, selectedStatus, selectedKind, page - 1, tag, view)):
               text "Previous"
           else:
             span(class = "inventory-page-link inventory-page-disabled"):
               text "Previous"
           if page < pageCount:
             a(class = "inventory-page-link",
-              href = jobsHref(query, selectedStatus, selectedKind, page + 1, tag)):
+              href = jobsHref(query, selectedStatus, selectedKind, page + 1, tag, view)):
               text "Next"
           else:
             span(class = "inventory-page-link inventory-page-disabled"):
@@ -1241,9 +1348,9 @@ proc jobsInventory*(query = ""; statusFilter = "all"; kindFilter = "all";
 
 proc jobsPage*(query = ""; statusFilter = "all"; kindFilter = "all";
     page = 1; csrf = ""; role = admin; user = ""; tag = ""; notice = "";
-    error = ""): string =
+    error = ""; view = InventoryView()): string =
   document("Jobs Inventory", "jobs",
-    jobsInventory(query, statusFilter, kindFilter, page, csrf, role, tag, notice, error),
+    jobsInventory(query, statusFilter, kindFilter, page, csrf, role, tag, notice, error, view),
     searchForm = "jobs-filter-form", searchValue = query,
     topbarTitle = "Scheduler Dashboard", role = role, csrf = csrf, user = user)
 

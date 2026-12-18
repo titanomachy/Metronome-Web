@@ -176,12 +176,13 @@ proc systemLoadApi(ctx: Context) {.async, gcsafe.} =
     "cpuCount": cpuCount, "samples": samples, "latest": latest
   })
 
-proc inventoryFilters(ctx: Context): tuple[query, status, kind, tag: string; page: int] =
+proc inventoryFilters(ctx: Context): tuple[query, status, kind, tag: string; page: int; view: InventoryView] =
   (ctx.queryParam("q").strip(),
     ctx.queryParam("status", "all").strip().toLowerAscii(),
     ctx.queryParam("kind", "all").strip().toLowerAscii(),
     ctx.queryParam("tag").strip(),
-    max(1, ctx.queryParam("page", "1").parseIntOr(1)))
+    max(1, ctx.queryParam("page", "1").parseIntOr(1)),
+    inventoryView(ctx.queryParam("group"), ctx.queryParam("sort")))
 
 proc formatBatchDeleteNotice(deleted, skipped, blocked: int): string =
   let noun = if deleted == 1: "job" else: "jobs"
@@ -211,7 +212,7 @@ proc jobsOverview(ctx: Context) {.async, gcsafe.} =
     else:
       ""
   resp htmlResponse(jobsPage(filters.query, filters.status, filters.kind,
-    filters.page, ctx.csrfToken(), ctx.requestRole(), ctx.requestUser(), tag = filters.tag,
+    filters.page, ctx.csrfToken(), ctx.requestRole(), ctx.requestUser(), tag = filters.tag, view = filters.view,
     notice = notice))
 
 proc jobDetail(ctx: Context) {.async, gcsafe.} =
@@ -780,7 +781,7 @@ proc jobAction(ctx: Context) {.async, gcsafe.} =
     if ctx.queryParam("return", "") == "jobs":
       let filters = ctx.inventoryFilters()
       resp redirect(jobsHref(filters.query, filters.status, filters.kind,
-        filters.page, filters.tag), Http303)
+        filters.page, filters.tag, filters.view), Http303)
     else:
       let job = getJob(id)
       let status = jobStatus(job)
@@ -794,7 +795,7 @@ proc jobAction(ctx: Context) {.async, gcsafe.} =
   elif ctx.queryParam("return", "") == "jobs":
     let filters = ctx.inventoryFilters()
     resp redirect(jobsHref(filters.query, filters.status, filters.kind,
-      filters.page, filters.tag), Http303)
+      filters.page, filters.tag, filters.view), Http303)
   else:
     let job = getJob(id)
     let status = jobStatus(job)
@@ -815,10 +816,10 @@ proc bulkJobAction(ctx: Context) {.async, gcsafe.} =
       ctx.recordAudit(AuditEntry(action: "jobs." & action, targetType: "jobs",
         targetId: job.id, detail: "Bulk action"))
     else: inc rejected
-  let href = jobsHref(filters.query, filters.status, filters.kind, filters.page, filters.tag)
+  let href = jobsHref(filters.query, filters.status, filters.kind, filters.page, filters.tag, filters.view)
   if applied == 0:
     resp htmlResponse(jobsPage(filters.query, filters.status, filters.kind, filters.page,
-      ctx.csrfToken(), ctx.requestRole(), ctx.requestUser(), tag = filters.tag,
+      ctx.csrfToken(), ctx.requestRole(), ctx.requestUser(), tag = filters.tag, view = filters.view,
       notice = "Bulk action: 0 applied, " & $rejected & " rejected. No eligible jobs."), Http409)
   else:
     resp redirect(href & "&applied=" & $applied & "&rejected=" & $rejected, Http303)
@@ -840,6 +841,30 @@ proc extractSubmittedJobIds(ctx: Context): seq[string] =
     let raw = ctx.getFormParams("job_ids")
     if raw.len > 0:
       appendUniqueJobIds(raw, seen, result)
+
+proc groupJobs(ctx: Context) {.async, gcsafe.} =
+  let filters = ctx.inventoryFilters()
+  let ids = ctx.extractSubmittedJobIds()
+  let choice = ctx.getFormParams("group_choice")
+  let label = case choice
+    of ":remove": ""
+    of ":new": ctx.getFormParams("group_label").strip
+    else: choice
+  let cfg = activeAppConfig()
+  try:
+    if choice != ":remove" and label.len == 0:
+      raise newException(ValueError, "Enter a group label.")
+    assignJobGroup(ids, label, ctx.getFormParams("group_color", "cyan"),
+      cfg.clusterEnabled and cfg.clusterRole == "primary")
+  except ValueError as exc:
+    resp htmlResponse(jobsPage(filters.query, filters.status, filters.kind, filters.page,
+      ctx.csrfToken(), ctx.requestRole(), ctx.requestUser(), tag = filters.tag,
+      view = filters.view, error = exc.msg), Http400)
+    return
+  ctx.ctxData["metronome.audit_target"] = ids.join(",")
+  ctx.ctxData["metronome.audit_detail"] = if label.len == 0: "Ungrouped" else: label
+  resp redirect(jobsHref(filters.query, filters.status, filters.kind,
+    filters.page, filters.tag, filters.view), Http303)
 
 proc batchDeleteErrorSummary(total, workflowBlocked, readOnlyBlocked, publishBlocked,
     missing, clusterFailed: int; lastClusterError: string): tuple[code: HttpCode; message: string] =
@@ -870,13 +895,13 @@ proc batchDeleteJobs(ctx: Context) {.async, gcsafe.} =
   let filters = ctx.inventoryFilters()
   if ctx.getFormParams("confirm") != "batch-delete":
     resp htmlResponse(jobsPage(filters.query, filters.status, filters.kind, filters.page,
-      ctx.csrfToken(), ctx.requestRole(), ctx.requestUser(), tag = filters.tag,
+      ctx.csrfToken(), ctx.requestRole(), ctx.requestUser(), tag = filters.tag, view = filters.view,
       error = "Confirm batch deletion from the Jobs Inventory page."), Http400)
     return
   let jobIds = ctx.extractSubmittedJobIds()
   if jobIds.len == 0:
     resp htmlResponse(jobsPage(filters.query, filters.status, filters.kind, filters.page,
-      ctx.csrfToken(), ctx.requestRole(), ctx.requestUser(), tag = filters.tag,
+      ctx.csrfToken(), ctx.requestRole(), ctx.requestUser(), tag = filters.tag, view = filters.view,
       error = "Select at least one job to delete."), Http400)
     return
 
@@ -943,13 +968,13 @@ proc batchDeleteJobs(ctx: Context) {.async, gcsafe.} =
     let failure = batchDeleteErrorSummary(jobIds.len, workflowBlocked, readOnlyBlocked,
       publishBlocked, missing, clusterFailed, lastClusterError)
     resp htmlResponse(jobsPage(filters.query, filters.status, filters.kind, filters.page,
-      ctx.csrfToken(), ctx.requestRole(), ctx.requestUser(), tag = filters.tag,
+      ctx.csrfToken(), ctx.requestRole(), ctx.requestUser(), tag = filters.tag, view = filters.view,
       error = failure.message), failure.code)
     return
 
   ctx.ctxData["metronome.audit_target"] = $deleted & " jobs"
   ctx.ctxData["metronome.audit_detail"] = "deleted=" & $deleted & " skipped=" & $skipped
-  var href = jobsHref(filters.query, filters.status, filters.kind, filters.page, filters.tag) &
+  var href = jobsHref(filters.query, filters.status, filters.kind, filters.page, filters.tag, filters.view) &
     "&deleted=" & $deleted
   if skipped > 0:
     href.add("&skipped=" & $skipped)
@@ -1713,6 +1738,7 @@ proc newDashboardApp*(cfg: AppConfig; installShutdownHook = true): Prologue =
   app.addRoute("/api/jobs/{id}/run-trends", runTrendsApi, HttpGet)
   app.addRoute("/jobs", createJob, HttpPost, middlewares = [requireRole(admin)])
   app.addRoute("/jobs/bulk", bulkJobAction, HttpPost, middlewares = [requireRole(operator)])
+  app.addRoute("/jobs/batch/group", groupJobs, HttpPost, middlewares = [requireRole(admin)])
   app.addRoute("/jobs/batch-delete", batchDeleteJobs, HttpPost, middlewares = [requireRole(admin)])
   app.addRoute("/jobs/{id}/edit", editJob, HttpGet, middlewares = [requireRole(admin)])
   app.addRoute("/jobs/{id}", jobDetail, HttpGet)

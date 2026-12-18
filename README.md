@@ -187,6 +187,14 @@ Every job can run on schedule or on demand via **Trigger Now**, with an optional
 - **Playground & DSL preview**: The job editor renders live Metronome Nim DSL snippets, and the **Playground** (`/playground`) validates and batch-deploys a `scheduler` block (`every`, `cron`, `timer`, `at`) atomically.
 - **Built-in terminal**: The dashboard and Logs page include a `metronome-ctl` input supporting `help`, `list`, `status <job-id>`, `logs [job-id]`, and (for operators/admins) `pause`, `resume`, `stop`, and `trigger`.
 
+## Job groups
+
+In **Jobs Inventory**, admins can select one or more jobs, choose **New group**, enter a label, pick a color, and click **Apply group**. Choose an existing group to move jobs into it or **Remove from group** to clear their badges. Changing a group's color updates every badge with that label.
+
+Each job can belong to one group on this instance. Groups stay local to the inventory and are excluded from cluster synchronization and job exports. Tags and tag-based bulk actions work independently.
+
+Use **All groups** to filter by a label or find ungrouped jobs. Select a column heading to sort all matching jobs, then select it again to reverse the order. The **Group** heading sits beside the job name heading. On narrow screens, use the sort menu above the job cards. Live updates refresh times and statuses in place. Reload to sort by their latest values.
+
 ## Tags, environment, and secrets
 
 - **Tags**: Assign comma-separated tags in the Job Editor, filter inventory by exact tag, and run bulk **Pause tag**, **Resume tag**, or **Trigger tag** actions across all matching jobs.

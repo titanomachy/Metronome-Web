@@ -71,6 +71,14 @@ document.addEventListener('DOMContentLoaded', async () => {
       check(!dialog.open, 'Dialog opened with zero jobs selected');
 
       boxes[0].click();
+      const groupForm = document.getElementById('jobs-group-form');
+      const choice = groupForm.elements.group_choice;
+      choice.value = 'Production monitoring';
+      choice.dispatchEvent(new Event('change'));
+      const groupData = new FormData(groupForm);
+      check(groupData.get('job_ids') === boxes[0].value && groupData.get('group_color') === 'blue' &&
+        groupForm.checkValidity(), 'Group assignment lost selection or existing color');
+      check(tickRow.querySelector('.job-group').textContent === choice.value, 'Group badge missing after poll');
       check(countEl.textContent === '1 job selected', 'Single selection count wrong');
       check(selectAll.indeterminate === true && selectAll.checked === false, 'Select-all indeterminate state wrong');
       check(boxes[0].closest('.inventory-row').classList.contains('inventory-row-selected'), 'Selected row highlight missing');

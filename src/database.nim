@@ -595,6 +595,12 @@ proc migrateSchema(db: DbConn) =
     initializeWorkflowSchema(db)
     db.exec("INSERT INTO schema_migrations(version, name, applied_at) VALUES (5, ?, ?)",
       "Workflow DAGs and run history", timestamp())
+  db.exec("""CREATE TABLE IF NOT EXISTS inventory_groups (
+    label TEXT PRIMARY KEY, color TEXT NOT NULL)""")
+  db.exec("""CREATE TABLE IF NOT EXISTS inventory_memberships (
+    job_id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+    label TEXT NOT NULL REFERENCES inventory_groups(label))""")
+  db.exec("CREATE INDEX IF NOT EXISTS idx_inventory_label ON inventory_memberships(label)")
   initializeWorkflowHooks(db)
   if version < 6:
     initializeApiSchema(db)
@@ -1519,6 +1525,41 @@ proc deleteSecret*(name: string) {.gcsafe.} =
       if db.value("SELECT 1 FROM notification_email_relays WHERE password_secret = ? LIMIT 1", name).isSome:
         raise newException(ValueError, "Remove email channel references before deleting this secret")
       db.exec("DELETE FROM secrets WHERE name = ?", name)
+
+const GroupColors* = ["cyan", "blue", "violet", "pink", "amber", "green"]
+type JobGroup* = tuple[label, color: string]
+
+proc inventoryGroups*(): Table[string, JobGroup] {.gcsafe.} =
+  {.cast(gcsafe).}:
+    for row in databaseConnection().iterate("""
+        SELECT job_id, label, color FROM inventory_memberships
+        JOIN inventory_groups USING(label) JOIN jobs ON jobs.id = job_id
+        WHERE cluster_retired = 0"""):
+      let (id, label, color) = row.unpack((string, string, string))
+      result[id] = (label, color)
+
+proc assignJobGroup*(ids: seq[string]; label, color: string; allowShared: bool) {.gcsafe.} =
+  ## Membership belongs to this inventory and never changes the scheduler catalog.
+  if ids.len == 0:
+    raise newException(ValueError, "Select jobs to group.")
+  if label.len > 48 or label != label.strip or label.startsWith(":") or
+      label.contains({'\x00'..'\x1f', '\x7f'}) or color notin GroupColors:
+    raise newException(ValueError, "Choose a group color and a label up to 48 bytes without a leading colon.")
+  {.cast(gcsafe).}:
+    let db = databaseConnection()
+    db.transaction(TransactionMode.immediate):
+      if label.len > 0:
+        db.exec("""INSERT INTO inventory_groups(label, color) VALUES (?, ?)
+          ON CONFLICT(label) DO UPDATE SET color = excluded.color""", label, color)
+      for id in ids:
+        let job = getJob(id)
+        if job.id.len == 0 or job.clusterRetired or (job.isClusterManaged and not allowShared):
+          raise newException(ValueError, "Selection contains a missing or read-only job.")
+        db.exec("DELETE FROM inventory_memberships WHERE job_id = ?", id)
+        if label.len > 0:
+          db.exec("INSERT INTO inventory_memberships(job_id, label) VALUES (?, ?)", id, label)
+      db.exec("""DELETE FROM inventory_groups WHERE NOT EXISTS
+        (SELECT 1 FROM inventory_memberships WHERE label = inventory_groups.label)""")
 
 proc listJobTags*(): seq[string] {.gcsafe.} =
   {.cast(gcsafe).}:

@@ -1,1 +1,1 @@
-quiet-hours-v1
+inventory-groups-v1
