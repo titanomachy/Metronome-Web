@@ -1199,6 +1199,18 @@ scheduler schedules:
     check app.request(HttpPost, path, session.cookie, session.token,
       fields = [("confirm", id)]).response.code == Http404
 
+  test "notification channel filters survive inventory actions":
+    saveNotificationChannel(NotificationChannel(id: "ops", name: "Ops", kind: ckCommand,
+      target: "echo alert", enabled: true))
+    replaceJobNotifications("tick", @[JobNotification(channelId: "ops", onSkip: true, failureThreshold: 1)])
+    let html = app.request(HttpGet, "/jobs?channel=ops&sort=name", session.cookie).response.body
+    check html.contains(">tick</a>")
+    check not html.contains(">index-sweep</a>")
+    check html.contains("channel=ops")
+    let response = app.request(HttpPost, "/jobs/tick/action?action=resume&return=jobs&channel=ops", session.cookie, session.token)
+    check response.response.code == Http303
+    check response.response.headers["location"][0].contains("channel=ops")
+
   test "inventory groups support protected batch assignment, filtering and removal":
     const route = "/jobs/batch/group?sort=-name"
     const fields = [("group_choice", ":new"), ("group_label", "Ops team"), ("group_color", "violet")]

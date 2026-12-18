@@ -778,6 +778,10 @@ proc inventoryRunStatus(jobId: string; state: JobState; lastRunStatus: string; w
       `data-inventory-runtime` = "", `data-inventory-category` = inventoryCategory(state, lastRunStatus))):
     icon(tone.iconName)
     text tone.label
+    if windows.anyIt(it.enabled):
+      span(class = "material-symbols-outlined text-muted", role = "img",
+          title = "Quiet hours enabled", `aria-label` = "Quiet hours enabled"):
+        text "dark_mode"
     if state == jsRunning and windows.len > 0:
       span(class = "quiet-status"):
         text quietLabel(windows)
@@ -792,13 +796,14 @@ proc inventoryRuntimeUpdates*(jobIds: openArray[string]): string =
       result.add($node)
 
 type InventoryView* = object
-  group, sort: string
+  group, sort, channel: string
 
 const InventoryColumns = [("name", "Job ID / Name"), ("group", "Group"),
   ("type", "Type"), ("schedule", "Schedule"), ("next", "Next fire time"),
   ("status", "Last run status")]
 
-proc inventoryView*(group, sort: string): InventoryView =
+proc inventoryView*(group, sort: string; channel = ""): InventoryView =
+  result.channel = channel
   result.group = group
   for (key, _) in InventoryColumns:
     if sort == key or sort == "-" & key: result.sort = sort
@@ -809,6 +814,7 @@ proc inventoryQuery(query, statusFilter, kindFilter: string; page: int; tag = ""
   if tag.len > 0: result.add("&" & encodeQuery([("tag", tag)]))
 
   if view.group.len > 0: result.add("&" & encodeQuery([("group", view.group)]))
+  if view.channel.len > 0: result.add("&" & encodeQuery([("channel", view.channel)]))
   if view.sort.len > 0: result.add("&" & encodeQuery([("sort", view.sort)]))
 
 proc jobsHref*(query, statusFilter, kindFilter: string; page: int; tag = ""; view = InventoryView()): string =
@@ -1089,6 +1095,25 @@ proc batchDeleteDialog(): VNode =
   dialogEl.setAttr("aria-describedby", "batch-delete-dialog-desc")
   dialogEl
 
+proc hookEvents(hook: JobNotification): seq[string] =
+  if hook.onFailure: result.add("Failure / launch error")
+  if hook.onTimeout: result.add("Timeout")
+  if hook.onSkip: result.add("Skipped")
+  if hook.onRecovery: result.add("Recovered")
+
+proc activeHook(summary: JobHookSummary): bool =
+  summary.enabled and summary.hook.hookEvents.len > 0
+
+proc hookDescription(summary: JobHookSummary): string =
+  let hook = summary.hook
+  let events = hook.hookEvents
+  result = summary.name
+  if not summary.enabled: result.add(" (disabled)")
+  result.add(" · " & (if events.len == 0: "No events selected" else: events.join(", ")))
+  if hook.onFailure or hook.onTimeout:
+    result.add(" · Threshold " & $hook.failureThreshold &
+      (if hook.failureThreshold == 1: " failed execution" else: " consecutive failed executions"))
+
 proc jobsInventory*(query = ""; statusFilter = "all"; kindFilter = "all";
     requestedPage = 1; csrf = ""; role = admin; tag = ""; notice = "";
     error = ""; view = InventoryView()): VNode =
@@ -1100,6 +1125,14 @@ proc jobsInventory*(query = ""; statusFilter = "all"; kindFilter = "all";
       kindFilter else: "all"
   let latest = latestByJob(latestRuns())
   let groups = inventoryGroups()
+  var activeHooks: Table[string, seq[JobHookSummary]]
+  var channels: Table[string, string]
+  for id, summaries in jobHookSummaries():
+    for summary in summaries:
+      if summary.activeHook:
+        activeHooks.mgetOrPut(id, @[]).add(summary)
+        channels[summary.hook.channelId] = summary.name
+  let channelIds = toSeq(channels.keys).sortedByIt((channels[it].toLowerAscii, it))
   var colors: Table[string, string]
   for group in groups.values: colors[group.label] = group.color
   let labels = toSeq(colors.keys).sorted()
@@ -1117,6 +1150,15 @@ proc jobsInventory*(query = ""; statusFilter = "all"; kindFilter = "all";
     if view.group == ":none":
       if label.len > 0: continue
     elif view.group.len > 0 and label != view.group: continue
+    let hooks = activeHooks.getOrDefault(job.id)
+    case view.channel
+    of "": discard
+    of ":any":
+      if hooks.len == 0: continue
+    of ":none":
+      if hooks.len > 0: continue
+    else:
+      if not hooks.anyIt(it.hook.channelId == view.channel): continue
     filtered.add(job)
     if sortKey.len > 0:
       var number = 0'i64
@@ -1146,7 +1188,8 @@ proc jobsInventory*(query = ""; statusFilter = "all"; kindFilter = "all";
   let returnQuery = inventoryQuery(query, selectedStatus, selectedKind, page, tag, view)
   proc sortLink(key, title: string): VNode =
     let active = key == sortKey
-    let target = inventoryView(view.group, if active and not descending: "-" & key else: key)
+    var target = view
+    target.sort = if active and not descending: "-" & key else: key
     buildHtml(a(class = "inventory-sort-link",
         href = jobsHref(query, selectedStatus, selectedKind, 1, tag, target))):
       text title.toUpperAscii()
@@ -1200,6 +1243,16 @@ proc jobsInventory*(query = ""; statusFilter = "all"; kindFilter = "all";
                 filterOption(label, label, view.group)
               if view.group.len > 0 and view.group != ":none" and view.group notin colors:
                 filterOption(view.group, view.group, view.group)
+            icon("arrow_drop_down")
+          tdiv(class = "inventory-type-filter"):
+            select(name = "channel", `aria-label` = "Filter by notification channel", `data-auto-submit` = "true"):
+              filterOption("", "All channels", view.channel)
+              filterOption(":any", "Any active channel", view.channel)
+              filterOption(":none", "No active channels", view.channel)
+              for id in channelIds:
+                filterOption(id, channels[id] & " (" & id & ")", view.channel)
+              if view.channel notin ["", ":any", ":none"] and view.channel notin channels:
+                filterOption(view.channel, "Inactive or missing channel", view.channel)
             icon("arrow_drop_down")
           tdiv(class = "inventory-type-filter inventory-sort-menu"):
             select(name = "sort", `aria-label` = "Sort jobs", `data-auto-submit` = "true"):
@@ -1310,6 +1363,14 @@ proc jobsInventory*(query = ""; statusFilter = "all"; kindFilter = "all";
                       for jobTag in jobOrganization(job.id).tags:
                         span:
                           text jobTag
+                    let hooks = activeHooks.getOrDefault(job.id)
+                    if hooks.len > 0:
+                      tdiv(class = "job-tags"):
+                        span:
+                          text "Notifications"
+                        for summary in hooks:
+                          span(class = "job-group group-cyan", title = hookDescription(summary)):
+                            text summary.name
                   td(class = "inventory-cell-kind inventory-kind"):
                     text job.kind.jobKindName()
                   td(class = "inventory-cell-schedule"):
@@ -1435,6 +1496,7 @@ proc predictedTimeline(job: Job): VNode =
           else: "No future runs for this schedule.")
 
 proc configCard(job: Job; role: Role): VNode =
+  let hooks = jobHookSummaries(job.id).getOrDefault(job.id)
   let scheduleLabel = case job.kind
     of jkInterval: job.expression.capitalizeAscii()
     of jkCron: "Cron schedule"
@@ -1496,6 +1558,13 @@ proc configCard(job: Job; role: Role): VNode =
           text "RETRIES"
         dd:
           text $job.maxRetries & " retries; " & $job.retryDelayMs & "ms " & $job.retryBackoff
+      tdiv(class = "config-field config-field-wide"):
+        dt:
+          text "LIFECYCLE HOOKS"
+        if hooks.len == 0:
+          dd: text "No notification channels attached"
+        for summary in hooks:
+          dd: text hookDescription(summary)
       tdiv(class = "config-field config-field-wide"):
         dt:
           text "EXECUTION MODE"

@@ -23,7 +23,9 @@ Related commits include `fa597be` (roles and controls), `cff9af6` (account login
 
 ## Find and organize jobs
 
-Open **Jobs Inventory**. Search by name, ID or description, then narrow the results by status, scheduler type, exact tag or group. Select **Ungrouped** to find jobs that still need a label.
+Open **Jobs Inventory**. Search by name, ID or description, then narrow the results by status, scheduler type, exact tag, group or notification channel. Select **Ungrouped** to find jobs that still need a label.
+
+The badges under each job name show enabled notification channels with at least one lifecycle event selected. Filter by a specific channel, **Any active channel** or **No active channels**. Open **Job Configuration** to see events, failure thresholds and inactive attachments. Quiet hours and maintenance can temporarily suppress delivery without changing the badges.
 
 1. As an admin, check one or more jobs. **Select page** selects eligible jobs on the current page.
 2. Choose **New group**, enter a label, select a color and click **Apply group**. For example, put HTTP checks in a blue **Websites** group and DNS checks in an amber **DNS** group.

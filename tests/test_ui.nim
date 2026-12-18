@@ -219,6 +219,25 @@ suite "Metronome dashboard UI":
     check rows[0].innerText.contains("FAILED")
     check rows[0].innerText.contains("03:04:05")
 
+  test "inventory marks enabled quiet hours and keeps the active pause label":
+    var job = Job(id: "quiet-job", kind: jkInterval, intervalSeconds: 300,
+      expression: "every 5 minutes", state: jsRunning)
+    for start in ["00:00", "12:00"]:
+      job.quietHours.add QuietWindow(start: start,
+        finish: if start == "00:00": "12:00" else: "00:00",
+        days: @[1, 2, 3, 4, 5, 6, 7], mode: "pause", enabled: false)
+    insertJob(job)
+    for count in 0..2:
+      if count > 0:
+        job.quietHours[count - 1].enabled = true
+        updateJob(job)
+      for html in [jobsPage(query = job.id), inventoryRuntimeUpdates([job.id])]:
+        check html.count("aria-label=\"Quiet hours enabled\"") == min(count, 1)
+        if count == 0:
+          check "Quiet hours · Runs paused" notin html
+        if count == 2:
+          check "Quiet hours · Runs paused" in html
+
   test "never-run jobs show pending results in dashboard and inventory":
     insertJob(Job(id: "never-run", kind: jkInterval, intervalSeconds: 3600,
       expression: "every 1 hours", state: jsRunning))
@@ -319,6 +338,34 @@ suite "Metronome dashboard UI":
       check viewport[0].attr("hx-get") == ""
       check viewport[0].findAll("div").anyIt(it == poll)
       check ($logsPanel(jobId, polling = false)).contains("hx-get") == false
+
+  test "inventory shows active channels and detail explains all attached hooks":
+    for id in ["ops", "disabled", "empty"]:
+      saveNotificationChannel(NotificationChannel(id: id, name: "<" & id & ">", kind: ckCommand,
+        target: "private-delivery-target", enabled: id != "disabled"))
+    replaceJobNotifications("tick", @[
+      JobNotification(channelId: "ops", onFailure: true, onTimeout: true, onRecovery: true, failureThreshold: 3),
+      JobNotification(channelId: "disabled", onSkip: true,
+        onFailure: false, onTimeout: false, onRecovery: false)])
+    replaceJobNotifications("index-sweep", @[JobNotification(channelId: "empty",
+      onFailure: false, onTimeout: false, onRecovery: false)])
+    let html = jobsPage(role = viewer, view = inventoryView("", "name", ":any"))
+    check not html.contains("private-delivery-target")
+    let page = parseHtml(html)
+    let rows = page.findAll("tr").filterIt(it.attr("class").startsWith("inventory-row "))
+    require rows.len == 1
+    check rows[0].innerText.contains("<ops>")
+    check not rows[0].innerText.contains("<disabled>")
+    check page.findAll("a").anyIt(it.attr("href").contains("channel=%3Aany") and
+      it.attr("href").contains("sort=-name"))
+    let inactive = jobsPage(view = inventoryView("", "", ":none"))
+    check inactive.contains(">index-sweep</a>")
+    check not inactive.contains(">tick</a>")
+    let detail = parseHtml(jobPage(getJob("tick"), role = viewer)).innerText
+    check detail.contains("<ops> · Failure / launch error, Timeout, Recovered · Threshold 3 consecutive failed executions")
+    check detail.contains("<disabled> (disabled) · Skipped")
+    check not detail.contains("private-delivery-target")
+    check jobPage(getJob("index-sweep")).contains("No events selected")
 
   test "jobs inventory renders and filters persisted jobs":
     let inventory = jobsPage()

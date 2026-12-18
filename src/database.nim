@@ -1349,6 +1349,24 @@ proc jobNotifications*(jobId: string): seq[JobNotification] {.gcsafe.} =
       result.add(JobNotification(channelId: channel, onFailure: failure, onTimeout: timeout,
         onSkip: skip, onRecovery: recovery, failureThreshold: threshold))
 
+type JobHookSummary* = object
+  name*: string
+  enabled*: bool
+  hook*: JobNotification
+
+proc jobHookSummaries*(jobId = ""): Table[string, seq[JobHookSummary]] {.gcsafe.} =
+  ## Read channel labels and triggers together without loading delivery targets.
+  {.cast(gcsafe).}:
+    for row in databaseConnection().iterate("""SELECT n.job_id, c.id, c.name, c.enabled,
+        n.on_failure, n.on_timeout, n.on_skip, n.on_recovery, n.failure_threshold
+        FROM job_notifications n JOIN notification_channels c ON c.id = n.channel_id
+        WHERE ? = '' OR n.job_id = ? ORDER BY c.name COLLATE NOCASE, c.id""", jobId, jobId):
+      let (job, id, name, enabled, failure, timeout, skip, recovery, threshold) =
+        row.unpack((string, string, string, bool, bool, bool, bool, bool, int))
+      result.mgetOrPut(job, @[]).add(JobHookSummary(name: name, enabled: enabled,
+        hook: JobNotification(channelId: id, onFailure: failure, onTimeout: timeout,
+          onSkip: skip, onRecovery: recovery, failureThreshold: threshold)))
+
 proc validateJobNotifications*(hooks: seq[JobNotification]) {.gcsafe.} =
   var seen: seq[string]
   for hook in hooks:

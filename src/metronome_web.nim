@@ -182,7 +182,7 @@ proc inventoryFilters(ctx: Context): tuple[query, status, kind, tag: string; pag
     ctx.queryParam("kind", "all").strip().toLowerAscii(),
     ctx.queryParam("tag").strip(),
     max(1, ctx.queryParam("page", "1").parseIntOr(1)),
-    inventoryView(ctx.queryParam("group"), ctx.queryParam("sort")))
+    inventoryView(ctx.queryParam("group"), ctx.queryParam("sort"), ctx.queryParam("channel")))
 
 proc formatBatchDeleteNotice(deleted, skipped, blocked: int): string =
   let noun = if deleted == 1: "job" else: "jobs"
