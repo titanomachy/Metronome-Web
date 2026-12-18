@@ -38,6 +38,22 @@ suite "Metronome dashboard UI":
       check parseUri(action.attr("action")).query.contains("tag=ops")
       check action.findAll("input").anyIt(it.attr("name") == "csrf_token" and it.attr("value") == "csrf-value")
 
+  test "channel list opens the first setup or the editor with invalid input":
+    let initial = parseHtml(notificationChannelsPage()).findAll("details")
+    require initial.len == 1
+    check initial[0].attrs.hasKey("open")
+    let channel = NotificationChannel(id: "alerts", name: "Alerts", kind: ckCommand, target: "true")
+    saveNotificationChannel(channel)
+    var draft = channel
+    draft.name = "Changed name"
+    let page = parseHtml(notificationChannelsPage(error = "Invalid target", submitted = some(draft)))
+    let rows = page.findAll("details")
+    require rows.len == 2
+    check not rows[0].attrs.hasKey("open")
+    check rows[1].attrs.hasKey("open")
+    check rows[1].innerText.contains("Invalid target")
+    check rows[1].findAll("input").anyIt(it.attr("value") == draft.name)
+
   test "admin hook pages escape values and give every mutation a CSRF field":
     saveNotificationChannel(NotificationChannel(id: "alerts", name: "<Alerts>", kind: ckCommand, target: "printf '<secret>'"))
     replaceJobNotifications("tick", @[JobNotification(channelId: "alerts", failureThreshold: 4)])

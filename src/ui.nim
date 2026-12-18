@@ -3025,31 +3025,57 @@ proc channelFields(channel: NotificationChannel; kind: ChannelKind; names: seq[s
     discard result.setAttrs([("hidden", ""), ("disabled", "")])
 
 proc channelForm(channel: NotificationChannel; csrf: string; names: seq[string]): VNode =
-  buildHtml(form(`method` = "post", action = "/notifications", class = "hook-card")):
+  buildHtml(form(`method` = "post", action = "/notifications", class = "channel-form")):
     csrfField(csrf)
     if channel.createdAt.len > 0:
       input(`type` = "hidden", name = "id", value = channel.id)
-      h3:
-        text channel.name
-    else:
-      h3:
-        text "New channel"
-      hookTextField("id", "CHANNEL ID", channel.id)
-    hookTextField("name", "NAME", channel.name)
-    label(class = "field-label"):
-      span:
-        text "KIND"
-      select(name = "kind", `data-channel-kind` = ""):
-        for kind in ChannelKind:
-          if kind == channel.kind:
-            option(value = $kind, selected = ""): text $kind
-          else:
-            option(value = $kind): text $kind
+    tdiv(class = "channel-identity"):
+      if channel.createdAt.len == 0:
+        hookTextField("id", "CHANNEL ID", channel.id)
+      hookTextField("name", "NAME", channel.name)
+      label(class = "field-label"):
+        span: text "KIND"
+        select(name = "kind", `data-channel-kind` = ""):
+          for kind in ChannelKind:
+            if kind == channel.kind:
+              option(value = $kind, selected = ""): text $kind
+            else:
+              option(value = $kind): text $kind
     for kind in ChannelKind:
       channelFields(channel, kind, names)
-    formCheckbox("enabled", "Enabled", channel.enabled)
-    button(`type` = "submit", class = "primary-button"):
-      text "Save channel"
+    tdiv(class = "hook-button-row justify-between"):
+      formCheckbox("enabled", "Enabled", channel.enabled)
+      button(`type` = "submit", class = "primary-button"):
+        text "Save channel"
+
+proc channelRow(saved, draft: NotificationChannel; csrf: string; names: seq[string];
+    expanded: bool; error = ""): VNode =
+  let existing = saved.createdAt.len > 0
+  result = buildHtml(details(class = "channel-row", name = "channels")):
+    summary:
+      if existing:
+        span(class = "channel-name"):
+          strong: text saved.name
+          code: text saved.id
+        span(class = "channel-kind"): text $saved.kind
+        if saved.enabled:
+          span(class = "status-pill status-running"): text "Enabled"
+        else:
+          span(class = "status-pill status-stopped"): text "Disabled"
+      else:
+        span(class = "channel-add"):
+          icon("add")
+          text "New channel"
+    tdiv(class = "channel-editor"):
+      if error.len > 0:
+        p(class = "form-error", role = "alert"): text error
+      channelForm(draft, csrf, names)
+      if existing:
+        tdiv(class = "hook-button-row"):
+          hookPostButton("/notifications/" & saved.id & "/test", "Test Channel", csrf)
+          hookPostButton("/notifications/" & saved.id & "/delete", "Delete channel", csrf)
+  if expanded:
+    discard result.setAttrs([("open", "")])
 
 proc notificationChannelsPage*(csrf = ""; user = ""; error = "";
     submitted = none(NotificationChannel)): string =
@@ -3058,22 +3084,22 @@ proc notificationChannelsPage*(csrf = ""; user = ""; error = "";
   let draft = submitted.get(NotificationChannel(kind: ckWebhook))
   let editing = submitted.isSome and channels.anyIt(it.id == draft.id)
   let body = buildHtml(tdiv(class = "hook-page notification-page")):
-    h1(class = "sr-only"): text "Notification channels"
     a(class = "notification-link", href = "/notifications"):
       icon("arrow_back")
       text "Back to notifications"
-    if error.len > 0:
+    h1(class = "sr-only"): text "Notification channels"
+    if error.len > 0 and submitted.isNone:
       p(class = "form-error", role = "alert"): text error
-    section(class = "hook-grid channel-grid"):
-      channelForm(if editing: NotificationChannel(kind: ckWebhook) else: draft, csrf, names)
+    section(class = "panel channel-list"):
+      let blank = NotificationChannel(kind: ckWebhook)
+      let creating = submitted.isSome and not editing
+      channelRow(blank, if creating: draft else: blank, csrf, names,
+        channels.len == 0 or creating, if creating: error else: "")
       for channel in channels:
-        tdiv(class = "hook-card-group"):
-          var displayed = if editing and draft.id == channel.id: draft else: channel
-          displayed.createdAt = channel.createdAt
-          channelForm(displayed, csrf, names)
-          tdiv(class = "hook-button-row"):
-            hookPostButton("/notifications/" & channel.id & "/test", "Test Channel", csrf)
-            hookPostButton("/notifications/" & channel.id & "/delete", "Delete channel", csrf)
+        let selected = editing and draft.id == channel.id
+        var displayed = if selected: draft else: channel
+        displayed.createdAt = channel.createdAt
+        channelRow(channel, displayed, csrf, names, selected, if selected: error else: "")
   document("Notification channels", "notifications", body, false, csrf = csrf, user = user)
 
 const DeliveryColumns = ["time", "channel", "target", "event", "status", "detail"]

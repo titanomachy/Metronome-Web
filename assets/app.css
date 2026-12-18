@@ -1079,10 +1079,27 @@
   .delivery-empty { @apply px-4 py-12 text-center sm:py-16; }
   .delivery-empty .material-symbols-outlined { @apply mb-3 block text-4xl text-muted; }
   .delivery-empty strong { @apply text-sm font-semibold text-white; }
-  .channel-grid { @apply items-start; }
-  .channel-grid .hook-card { @apply flex flex-col; }
-  .channel-grid .hook-card h3 { @apply border-b border-border pb-3; }
-  .channel-grid .primary-button { @apply self-start; }
+  .channel-row + .channel-row { @apply border-t border-border; }
+  .channel-row > summary {
+    @apply grid cursor-pointer list-none grid-cols-[1fr_auto_auto] items-center gap-x-3 gap-y-1 px-4 py-4 hover:bg-cyan/5 sm:grid-cols-[1fr_8rem_6rem_auto] sm:px-6;
+  }
+  .channel-row > summary::-webkit-details-marker { display: none; }
+  .channel-row > summary::after {
+    content: "";
+    @apply col-start-3 row-start-1 mr-1 size-2 rotate-45 border-r-2 border-b-2 border-muted sm:col-start-4;
+  }
+  .channel-row[open] > summary { @apply bg-cyan/5; }
+  .channel-row[open] > summary::after { @apply rotate-225 border-cyan; }
+  .channel-add { @apply col-span-2 flex items-center gap-2 text-sm font-bold text-cyan sm:col-span-3; }
+  .channel-name { @apply grid min-w-0 gap-1 text-sm text-white; overflow-wrap: anywhere; }
+  .channel-name code, .channel-kind { @apply text-xs text-muted; }
+  .channel-kind { @apply col-start-1 row-start-2 capitalize sm:col-start-2 sm:row-start-1 sm:text-sm; }
+  .channel-row .status-pill { @apply justify-self-start; }
+  .channel-editor { @apply space-y-4 p-4 sm:p-6; }
+  .channel-editor > .hook-button-row { @apply border-t border-border pt-4; }
+  .channel-editor .hook-inline-form:last-child button { @apply text-red; }
+  .channel-form { @apply space-y-4; }
+  .channel-identity { @apply grid gap-4 sm:auto-cols-fr sm:grid-flow-col; }
   .hook-page { @apply space-y-5 p-4 sm:space-y-6 sm:p-6 lg:p-8; }
   .hook-page h1 { @apply m-0 text-2xl font-bold tracking-tight text-white sm:text-3xl; }
   .hook-page h2 { @apply m-0 text-lg font-semibold text-white sm:text-xl; }

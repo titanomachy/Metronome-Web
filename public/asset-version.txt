@@ -1,1 +1,1 @@
-delivery-history-v1
+channel-list-v1

@@ -146,6 +146,13 @@ document.addEventListener('DOMContentLoaded', async () => {
       }
       if (location.pathname === '/notifications/channels') {
         const form = forms.find((item) => item.querySelector('input[name="id"][type="text"]'));
+        const create = form.closest('details');
+        const edit = document.querySelector('form[action="/notifications/browser-alerts/test"]').closest('details');
+        check(!create.open && !edit.open, 'Channel editors should start collapsed');
+        edit.querySelector('summary').click();
+        check(edit.open, 'Saved channel did not open');
+        create.querySelector('summary').click();
+        check(create.open && !edit.open, 'Opening a new channel should collapse the previous editor');
         form.elements.id.value = 'browser-created';
         form.elements.name.value = 'Browser channel';
         const webhook = form.querySelector('[data-channel-fields="webhook"]');
