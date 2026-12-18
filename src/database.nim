@@ -1512,6 +1512,12 @@ proc deleteSecret*(name: string) {.gcsafe.} =
         raise newException(ValueError, "Remove email channel references before deleting this secret")
       db.exec("DELETE FROM secrets WHERE name = ?", name)
 
+proc listJobTags*(): seq[string] {.gcsafe.} =
+  {.cast(gcsafe).}:
+    let db = databaseConnection()
+    for row in db.iterate("SELECT DISTINCT tag FROM job_tags ORDER BY tag"):
+      result.add(row[0].fromDb(string))
+
 proc jobOrganization*(jobId: string): JobOrganization {.gcsafe.} =
   {.cast(gcsafe).}:
     let db = databaseConnection()

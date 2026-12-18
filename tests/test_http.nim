@@ -421,6 +421,10 @@ suite "Production HTTP routes and handlers":
     check jobOrganization(id).tags == @["billing", "prod"]
     check app.request(HttpPost, "/secrets/token/delete", session.cookie, session.token).response.code == Http409
     let editor = app.request(HttpGet, path & "/edit", session.cookie)
+    check editor.response.body.contains("id=\"job-tags\"")
+    let tags = app.request(HttpGet, "/api/job-tags", session.cookie)
+    check tags.response.code == Http200
+    check parseJson(tags.response.body) == %*["billing", "prod"]
     check editor.response.body.contains("TOKEN=token")
     check editor.response.body.contains("REGION=eu")
     check not editor.response.body.contains("http-private-value")

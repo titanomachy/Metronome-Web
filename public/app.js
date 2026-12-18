@@ -975,11 +975,168 @@
     });
   };
 
+  const initializeJobTags = () => {
+    const input = document.getElementById('job-tags');
+    if (!input) return;
+
+    // Keep the comma-separated form contract, including any unfinished draft.
+    const field = input.parentElement;
+    const saved = document.createElement('input');
+    saved.type = 'hidden';
+    saved.name = input.name;
+    input.removeAttribute('name');
+    const chips = document.createElement('div');
+    chips.className = 'tag-chips';
+    input.before(saved, chips);
+    const list = document.createElement('div');
+    list.id = 'tag-options';
+    list.setAttribute('role', 'listbox');
+    list.setAttribute('aria-label', 'Existing tags');
+    input.after(list);
+    input.setAttribute('role', 'combobox');
+    input.setAttribute('aria-controls', list.id);
+    input.setAttribute('aria-autocomplete', 'list');
+    input.setAttribute('aria-describedby', 'tag-help');
+    field.querySelector('#tag-help').textContent =
+      '↑ ↓ to choose · Tab, Space or Enter to accept · Comma to keep exactly what you typed';
+
+    const split = value => value.split(',').map(tag => tag.trim()).filter(Boolean);
+    const selected = new Set(split(input.value));
+    input.value = '';
+    let available = [];
+    let active = '';
+    let dismissed = false;
+    let timer;
+    let request;
+
+    const sync = () => {
+      saved.value = [...selected, ...split(input.value)].join(', ');
+    };
+
+    const showOptions = (direction = 0) => {
+      const query = input.value.trim().toLowerCase();
+      const options = dismissed || document.activeElement !== input ? [] :
+        available.filter(tag => !selected.has(tag) && tag.toLowerCase().startsWith(query));
+      const index = options.indexOf(active);
+      if (direction && options.length) {
+        const start = index < 0 && direction < 0 ? 0 : index;
+        active = options[(start + direction + options.length) % options.length];
+      } else if (index < 0) {
+        active = query ? options.find(tag => tag === input.value.trim()) || options[0] || '' : '';
+      }
+      list.replaceChildren();
+      list.hidden = !options.length;
+      input.setAttribute('aria-expanded', String(!list.hidden));
+      input.removeAttribute('aria-activedescendant');
+      options.forEach((tag, index) => {
+        const option = document.createElement('div');
+        option.id = 'tag-option-' + index;
+        option.setAttribute('role', 'option');
+        option.setAttribute('aria-selected', String(active === tag));
+        option.textContent = tag;
+        option.addEventListener('mousedown', event => event.preventDefault());
+        option.addEventListener('click', () => commit(tag));
+        list.append(option);
+        if (active === tag) input.setAttribute('aria-activedescendant', option.id);
+      });
+      const current = list.querySelector('[aria-selected="true"]');
+      if (current) {
+        const offset = current.getBoundingClientRect().top - list.getBoundingClientRect().top;
+        if (offset < 0) list.scrollTop += offset;
+        else if (offset + current.offsetHeight > list.clientHeight) {
+          list.scrollTop += offset + current.offsetHeight - list.clientHeight;
+        }
+      }
+    };
+
+    const render = () => {
+      chips.replaceChildren();
+      for (const tag of selected) {
+        const chip = document.createElement('button');
+        chip.type = 'button';
+        chip.textContent = tag + ' ×';
+        chip.setAttribute('aria-label', 'Remove ' + tag);
+        chip.addEventListener('click', () => {
+          selected.delete(tag);
+          input.focus();
+          render();
+        });
+        chips.append(chip);
+      }
+      sync();
+      showOptions();
+    };
+
+    const commit = value => {
+      for (const tag of split(value)) selected.add(tag);
+      input.value = '';
+      active = '';
+      dismissed = true;
+      render();
+    };
+
+    const poll = async () => {
+      const controller = new AbortController();
+      request = controller;
+      try {
+        const response = await fetch('/api/job-tags', { signal: controller.signal, cache: 'no-store' });
+        if (response.ok) {
+          const tags = await response.json();
+          if (!controller.signal.aborted && Array.isArray(tags)) {
+            available = tags;
+            showOptions();
+          }
+        }
+      } catch {
+        // Keep the last suggestions and allow manual entry while offline.
+      }
+      if (!controller.signal.aborted) timer = setTimeout(poll, 10000);
+    };
+
+    input.addEventListener('focus', () => {
+      dismissed = false;
+      showOptions();
+      poll();
+    });
+    input.addEventListener('blur', () => {
+      clearTimeout(timer);
+      request?.abort();
+      commit(input.value);
+    });
+    input.addEventListener('input', () => {
+      active = '';
+      dismissed = false;
+      sync();
+      showOptions();
+    });
+    input.addEventListener('keydown', event => {
+      if (event.isComposing || event.ctrlKey || event.metaKey || event.altKey) return;
+      const key = event.key;
+      if (key === 'ArrowDown' || key === 'ArrowUp') {
+        event.preventDefault();
+        dismissed = false;
+        showOptions(key === 'ArrowDown' ? 1 : -1);
+      } else if (key === 'Escape') {
+        dismissed = true;
+        showOptions();
+      } else if (key === 'Backspace' && !input.value && selected.size) {
+        selected.delete([...selected].at(-1));
+        render();
+      } else if (['Tab', ' ', 'Enter', ','].includes(key)) {
+        if (key === 'Tab' && (event.shiftKey || (!active && !input.value))) return;
+        event.preventDefault();
+        commit(key === ',' ? input.value : active || input.value);
+      }
+    });
+    render();
+  };
+
   const initializeUi = () => {
     initializeNavigationDrawer();
     initializeMobileSearch();
     initializeInventoryCountdowns();
     initializeJobLogOrder();
+    initializeJobTags();
     refreshFormUi();
   };
 

@@ -163,6 +163,32 @@ document.addEventListener('DOMContentLoaded', async () => {
       } else {
         const form = forms.find((item) => item.elements.hooks_present);
         const data = new FormData(form);
+        const tags = form.querySelector('#job-tags');
+        const typeTag = value => {
+          tags.value = value;
+          tags.dispatchEvent(new Event('input', { bubbles: true }));
+        };
+        const key = key => tags.dispatchEvent(new KeyboardEvent('keydown', { key, cancelable: true }));
+        check(data.get('tags') === 'ops', 'Existing tag missing');
+        tags.focus();
+        typeTag('pr');
+        await until(() => document.querySelectorAll('#tag-options [role=option]').length === 2, 'tag suggestions');
+        typeTag('sta');
+        await until(() => document.querySelector('#tag-options')?.textContent === 'staging', 'tag refresh');
+        check(tags.value === 'sta', 'Tag polling overwrote draft');
+        typeTag('pr');
+        key('ArrowDown');
+        check(!key('Tab'), 'Tab failed to accept a suggestion');
+        typeTag('pro');
+        key('Enter');
+        typeTag('nightly');
+        key(' ');
+        check(new FormData(form).get('tags') === 'ops, project, prod, nightly', 'Tag completion failed');
+        form.querySelector('[aria-label="Remove prod"]').click();
+        typeTag('pr');
+        document.querySelector('#tag-options [role=option]').click();
+        check(new FormData(form).get('tags') === 'ops, project, nightly, prod', 'Tag removal and selection failed');
+        check(key('Tab'), 'Empty tag field trapped Tab');
         check(data.get('organization_present') === 'true', 'Organization marker missing');
         check(data.get('environment') === 'REGION=eu=west', 'Environment value changed');
         check(data.get('secret_refs') === 'TOKEN=browser-token', 'Secret reference lost');

@@ -1867,10 +1867,13 @@ proc organizationFields(jobId: string; submitted: Table[string, string]): VNode 
     h2:
       text "Organization and environment"
     input(`type` = "hidden", name = "organization_present", value = "true")
-    label(class = "field-label"):
-      span:
-        text "TAGS (COMMA SEPARATED)"
-      input(`type` = "text", name = "tags", value = submitted.getOrDefault("tags", organization.tags.join(", ")))
+    tdiv(class = "field-label tag-field"):
+      label(`for` = "job-tags"):
+        text "TAGS"
+      input(`type` = "text", id = "job-tags", name = "tags", autocomplete = "off",
+        value = submitted.getOrDefault("tags", organization.tags.join(", ")), placeholder = "Add tags")
+      small(id = "tag-help"):
+        text "Separate tags with commas."
     label(class = "field-label"):
       span:
         text "ENVIRONMENT (NAME=value PER LINE)"

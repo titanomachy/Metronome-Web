@@ -835,12 +835,20 @@
   .config-summary-item code { @apply break-all font-mono text-xs text-white; }
   #job-form { @apply max-w-3xl space-y-6 sm:space-y-7; }
   .field-label { @apply flex min-w-0 flex-col gap-2; }
-  .field-label > span, #job-form legend { @apply font-mono text-[11px] font-bold tracking-wider text-[#dce4e4]; }
+  .field-label > span, .tag-field > label, #job-form legend { @apply font-mono text-[11px] font-bold tracking-wider text-[#dce4e4]; }
   .field-label > small { @apply font-mono text-[10px] leading-relaxed text-muted; }
   .field-label > input, .field-label > select, .field-label > textarea {
     @apply w-full rounded-sm border border-border bg-terminal px-3.5 py-3 text-base text-white placeholder:text-muted focus:border-cyan focus:ring-0 sm:px-5 sm:py-4;
     min-block-size: var(--target-size);
   }
+  .tag-chips { @apply flex flex-wrap gap-2 empty:hidden; }
+  .tag-chips button {
+    @apply cursor-pointer rounded-full border border-cyan/40 bg-cyan/15 px-3 py-1 font-mono text-sm text-cyan hover:bg-cyan/25;
+    overflow-wrap: anywhere;
+  }
+  #tag-options { @apply max-h-40 overflow-y-auto rounded-sm border border-border bg-terminal; }
+  #tag-options [role="option"] { @apply cursor-pointer px-4 py-2 font-mono text-sm text-white hover:bg-white/10; overflow-wrap: anywhere; }
+  #tag-options [aria-selected="true"] { @apply bg-cyan/15 text-cyan; }
   .field-label > textarea { @apply resize-y font-mono text-base leading-relaxed sm:text-sm; }
   .field-label > input[readonly] { @apply cursor-not-allowed border-border/60 text-muted; }
   #job-form fieldset { @apply m-0 border-0 p-0; }

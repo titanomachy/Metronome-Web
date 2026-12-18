@@ -11,6 +11,7 @@ const execute = promisify(execFile);
 const telemetryPaths = ['/partials/server-status', '/partials/scheduler-runtime'];
 const failedPolls = new Set();
 let metricsUnavailable = false;
+let tagRequests = 0;
 let runHistoryUpdated = false;
 let fixtureTimezone = '';
 let reportResult;
@@ -71,6 +72,10 @@ const server = createServer(async (request, response) => {
       env: { ...process.env, METRONOME_TIMEZONE: fixtureTimezone },
     });
     response.writeHead(stdout ? 200 : 204, { 'Content-Type': 'text/html' }).end(stdout);
+  } else if (route === '/api/job-tags') {
+    const tags = ['ops', 'prod', 'project'];
+    if (++tagRequests > 1) tags.push('staging');
+    response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(tags));
   } else if (route.startsWith('/api/system-load')) {
     if (metricsUnavailable) { response.writeHead(503).end(); return; }
     response.setHeader('Content-Type', 'application/json');

@@ -193,6 +193,9 @@ proc formatBatchDeleteNotice(deleted, skipped, blocked: int): string =
     else:
       result.add(" " & $skipped & " skipped.")
 
+proc jobTagsApi(ctx: Context) {.async, gcsafe.} =
+  resp jsonResponse(%listJobTags())
+
 proc jobsOverview(ctx: Context) {.async, gcsafe.} =
   let filters = ctx.inventoryFilters()
   let notice =
@@ -1694,6 +1697,7 @@ proc newDashboardApp*(cfg: AppConfig; installShutdownHook = true): Prologue =
   app.addRoute("/jobs", jobsOverview, HttpGet)
   app.addRoute("/logs", logsOverview, HttpGet)
   app.addRoute("/logs/export", logsExport, HttpGet)
+  app.addRoute("/api/job-tags", jobTagsApi, HttpGet, middlewares = [requireRole(admin)])
   app.addRoute("/api/system-load", systemLoadApi, HttpGet)
   app.addRoute("/api/jobs/{id}/run-trends", runTrendsApi, HttpGet)
   app.addRoute("/jobs", createJob, HttpPost, middlewares = [requireRole(admin)])
