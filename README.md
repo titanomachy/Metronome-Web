@@ -8,6 +8,8 @@ A web scheduler dashboard for [Metronome](https://github.com/titanomachy/Metrono
 
 Metronome Web schedules and supervises shell commands and DAG workflows, persists execution history and runtime logs in SQLite, and exposes a live web UI alongside a programmatic REST API and optional multi-site coordination.
 
+See the [operations guide](docs/OPERATIONS.md) for everyday tasks, the [deployment runbook](docs/DEPLOYMENT.md) for installation and recovery, and the [changelog](CHANGELOG.md) for unreleased changes.
+
 Commands are trusted administrator input evaluated by the host system shell under the Metronome Web OS account, with a copied environment plus scoped variables and encrypted secret references. Captured stdout, stderr, and summaries are redacted before persistence. The server binds to loopback by default; remote deployments should use named accounts behind a TLS reverse proxy.
 
 Built with:
@@ -167,7 +169,7 @@ Metronome Web supports four schedule kinds:
 - **Timer**: systemd-style `OnCalendar` expressions.
 - **One-shot**: Single execution at a future date and time.
 
-Every job can run on schedule or on demand via **Trigger Now**, with an optional working directory. New jobs receive a UUIDv4 ID and a unique name (`2–64` letters, digits, hyphens, or underscores); renaming a job without schedule changes preserves its ID, active work, history, and workflow links.
+Jobs can run on schedule or on demand via **Trigger Now**, with an optional working directory. Choose a unique name of 2–64 letters, digits, hyphens or underscores. Metronome generates a UUIDv4 ID for jobs created in the browser or through the API without an explicit ID. Changing only the name preserves the ID, active work, history and workflow links.
 
 ### Execution policies and limits
 
@@ -244,7 +246,7 @@ Each executed workflow node receives these child environment variables (overridi
 
 ## Notifications and maintenance windows
 
-Admins manage notification channels and delivery history at `/notifications` and attach channels to jobs or workflows in their editors. Each attachment selects which events fire (failure/launch error, timeout, skipped, recovery) and a consecutive failure threshold (`1–1000`). A settled retry chain counts once; hitting the threshold emits one failure notification, and the next success emits one recovery notification.
+Admins manage notification channels and delivery history at `/notifications` and attach channels to jobs or workflows in their editors. Each attachment selects which events fire (failure/launch error, timeout, skipped, recovery) and a consecutive failure threshold (`1–1000`). A settled retry chain counts once. When a failure alert cannot be delivered, the next qualifying failure can trigger another delivery. After a successful alert, the next success can send a recovery notification if enabled.
 
 ### Channel types
 
@@ -308,8 +310,8 @@ At `/maintenance`, admins can define UTC blackout windows scoped globally or to 
 
 ## Monitoring, logs, and storage
 
-- **Run history & trends**: Job detail pages show 25 attempts per page with expandable stdout/stderr inspection and an ECharts **Execution trends** chart combining hourly duration rollups, recent attempt durations, and outcome counts.
-- **Runtime logs**: `/logs` supports live-polled filtering by level, job, literal text, UTC `since`, and limit, plus streaming exports (`GET /logs/export?format=text|jsonl`, up to 10,000 rows).
+- **Run history & trends**: Run History checks for changes every five seconds and shows 25 attempts per page with expandable stdout/stderr inspection and an ECharts **Execution trends** chart combining hourly duration rollups, recent attempt durations, and outcome counts.
+- **Runtime logs**: Job details let you switch between newest and oldest first while polling continues. `/logs` supports live-polled filtering by level, job, literal text, UTC `since`, and limit, plus streaming exports (`GET /logs/export?format=text|jsonl`, up to 10,000 rows).
 - **Host telemetry**: Samples Linux load averages (`1m`/`5m`/`15m`), memory usage (`MemTotal - MemAvailable`), and database/root filesystem usage every minute (`GET /api/system-load?window=6h|24h|7d`). Retains 7 hours of raw samples and 30 days of hourly rollups.
 
   ![Host telemetry example with synthetic data](assets/screenshot-host-metrics.png)

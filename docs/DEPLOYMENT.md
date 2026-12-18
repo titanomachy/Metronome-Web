@@ -5,12 +5,16 @@ The server and scheduler share one dispatcher and one SQLite connection. Jobs
 execute trusted shell commands as the service account, so grant that account
 only the filesystem and network access its jobs need.
 
+For inventory management, quiet hours, alert testing and workflow replay,
+see the [operations guide](OPERATIONS.md).
+
 ## Build and stage the release
 
 Build with Nim 2.2.10+, a C compiler, Node.js, npm, and curl. The CSS build
 downloads the standalone Tailwind CLI for the build host (glibc Linux on ARM64
 or x86-64) on first use. Runtime hosts need `getent`, OpenSSL, and system CA
-certificates for webhook delivery. Node.js and Nim are only build/test
+certificates for webhook delivery. Email channels also require `curl` with
+SMTP and TLS support on the service host. Node.js and Nim are only build/test
 dependencies. From the repository root:
 
 ```sh
@@ -57,6 +61,13 @@ file = "/etc/metronome-web/auth.cfg"
 max_concurrent_commands = "8"
 max_queue_size = "64"
 ```
+
+To align displayed times and local schedules, set `timezone = "Europe/Amsterdam"`
+under `[server]` or choose another IANA timezone for the site. Restart the
+service after changing this setting. If omitted, the dashboard displays UTC
+and local schedules and quiet hours use the host timezone. Check for
+`METRONOME_TIMEZONE` or `--timezone` overrides if the active setting differs
+from the file. The coordinator has its own schedule timezone.
 
 Create `/etc/metronome-web/auth.cfg` with at least one named account. Generate
 its hash interactively using `./build/metronome_web --hash-password`:
@@ -110,6 +121,13 @@ Sign in at `https://scheduler.example.com`. `/healthz` exposes readiness only;
 `/metrics` requires a browser session or a viewer-or-higher Bearer token. Never
 put a shared token in a proxy config, README or service unit.
 
+If you use email alerts, check `curl --version` on the service host for
+`smtp` and, for implicit TLS, `smtps`. Configure a relay in **Notifications**
+or supply the [SMTP environment variables](../README.md#channel-types) to
+the service. A channel with its own relay uses those settings as a unit.
+Verify delivery with [Test Channel](OPERATIONS.md#set-up-and-verify-alerts)
+after deployment or credential rotation.
+
 ## Install the web app and update releases
 
 On HTTPS (or localhost during development), browsers supporting PWA installation
@@ -132,6 +150,11 @@ or use SQLite's online backup API; copying a live `.db` without its WAL can lose
 committed writes. Startup applies additive migrations transactionally. Restore
 an older binary only alongside a compatible database backup; do not assume a
 previous binary understands a newer schema. Test restores before relying on them.
+
+After an upgrade, check `/healthz`, sign in, and verify a known job's ID,
+history and next fire time. Check local group badges and quiet hours if used.
+A definition export alone cannot restore inventory groups, history or secret
+values. See [moving definitions and restoring state](OPERATIONS.md#move-definitions-or-restore-an-instance).
 
 ## Multi-site coordination and operations
 

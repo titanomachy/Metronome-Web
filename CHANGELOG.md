@@ -2,6 +2,77 @@
 
 ## Unreleased
 
+See the [operations guide](docs/OPERATIONS.md) for daily use and the
+[deployment runbook](docs/DEPLOYMENT.md) for installation, upgrades and recovery.
+The entries below cover the project before its first release. Earlier roadmap
+and multi-site sections retain the implementation history.
+
+### Jobs, schedules and inventory
+
+- Add colored group badges beside job names, bulk assignment and removal,
+  group and ungrouped filters, sortable headers and a mobile sort menu.
+  Each job can have one instance-local group. Group membership stays out of
+  exports and cluster synchronization. Sort the complete filtered result before
+  pagination and retain filters and ordering across inventory actions. (`4e07733`)
+- Add recurring quiet hours to local jobs and JSON definitions. Pause scheduled
+  starts and retries or keep collecting results while muting notifications.
+  Both modes freeze job alert counters. Support overnight windows and linked
+  jobs in scheduled workflows. (`2402d4d`)
+- Add a server timezone setting through Config, `[server] timezone`,
+  `METRONOME_TIMEZONE` and `--timezone`. Apply it to display times, local cron
+  schedules and calendar timers without an explicit zone, including workflows.
+  Keep stored history and API timestamps in UTC. (`9d038b0`)
+- Add existing-tag suggestions to the editor and confirmed batch deletion to
+  the inventory. Report skipped jobs, including those referenced by workflows.
+  (`f9f7d7d`, `c7b5f6a`)
+- Separate editable names from stable job IDs. Schema migration v7 initializes
+  existing names from IDs. Browser-created jobs and API creations without IDs
+  receive UUIDv4 identifiers. Name-only edits preserve active work, history,
+  URLs and workflow links. (`7cc2b37`)
+
+### Monitoring and navigation
+
+- Refresh inventory status and next fire time every ten seconds without
+  replacing the selected rows. Poll the current Run History page every five
+  seconds and skip unchanged renders. (`08e3838`, `1829838`)
+- Add newest-first and oldest-first ordering to job runtime logs. Preserve
+  the selection during polling and position the status line consistently
+  with the chosen order. (`47bc21d`, `7490a6c`)
+- Add a mobile navigation drawer, stacked inventory cards and responsive
+  controls. Reorganize job details around metrics, configuration, forecasts
+  and execution trends. Improve use of available space on wide screens.
+  (`d1f57f7`, `c7b5f6a`, `4e107cc`, `4183e58`)
+
+### Lifecycle notifications
+
+- Add email channels with up to 16 recipients, verified SMTP over STARTTLS
+  or implicit TLS, per-channel relay settings and password secret references.
+  Support service-level SMTP defaults. Include job names, failure duration,
+  consecutive failures and attempt counts in lifecycle summaries.
+  (`d1414f4`, `ddf3bd3`)
+- Allow the next qualifying job or workflow failure to send an alert when
+  the previous failure notification could not be delivered. Format email
+  dates and human-readable times in the configured timezone. (`dc88bc9`)
+- Normalize browser line endings before running multiline notification
+  commands. (`ee15961`)
+
+### Configuration, reliability and builds
+
+- Add `metronome.cfg` configuration with environment and command-line overrides.
+  Move named accounts to `auth.cfg` with scrypt password hashes, browser login
+  and revocable sessions. (`c6a9eee`, `cff9af6`)
+- Harden POSIX process-group cleanup, isolate command launch failures and
+  preserve diagnostics when SQLite logging fails. Handle elapsed workflow
+  timers at startup and Windows line endings in DSL imports. (`e573e13`)
+- Restrict static serving to explicitly allowed assets, redact overlapping
+  secrets and truncated prefixes, and reuse the HTTPS webhook TLS context.
+  (`e573e13`)
+- Improve missing or invalid secret-key diagnostics without echoing submitted
+  values. Download and cache the pinned Tailwind CLI on first use for supported
+  Linux and macOS builds. (`484ffc2`)
+- Add GitHub Actions for Nim and browser tests and publish a line coverage
+  badge. (`277eff7`, `cd22530`)
+
 ### Multi-Site Category 10 — Deployment, cutover and multi-runner verification
 
 - Add `--issue-capability=enroll|publish|reconcile` CLI bootstrap flag to
