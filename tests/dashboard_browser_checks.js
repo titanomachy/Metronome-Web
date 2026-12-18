@@ -232,15 +232,19 @@ document.addEventListener('DOMContentLoaded', async () => {
     const originalEntries = viewport.firstElementChild;
     const jobLogs = panel.id === 'job-terminal';
     const history = document.getElementById('run-history');
-    const orderToggle = panel.querySelector('#job-log-order');
+    const [newest, oldest] = panel.querySelectorAll('.log-order button');
+    const sortable = jobLogs || location.pathname === '/logs';
+    const selected = (button) => button.getAttribute('aria-pressed') === 'true';
     const logLines = () => [...viewport.querySelectorAll('.log-line')];
-    if (jobLogs) {
-      check(orderToggle?.textContent.includes('Newest first'), 'Job log order toggle must start newest first');
-      check(logLines()[0].textContent.endsWith('Literal 100%_ + failure'), 'Newest log must start at the top');
+    if (sortable) {
+      check(selected(newest) && !selected(oldest), 'Logs must start newest first');
+      const latest = jobLogs ? 'Literal 100%_ + failure' : 'Not selected';
+      newest.click();
+      check(logLines()[0].textContent.endsWith(latest), 'Newest log must start at the top');
       check(originalEntries.firstElementChild.matches('.listening'), 'Listening status must start at the top');
-      orderToggle.click();
-      check(orderToggle.textContent.includes('Oldest first'), 'Job log order toggle did not show oldest first');
-      check(logLines().at(-1).textContent.endsWith('Literal 100%_ + failure'), 'Oldest first did not reverse the logs');
+      oldest.click();
+      check(selected(oldest) && !selected(newest), 'Oldest first was not selected');
+      check(logLines().at(-1).textContent.endsWith(latest), 'Oldest first did not reverse the logs');
       check(originalEntries.lastElementChild.matches('.listening'), 'Oldest first must move the listening status to the bottom');
     }
     const footer = document.getElementById('server-status');
@@ -278,13 +282,13 @@ document.addEventListener('DOMContentLoaded', async () => {
     check(panel.querySelector('.terminal-content') === viewport, 'Scroll viewport replaced');
     check(viewport.firstElementChild !== originalEntries, 'Entries did not refresh');
     check(viewport.scrollTop === scrollTop, 'Scroll position changed');
-    if (jobLogs) {
+    if (sortable) {
       const refreshedEntries = viewport.firstElementChild;
-      check(orderToggle.textContent.includes('Oldest first'), 'Polling reset the job log order toggle');
+      check(selected(oldest) && !selected(newest), 'Polling reset the log order');
       check(logLines().at(-1).textContent.endsWith('Refreshed polling entry'), 'New log did not go to the bottom');
       check(refreshedEntries.lastElementChild.matches('.listening'), 'Polling moved the listening status away from the bottom');
-      orderToggle.click();
-      check(orderToggle.textContent.includes('Newest first'), 'Job log order toggle did not return to newest first');
+      newest.click();
+      check(selected(newest) && !selected(oldest), 'Newest first was not selected');
       check(logLines()[0].textContent.endsWith('Refreshed polling entry'), 'Newest first did not put the new log on top');
       check(refreshedEntries.firstElementChild.matches('.listening'), 'Newest first must move the listening status back to the top');
     }

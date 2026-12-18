@@ -1001,7 +1001,9 @@ proc logsPartial(ctx: Context) {.async, gcsafe.} =
   try:
     let filter = ctx.logFilterFromQuery()
     # An explicit global scope keeps the filtered /logs viewport's stable ID.
-    if ctx.queryParam("scope") == "global":
+    if ctx.queryParam("scope") == "dashboard":
+      resp htmlResponse($logEntries(filter = filter, dashboard = true))
+    elif ctx.queryParam("scope") == "global":
       resp htmlResponse($logEntries(filter = filter))
     else:
       resp htmlResponse($logEntries(filter.jobId, filter = filter))

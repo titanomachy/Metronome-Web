@@ -977,25 +977,28 @@
     window.setInterval(update, 1000);
   };
 
-  const initializeJobLogOrder = () => {
-    const toggle = document.getElementById('job-log-order');
-    if (!toggle) return;
-    const panel = document.getElementById('job-terminal');
-    const label = toggle.querySelector('[data-log-order-label]');
-    let newestFirst = true;
+  const initializeLogOrder = () => {
+    const group = document.querySelector('.log-order');
+    if (!group) return;
+    const panel = group.closest('.terminal-panel');
+    const [newest, oldest] = group.querySelectorAll('button');
 
     const reverseEntries = (entries) => {
-      const reversed = Array.from(entries.children).reverse();
-      entries.append(...reversed);
+      entries.append(...Array.from(entries.children).reverse());
     };
 
-    toggle.addEventListener('click', () => {
-      newestFirst = !newestFirst;
-      label.textContent = newestFirst ? 'Newest first' : 'Oldest first';
-      reverseEntries(panel.querySelector('#job-log-entries'));
-    });
+    for (const button of [newest, oldest]) {
+      button.addEventListener('click', () => {
+        if (button.getAttribute('aria-pressed') === 'true') return;
+        newest.setAttribute('aria-pressed', String(button === newest));
+        oldest.setAttribute('aria-pressed', String(button === oldest));
+        reverseEntries(panel.querySelector('.log-entries'));
+      });
+    }
     panel.addEventListener('htmx:afterSwap', ({ target }) => {
-      if (!newestFirst && target.id === 'job-log-entries') reverseEntries(target);
+      if (target.matches('.log-entries') && oldest.getAttribute('aria-pressed') === 'true') {
+        reverseEntries(target);
+      }
     });
   };
 
@@ -1210,7 +1213,7 @@
     initializeNavigationDrawer();
     initializeMobileSearch();
     initializeInventoryCountdowns();
-    initializeJobLogOrder();
+    initializeLogOrder();
     initializeJobTags();
     refreshFormUi();
   };

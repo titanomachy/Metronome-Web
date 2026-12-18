@@ -322,6 +322,17 @@ suite "Metronome dashboard UI":
     check detail.innerText.contains("00:15:00 Europe/Amsterdam")
     check detail.attr("data-timezone") == "Europe/Amsterdam"
 
+  test "dashboard keeps its chronological feed while Logs defaults to newest first":
+    addLog("tick", "info", "earlier entry")
+    addLog("tick", "info", "later entry")
+    let dashboard = $logsPanel(dashboard = true)
+    check dashboard.contains("/partials/logs?scope=dashboard")
+    check not dashboard.contains("Newest first")
+    check dashboard.find("earlier entry") < dashboard.find("later entry")
+    let logs = $logsPanel()
+    check logs.contains("Newest first") and logs.contains("Oldest first")
+    check logs.find("later entry") < logs.find("earlier entry")
+
   test "only log entries poll and the terminal viewport and input stay outside the swap":
     for jobId in ["", "tick"]:
       let panel = parseHtml("<div>" & $logsPanel(jobId) & "</div>")

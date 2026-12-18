@@ -661,11 +661,15 @@
   .window-red { @apply bg-red/60; }
   .window-yellow { @apply bg-yellow/60; }
   .window-green { @apply bg-green/60; }
-  .terminal-tools { @apply ml-auto flex items-center gap-2 text-xs text-muted; }
+  .terminal-tools { @apply ml-auto flex flex-wrap items-center gap-2 text-xs text-muted; }
   .terminal-tools a, .terminal-tools button {
     @apply inline-flex items-center gap-1 rounded-sm border border-border/60 bg-surface-container px-2.5 py-1.5 font-mono text-[11px] text-[#b9caca] transition-colors hover:border-cyan hover:text-white;
     min-block-size: var(--target-size);
   }
+  .log-order { @apply inline-flex; }
+  .log-order button:first-child { @apply rounded-r-none; }
+  .log-order button:last-child { @apply rounded-l-none; }
+  .log-order button[aria-pressed="true"] { @apply border-cyan bg-cyan text-surface-lowest font-bold; }
   .terminal-tools .material-symbols-outlined { @apply text-base; }
   .terminal-content { @apply flex-1 overflow-y-auto p-3 font-mono text-[12px] leading-5 text-muted sm:p-5; }
   .log-entries { @apply space-y-2; }

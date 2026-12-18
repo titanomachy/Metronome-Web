@@ -454,36 +454,40 @@ proc logLine(entry: LogEntry): VNode =
       text level & ":"
     text " " & entry.message
 
-proc logFilterQuery*(filter: LogFilter): string =
+proc logFilterQuery*(filter: LogFilter; scope = ""): string =
   ## Shared encoded query for polling and downloads; never interpolate raw text.
   var params: seq[(string, string)]
   for (key, value) in [("job", filter.jobId), ("level", filter.level),
       ("q", filter.q), ("since", filter.since)]:
     if value.len > 0: params.add((key, value))
   if filter.limit != 12: params.add(("limit", $filter.limit))
+  if scope.len > 0: params.add(("scope", scope))
   if params.len > 0: "?" & encodeQuery(params) else: ""
 
-proc logEntries*(jobId = ""; polling = true; filter = LogFilter()): VNode =
+proc logEntries*(jobId = ""; polling = true; filter = LogFilter(); dashboard = false): VNode =
   ## Pollable entries fragment. Its parent terminal viewport and command input
   ## must remain mounted so refreshes preserve scrolling, focus, and typed text.
   var selected = filter
   if jobId.len > 0: selected.jobId = jobId
   var entries = filteredLogs(selected)
-  if jobId.len == 0: entries.reverse()
+  if dashboard: entries.reverse()
   let listening = buildHtml(p(class = "listening")):
     text "Listening for events..."
   result = buildHtml(tdiv(class = "log-entries",
       id = if jobId.len > 0: "job-log-entries" else: "runtime-log-entries")):
-    if jobId.len > 0:
+    if not dashboard:
       listening
     for entry in entries:
       logLine(entry)
-    if jobId.len == 0:
+    if dashboard:
       listening
   if polling:
+    let scope =
+      if dashboard: "dashboard"
+      elif jobId.len == 0 and selected.jobId.len > 0: "global"
+      else: ""
     discard result.setAttrs({
-      "hx-get": "/partials/logs" & logFilterQuery(selected) &
-        (if jobId.len == 0 and selected.jobId.len > 0: "&scope=global" else: ""),
+      "hx-get": "/partials/logs" & logFilterQuery(selected, scope),
       "hx-trigger": "every 4s",
       "hx-swap": "outerHTML"
     })
@@ -496,7 +500,7 @@ proc terminalResult*(output = ""): VNode =
     text output
 
 proc logsPanel*(jobId = ""; polling = true; csrf = ""; terminalOutput = "";
-    filter = LogFilter()): VNode =
+    filter = LogFilter(); dashboard = false): VNode =
   var selected = filter
   if jobId.len > 0: selected.jobId = jobId
   let exportQuery = logFilterQuery(selected)
@@ -510,19 +514,19 @@ proc logsPanel*(jobId = ""; polling = true; csrf = ""; terminalOutput = "";
       span(class = "eyebrow"):
         text (if jobId.len > 0: "JOB RUNTIME LOGS" else: "RUNTIME LOGS")
       tdiv(class = "terminal-tools"):
-        if jobId.len > 0:
-          button(id = "job-log-order", `type` = "button", title = "Reverse log order",
-              `aria-controls` = "job-log-entries"):
-            icon("swap_vert")
-            span(`data-log-order-label` = ""):
-              text "Newest first"
+        if not dashboard:
+          tdiv(class = "log-order", role = "group", `aria-label` = "Log order"):
+            for order in ["Newest first", "Oldest first"]:
+              button(`type` = "button", `aria-pressed` = $(order == "Newest first"),
+                  `aria-controls` = if jobId.len > 0: "job-log-entries" else: "runtime-log-entries"):
+                text order
         a(href = "/logs/export" & exportQuery & exportSeparator & "format=text", title = "Download filtered text logs"):
           icon("download")
           text "Text"
         a(href = "/logs/export" & exportQuery & exportSeparator & "format=jsonl", title = "Download filtered JSONL logs"):
           text "JSONL"
     tdiv(class = "terminal-content"):
-      logEntries(jobId, polling, filter)
+      logEntries(jobId, polling, filter, dashboard)
     if jobId.len == 0:
       terminalResult(terminalOutput)
       form(class = "terminal-command", `method` = "post", action = "/terminal",
@@ -666,7 +670,7 @@ proc dashboardContent*(csrf = ""): VNode =
       schedulerRuntimeCard()
     section(class = "monitor-grid"):
       activityTable()
-      logsPanel(csrf = csrf)
+      logsPanel(csrf = csrf, dashboard = true)
 
 proc dashboardPage*(csrf = ""; role = admin; user = ""): string =
   document("Scheduler Dashboard", "dashboard", dashboardContent(csrf),
