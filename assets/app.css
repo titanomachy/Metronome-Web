@@ -209,7 +209,7 @@
   }
   .brand { @apply flex min-w-0 items-center gap-3 px-1; }
   .brand-mark {
-    @apply flex size-9 shrink-0 items-center justify-center rounded-sm bg-cyan font-mono text-xl font-bold text-[#003739];
+    @apply size-9 shrink-0 rounded-sm;
     box-shadow: 0 0 18px color-mix(in srgb, var(--color-cyan) 10%, transparent);
   }
   .brand h1 { @apply m-0 truncate text-xl font-bold leading-tight text-white; }

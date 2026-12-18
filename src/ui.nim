@@ -81,6 +81,15 @@ proc navItem(label, iconName, href, active: string): VNode =
   if isActive:
     result.setAttr("aria-current", "page")
 
+const StaticAssetVersion* = staticRead("../public/asset-version.txt").strip()
+
+proc versionedAsset*(path: string): string =
+  ## Bump public/asset-version.txt whenever deployed cached static bytes change.
+  path & "?v=" & StaticAssetVersion
+
+proc brandMark(): VNode =
+  buildHtml(img(class = "brand-mark", src = versionedAsset("/favicon.svg"), alt = ""))
+
 proc sidebar(active: string; role: Role): VNode =
   let closeButton = buildHtml(button(class = "icon-button drawer-close", id = "drawer-close",
       `type` = "button", `aria-label` = "Close navigation menu")):
@@ -92,9 +101,7 @@ proc sidebar(active: string; role: Role): VNode =
       tdiv(class = "drawer-sheet"):
         tdiv(class = "drawer-header"):
           a(class = "brand", href = "/"):
-            tdiv(class = "brand-mark"):
-              span:
-                text "M"
+            brandMark()
             tdiv:
               h1:
                 text "Metronome"
@@ -215,12 +222,6 @@ proc globalFooter*(): VNode =
       text (if available: "SQLITE AVAILABLE" else: "SQLITE UNAVAILABLE")
     telemetryUnavailable()
 
-const StaticAssetVersion* = staticRead("../public/asset-version.txt").strip()
-
-proc versionedAsset*(path: string): string =
-  ## Bump public/asset-version.txt whenever deployed cached static bytes change.
-  path & "?v=" & StaticAssetVersion
-
 proc pageHead(titleText: string; scripts: openArray[string]): VNode =
   let pngIcon = buildHtml(link(rel = "icon", `type` = "image/png", href = "/favicon-32x32.png"))
   discard pngIcon.setAttrs([("sizes", "32x32")])
@@ -300,9 +301,7 @@ proc loginPage*(csrf = ""; username = ""; nextPath = ""; error = "";
       main(class = "login-shell"):
         section(class = "login-card", `aria-labelledby` = "login-heading"):
           tdiv(class = "login-brand"):
-            tdiv(class = "brand-mark"):
-              span:
-                text "M"
+            brandMark()
             tdiv:
               h1(id = "login-heading"):
                 text "Sign in to Metronome"

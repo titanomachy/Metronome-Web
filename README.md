@@ -30,9 +30,9 @@ These screenshots use demo jobs, workflows, and telemetry.
 | --- | --- |
 | ![Metronome Web jobs inventory with filters and job actions](./assets/screenshot-metronome-jobs.png) | ![Metronome Web job detail with predicted runs, execution trends, and run history](./assets/screenshot-metronome-job-detail.png) |
 
-| Job Editor & Live Nim DSL Preview | Workflow Canvas |
+| Job Editor & Live Nim DSL Preview · [More settings](#job-editor) | Workflow Canvas |
 | --- | --- |
-| ![Metronome Web job editor](./assets/screenshot-metronome-job-editor.png) | ![Metronome Web workflow canvas](./assets/workflow-canvas.png) |
+| ![Job Editor showing an hourly backup at 15 minutes past the hour, its shell command, working directory and live Nim DSL preview](./assets/screenshot-metronome-job-editor.png) | ![Metronome Web workflow canvas](./assets/workflow-canvas.png) |
 
 | Workflow Run Viewer | Runtime Logs & Terminal |
 | --- | --- |
@@ -170,6 +170,14 @@ Metronome Web supports four schedule kinds:
 - **One-shot**: Single execution at a future date and time.
 
 Jobs can run on schedule or on demand via **Trigger Now**, with an optional working directory. Choose a unique name of 2–64 letters, digits, hyphens or underscores. Metronome generates a UUIDv4 ID for jobs created in the browser or through the API without an explicit ID. Changing only the name preserves the ID, active work, history and workflow links.
+
+### Job Editor
+
+The [hourly backup](./assets/screenshot-metronome-job-editor.png) uses a stored database password and retries up to three times with exponential backoff. On Saturday and Sunday nights, backups keep running while alerts are muted from 22:00 to 07:00.
+
+| Tags, environment & secrets | Overlap, retries & jitter | Notifications & quiet hours |
+| --- | --- | --- |
+| ![Production backup tags, database name, retention period and PGPASSWORD secret reference](./assets/screenshot-metronome-job-environment.png) | ![Skip overlapping runs and retry up to three times with a 10-second initial delay, exponential backoff and one second of schedule jitter](./assets/screenshot-metronome-job-retries.png) | ![Operations webhook for failures, timeouts and recovery with a two-failure threshold and weekend quiet hours](./assets/screenshot-metronome-job-alerts.png) |
 
 ### Execution policies and limits
 

@@ -621,9 +621,12 @@ suite "Metronome dashboard UI":
       check page.contains("src=\"" & versionedAsset("/app.js") & "\"")
       check page.contains("#00dce5")
 
-  test "document and login pages include local favicon and touch icon links":
+  test "document and login pages share the logo and local icons":
     for htmlText in [dashboardPage(), loginPage()]:
       let page = parseHtml(htmlText)
+      let marks = page.findAll("img").filterIt(it.attr("class") == "brand-mark")
+      check marks.len == 1
+      check marks.allIt(it.attr("src") == versionedAsset("/favicon.svg"))
       let links = page.findAll("link")
       check links.anyIt(it.attr("rel") == "icon" and it.attr("type") == "image/svg+xml" and
         it.attr("href") == "/favicon.svg")
