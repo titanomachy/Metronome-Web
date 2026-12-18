@@ -23,6 +23,13 @@ proc main() =
     addRun("tick", "success", "New run in history", timestamp(), 73)
 
   saveNotificationChannel(NotificationChannel(id: "browser-alerts", name: "Browser alerts", kind: ckCommand, target: "true"))
+  if paramCount() > 1 and paramStr(2) == "deliveries":
+    let jobId = "968e3d61-d3f0-4d59-9fc8-f6b881fc8599"
+    insertJob(Job(id: jobId, name: "nightly-backup", kind: jkInterval, intervalSeconds: 3600))
+    for status in ["success", "timeout", "failed", "cancelled", "success", "success"]:
+      addNotificationDelivery(NotificationDelivery(channelId: "browser-alerts",
+        targetKey: "job:" & jobId, eventKind: "recovered",
+        status: status, detail: "Command " & status), jobId)
   replaceJobNotifications("tick", @[JobNotification(channelId: "browser-alerts", failureThreshold: 3)])
   saveMaintenanceWindow(MaintenanceWindow(id: "browser-deploy", name: "Deployment", scope: msJob,
     target: "tick", startsAt: "2030-01-01T10:00:00", endsAt: "2030-01-01T11:00:00"))

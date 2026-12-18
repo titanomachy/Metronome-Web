@@ -1461,13 +1461,54 @@ proc addNotificationDelivery*(delivery: NotificationDelivery; jobId = ""; workfl
         (if delivery.createdAt.len > 0: delivery.createdAt else: timestamp()))
       pruneNotificationDeliveries(db, "now")
 
-proc recentNotificationDeliveries*(limit = 50): seq[NotificationDelivery] {.gcsafe.} =
+proc deliveryFilterOptions*(): tuple[channels, events: seq[string]] {.gcsafe.} =
   {.cast(gcsafe).}:
-    for row in databaseConnection().iterate("""SELECT id, COALESCE(channel_id, ''), target_key,
-      event_kind, status, detail, created_at FROM notification_deliveries ORDER BY id DESC LIMIT ?""", max(0, min(limit, 200))):
-      let (id, channel, target, event, status, detail, created) = row.unpack((int, string, string, string, string, string, string))
-      result.add(NotificationDelivery(id: id, channelId: channel, targetKey: target,
-        eventKind: event, status: status, detail: detail, createdAt: created))
+    let db = databaseConnection()
+    for row in db.iterate("SELECT DISTINCT channel_id FROM notification_deliveries WHERE channel_id IS NOT NULL ORDER BY channel_id"):
+      result.channels.add(row[0].fromDb(string))
+    for row in db.iterate("SELECT DISTINCT event_kind FROM notification_deliveries ORDER BY event_kind"):
+      result.events.add(row[0].fromDb(string))
+
+proc notificationDeliveryPage*(filter: DeliveryFilter; sort = "-time"; page = 1;
+    pageSize = 50): DeliveryPage {.gcsafe.} =
+  {.cast(gcsafe).}:
+    let db = databaseConnection()
+    var source = """ FROM notification_deliveries d
+      LEFT JOIN jobs j ON j.id = d.job_id WHERE 1=1"""
+    var params: seq[DbValue]
+    for (column, value) in [("d.channel_id", filter.channel), ("d.event_kind", filter.event), ("d.status", filter.status)]:
+      if value.len > 0:
+        source.add(" AND " & column & " = ?")
+        params.add(toDb(value))
+    if filter.q.len > 0:
+      source.add(""" AND (instr(lower(d.target_key), lower(?)) > 0
+        OR instr(lower(j.name), lower(?)) > 0 OR instr(lower(d.detail), lower(?)) > 0)""")
+      for i in 1..3: params.add(toDb(filter.q))
+    result.total = db.value("SELECT COUNT(*)" & source, params).get.fromDb(int)
+    result.pageSize = clamp(pageSize, 1, 200)
+    result.page = clamp(page, 1, max(1, (result.total + result.pageSize - 1) div result.pageSize))
+    let column = case sort.strip(chars = {'-'})
+      of "channel": "d.channel_id"
+      of "target": "COALESCE(NULLIF(j.name, ''), d.target_key)"
+      of "event": "d.event_kind"
+      of "status": "d.status"
+      of "detail": "d.detail"
+      else: "d.created_at"
+    let direction = if sort.startsWith("-"): " DESC" else: " ASC"
+    let query = """SELECT d.id, COALESCE(d.channel_id, ''), d.target_key, d.event_kind,
+      d.status, d.detail, d.created_at, COALESCE(j.name, '')""" & source &
+      " ORDER BY " & column & " COLLATE NOCASE" & direction & ", d.id" & direction & " LIMIT ? OFFSET ?"
+    params.add(toDb(result.pageSize))
+    params.add(toDb((result.page - 1) * result.pageSize))
+    for row in db.all(query, params):
+      let (id, channel, target, event, status, detail, created, name) =
+        row.unpack((int, string, string, string, string, string, string, string))
+      result.items.add(NotificationDelivery(id: id, channelId: channel, targetKey: target,
+        eventKind: event, status: status, detail: detail, createdAt: created, jobName: name))
+
+proc recentNotificationDeliveries*(limit = 50; filter = DeliveryFilter()): seq[NotificationDelivery] {.gcsafe.} =
+  if limit > 0:
+    result = notificationDeliveryPage(filter, pageSize = limit).items
 
 proc validateUtcInstant*(value: string) =
   try:

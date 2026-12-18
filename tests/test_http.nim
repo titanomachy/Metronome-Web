@@ -462,6 +462,48 @@ suite "Production HTTP routes and handlers":
     check triggered.response.headers["location"][0].contains("rejected=1")
     check app.request(HttpPost, "/jobs/bulk?tag=missing&action=pause", session.cookie, session.token).response.code == Http409
 
+  test "delivery filters precede the limit and sorting preserves the matching history":
+    for id in ["ops", "dev"]:
+      saveNotificationChannel(NotificationChannel(id: id, name: id, kind: ckCommand, target: "true"))
+    renameJob("tick", "heartbeat-check")
+    for channel in ["ops", "dev"]:
+      for detail in ["Alpha 100%_ &", "Zulu 100%_ &", "unrelated"]:
+        addNotificationDelivery(NotificationDelivery(channelId: channel, targetKey: "job:tick",
+          eventKind: "failed", status: "success", detail: detail), "tick")
+    for i in 1..51:
+      addNotificationDelivery(NotificationDelivery(channelId: "ops", targetKey: "job:other",
+        eventKind: "recovered", status: "failed", detail: "retry"))
+    let path = "/notifications?channel=ops&event=failed&status=success&q=100%25_%20%26"
+    let page = app.request(HttpGet, path & "&sort=detail", session.cookie).response.body
+    check page.contains("Latest 2 deliveries")
+    check page.contains("aria-sort=\"ascending\"")
+    check page.contains("q=100%25_+%26&amp;sort=-detail")
+    check page.find("Alpha") >= 0 and page.find("Alpha") < page.find("Zulu")
+    check not page.contains("unrelated")
+    let reversed = app.request(HttpGet, path & "&sort=-detail", session.cookie).response.body
+    check reversed.find("Zulu") >= 0 and reversed.find("Zulu") < reversed.find("Alpha")
+    let target = app.request(HttpGet, "/notifications?q=TICK&sort=invalid", session.cookie).response.body
+    check target.contains("Latest 6 deliveries")
+    let named = app.request(HttpGet, "/notifications?q=HEARTBEAT", session.cookie).response.body
+    check named.contains("Latest 6 deliveries")
+    check named.find("<strong>heartbeat-check</strong>") >= 0
+    check named.find("<strong>heartbeat-check</strong>") < named.find("job:tick")
+    let first = app.request(HttpGet, "/notifications?channel=ops&sort=detail", session.cookie).response.body
+    check first.contains("1–50 of 54")
+    check first.contains("Alpha 100%")
+    check not first.contains("Zulu 100%")
+    check first.contains("channel=ops&amp;sort=detail&amp;page=2")
+    let last = app.request(HttpGet, "/notifications?channel=ops&sort=detail&page=999", session.cookie).response.body
+    check last.contains("51–54 of 54")
+    check last.contains("Page 2 of 2")
+    check last.contains("Zulu 100%")
+    check not last.contains("Alpha 100%")
+    check last.contains("channel=ops&amp;sort=detail&amp;page=2")
+    check target.contains("aria-sort=\"descending\"")
+    let empty = app.request(HttpGet, "/notifications?status=timeout", session.cookie).response.body
+    check empty.contains("No matching deliveries")
+    check empty.contains("Reset")
+
   test "notification CRUD, test dispatch, editor attachments and maintenance forms":
     proc mock(channel: NotificationChannel; payload: JsonNode): Future[HookResult] {.async, gcsafe.} =
       return HookResult(status: "success", detail: "offline mock")
@@ -476,6 +518,7 @@ suite "Production HTTP routes and handlers":
     let overview = app.request(HttpGet, "/notifications", session.cookie)
     check overview.response.code == Http200
     check overview.response.body.contains("Recent deliveries")
+    check overview.response.body.contains("No deliveries yet")
     check overview.response.body.contains("href=\"/notifications/channels\"")
     check not overview.response.body.contains("data-channel-kind")
     check getNotificationChannel("http-alert").isSome
@@ -489,6 +532,10 @@ suite "Production HTTP routes and handlers":
     check tested.response.headers["location"][0] == "/notifications"
     waitFor drainNotifications()
     check recentNotificationDeliveries()[0].detail == "offline mock"
+    let history = app.request(HttpGet, "/notifications", session.cookie).response.body
+    check history.contains("offline mock")
+    check history.contains("Latest delivery")
+    check not history.contains("No deliveries yet")
     let edit = app.request(HttpGet, "/jobs/tick/edit", session.cookie)
     check edit.response.body.contains("hook_http-alert_threshold")
     let hooks = @[("hooks_present", "true"), ("hook_http-alert_enabled", "true"),

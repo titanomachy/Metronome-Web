@@ -248,6 +248,8 @@ Each executed workflow node receives these child environment variables (overridi
 
 Admins review delivery history at `/notifications`, manage channels at `/notifications/channels` and attach channels to jobs or workflows in their editors. Each attachment selects which events fire (failure/launch error, timeout, skipped, recovery) and a consecutive failure threshold (`1–1000`). A settled retry chain counts once. When a failure alert cannot be delivered, the next qualifying failure can trigger another delivery. After a successful alert, the next success can send a recovery notification if enabled.
 
+**Recent deliveries** shows 50 entries per page. Filters and sorting apply to all retained deliveries. Search matches the current job name, target ID or delivery detail. The job name appears above the original target ID. The database settings `history_days` and `history_rows` control retention (defaults of 7 days and 10,000 rows per history table).
+
 ### Channel types
 
 - **Webhook**: POSTs a versioned JSON payload (`schemaVersion: 1`) with a 5-second timeout and no retries. Loopback, private, link-local, metadata, and reserved IPs are blocked after DNS resolution unless explicitly allowed via `[notifications] allowed_hosts = "hooks.internal.example"` in `metronome.cfg`.

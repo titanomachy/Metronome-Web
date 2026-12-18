@@ -3056,14 +3056,14 @@ proc notificationChannelsPage*(csrf = ""; user = ""; error = "";
   let names = secretNames()
   let draft = submitted.get(NotificationChannel(kind: ckWebhook))
   let editing = submitted.isSome and channels.anyIt(it.id == draft.id)
-  let body = buildHtml(tdiv(class = "hook-page")):
-    tdiv(class = "hook-button-row justify-between"):
-      h1: text "Notification channels"
-      a(class = "text-sm text-cyan", href = "/notifications"):
-        text "Back to notifications"
+  let body = buildHtml(tdiv(class = "hook-page notification-page")):
+    h1(class = "sr-only"): text "Notification channels"
+    a(class = "notification-link", href = "/notifications"):
+      icon("arrow_back")
+      text "Back to notifications"
     if error.len > 0:
       p(class = "form-error", role = "alert"): text error
-    section(class = "hook-grid"):
+    section(class = "hook-grid channel-grid"):
       channelForm(if editing: NotificationChannel(kind: ckWebhook) else: draft, csrf, names)
       for channel in channels:
         tdiv(class = "hook-card-group"):
@@ -3075,37 +3075,152 @@ proc notificationChannelsPage*(csrf = ""; user = ""; error = "";
             hookPostButton("/notifications/" & channel.id & "/delete", "Delete channel", csrf)
   document("Notification channels", "notifications", body, false, csrf = csrf, user = user)
 
-proc notificationsPage*(csrf = ""; user = ""): string =
-  let body = buildHtml(tdiv(class = "hook-page")):
-    h1: text "Notifications"
-    section(class = "hook-card"):
-      tdiv(class = "hook-button-row justify-between"):
-        tdiv(class = "max-w-2xl space-y-1"):
+const DeliveryColumns = ["time", "channel", "target", "event", "status", "detail"]
+
+proc deliveryHref(filter: DeliveryFilter; sort: string; page = 1): string =
+  var params: seq[(string, string)]
+  for (key, value) in [("channel", filter.channel), ("event", filter.event),
+      ("status", filter.status), ("q", filter.q)]:
+    if value.len > 0: params.add((key, value))
+  if sort != "-time": params.add(("sort", sort))
+  if page > 1: params.add(("page", $page))
+  result = "/notifications"
+  if params.len > 0: result.add("?" & encodeQuery(params))
+
+proc deliveryFilterForm(filter: DeliveryFilter; sort: string): VNode =
+  let choices = deliveryFilterOptions()
+  proc selector(key, title, allLabel, selected: string; values: seq[string]): VNode =
+    buildHtml(label):
+      text title
+      select(name = key):
+        filterOption("", allLabel, selected)
+        if selected.len > 0 and selected notin values:
+          filterOption(selected, selected, selected)
+        for value in values:
+          filterOption(value, value, selected)
+  buildHtml(form(class = "log-filters delivery-filters", `method` = "get", action = "/notifications")):
+    label:
+      text "Search"
+      input(`type` = "search", name = "q", value = filter.q, placeholder = "Job, target or detail")
+    selector("channel", "Channel", "All channels", filter.channel, choices.channels)
+    selector("event", "Event", "All events", filter.event, choices.events)
+    selector("status", "Status", "All statuses", filter.status, @["success", "failed", "timeout", "cancelled"])
+    label:
+      text "Sort by"
+      select(name = "sort"):
+        filterOption("-time", "Newest first", sort)
+        filterOption("time", "Oldest first", sort)
+        for key in DeliveryColumns:
+          if key != "time":
+            filterOption(key, key.capitalizeAscii() & " A–Z", sort)
+            filterOption("-" & key, key.capitalizeAscii() & " Z–A", sort)
+    tdiv(class = "log-filter-actions"):
+      button(class = "small-primary", `type` = "submit"): text "Apply"
+      a(class = "ghost-button", href = "/notifications"): text "Reset"
+
+proc deliveryHeader(key, sort: string; filter: DeliveryFilter): VNode =
+  let active = sort == key or sort == "-" & key
+  let next = if sort == key: "-" & key else: key
+  result = buildHtml(th(scope = "col")):
+    a(class = "inventory-sort-link", href = deliveryHref(filter, next)):
+      text key.capitalizeAscii()
+      span(`aria-hidden` = "true"):
+        text (if not active: "↕" elif sort == key: "↑" else: "↓")
+  if active:
+    result.setAttr("aria-sort", if sort == key: "ascending" else: "descending")
+
+proc notificationsPage*(csrf = ""; user = ""; filter = DeliveryFilter(); requestedSort = ""; page = 1): string =
+  let sort = if requestedSort in DeliveryColumns or
+      (requestedSort.startsWith("-") and requestedSort[1..^1] in DeliveryColumns): requestedSort else: "-time"
+  let history = notificationDeliveryPage(filter, sort, page)
+  let deliveries = history.items
+  let pages = (history.total + history.pageSize - 1) div history.pageSize
+  let filtered = filter != DeliveryFilter()
+  let body = buildHtml(tdiv(class = "page-canvas")):
+    h1(class = "sr-only"): text "Notifications"
+    tdiv(class = "notification-overview"):
+      section(class = "panel channel-summary"):
+        icon("tune")
+        tdiv:
           h2: text "Channels"
-          p(class = "text-sm text-muted"):
-            text "Set up email, webhook or local command channels. Then choose a channel and the events that trigger it in the job or workflow editor."
-        a(class = "primary-button", href = "/notifications/channels"):
+          p: text "Set up email, webhooks or local commands for job and workflow alerts."
+        a(class = "notification-link", href = "/notifications/channels"):
           text "Manage channels"
-    section(class = "hook-card"):
-      h2:
-        text "Recent deliveries"
-      p:
-        text "Refresh to see completed tests and deliveries. History follows the configured retention limits."
-      tdiv(class = "hook-table-scroll", tabindex = "0", role = "region", `aria-label` = "Recent notification deliveries"):
-        table(class = "hook-table", id = "notification-deliveries"):
-          thead:
-            tr:
-              for heading in ["Time", "Channel", "Target", "Event", "Status", "Detail"]:
-                th: text heading
-          tbody:
-            for delivery in recentNotificationDeliveries():
+          icon("arrow_forward")
+      if deliveries.len > 0:
+        section(class = "panel delivery-summary"):
+          h2:
+            if pages > 1: text "This page"
+            elif deliveries.len == 1: text "Latest delivery"
+            else: text "Latest " & $deliveries.len & " deliveries"
+          dl:
+            for (status, label) in [("success", "Successful"), ("failed", "Failed"),
+                ("timeout", "Timed out"), ("cancelled", "Cancelled")]:
+              let count = deliveries.countIt(it.status == status)
+              tdiv:
+                dt: text label
+                dd(class = (if count == 0: "" else: "delivery-" & status)):
+                  text $count
+    section(class = "panel activity-panel delivery-panel", id = "notification-deliveries"):
+      tdiv(class = "panel-header"):
+        tdiv:
+          h2: text "Recent deliveries"
+          if pages > 1:
+            let offset = (history.page - 1) * history.pageSize
+            p(class = "text-xs text-muted"):
+              text $(offset + 1) & "–" & $(offset + deliveries.len) & " of " & $history.total
+        a(class = "ghost-button", href = deliveryHref(filter, sort, history.page)):
+          icon("refresh")
+          text "Refresh"
+      if filtered or deliveries.len > 0:
+        deliveryFilterForm(filter, sort)
+      if deliveries.len == 0:
+        tdiv(class = "delivery-empty"):
+          icon("inbox")
+          if filtered:
+            strong: text "No matching deliveries"
+            p: text "Change the filters or reset them to see all recent deliveries."
+          else:
+            strong: text "No deliveries yet"
+            p: text "Test a channel to see the result here."
+      else:
+        tdiv(class = "table-scroll", tabindex = "0", role = "region", `aria-label` = "Recent notification deliveries"):
+          table(class = "hook-table"):
+            thead:
               tr:
-                td: text displayTimestamp(delivery.createdAt)
-                td: text delivery.channelId
-                td: text delivery.targetKey
-                td: text delivery.eventKind
-                td: text delivery.status
-                td: text delivery.detail
+                for column in DeliveryColumns:
+                  deliveryHeader(column, sort, filter)
+            tbody:
+              for delivery in deliveries:
+                tr:
+                  td: text displayTimestamp(delivery.createdAt)
+                  td: text delivery.channelId
+                  td:
+                    if delivery.jobName.len > 0:
+                      tdiv(class = "delivery-target"):
+                        strong: text delivery.jobName
+                        span: text delivery.targetKey
+                    else:
+                      text delivery.targetKey
+                  td: text delivery.eventKind
+                  td:
+                    let tone = case delivery.status
+                      of "success": "inventory-result-success"
+                      of "timeout": "inventory-result-paused"
+                      of "failed": "inventory-result-failed"
+                      else: "inventory-result-neutral"
+                    span(class = "inventory-result " & tone):
+                      text delivery.status.capitalizeAscii()
+                  td: text delivery.detail
+        if pages > 1:
+          nav(class = "inventory-pagination delivery-pagination", `aria-label` = "Delivery history"):
+            p: text "Page " & $history.page & " of " & $pages
+            tdiv:
+              for (label, destination) in [("First", 1), ("Previous", history.page - 1),
+                  ("Next", history.page + 1), ("Last", pages)]:
+                if destination in 1..pages and destination != history.page:
+                  a(class = "inventory-page-link", href = deliveryHref(filter, sort, destination)):
+                    text label
   document("Notifications", "notifications", body, false, csrf = csrf, user = user)
 
 proc maintenanceForm(window: MaintenanceWindow; csrf: string): VNode =

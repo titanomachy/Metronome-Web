@@ -152,9 +152,16 @@ type
     inFailureState*: bool
     lastNotifiedAt*: string
 
+  DeliveryFilter* = object
+    channel*, event*, status*, q*: string
+
   NotificationDelivery* = object
     id*: int
-    channelId*, targetKey*, eventKind*, status*, detail*, createdAt*: string
+    channelId*, targetKey*, eventKind*, status*, detail*, createdAt*, jobName*: string
+
+  DeliveryPage* = object
+    items*: seq[NotificationDelivery]
+    total*, page*, pageSize*: int
 
   MaintenanceScope* = enum
     msGlobal = "global"

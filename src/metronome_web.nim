@@ -1356,7 +1356,10 @@ proc acceptWhileRunning(ctx: Context) {.async, gcsafe.} =
     await switch(ctx)
 
 proc notificationsView(ctx: Context) {.async, gcsafe.} =
-  resp htmlResponse(notificationsPage(ctx.csrfToken(), ctx.requestUser()))
+  let filter = DeliveryFilter(channel: ctx.queryParam("channel"), event: ctx.queryParam("event"),
+    status: ctx.queryParam("status"), q: ctx.queryParam("q").strip())
+  resp htmlResponse(notificationsPage(ctx.csrfToken(), ctx.requestUser(), filter, ctx.queryParam("sort"),
+    ctx.queryParam("page").parseIntOr(1)))
 
 proc notificationChannelsView(ctx: Context) {.async, gcsafe.} =
   resp htmlResponse(notificationChannelsPage(ctx.csrfToken(), ctx.requestUser()))

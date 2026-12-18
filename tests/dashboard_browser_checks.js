@@ -125,6 +125,17 @@ document.addEventListener('DOMContentLoaded', async () => {
       if (location.pathname === '/notifications') {
         check(document.querySelector('a[href="/notifications/channels"]'), 'Missing channel management link');
         check(document.getElementById('notification-deliveries'), 'Delivery history missing');
+        check(document.querySelectorAll('#notification-deliveries tbody tr').length === 6, 'Missing delivery rows');
+        check([...document.querySelectorAll('.delivery-summary dd')].map(el => el.textContent).join() === '3,1,1,1',
+          'Delivery counts disagree with history');
+        const target = document.querySelector('.delivery-target');
+        check(target.firstElementChild.textContent === 'nightly-backup' &&
+          target.lastElementChild.textContent.startsWith('job:'), 'Expected job name above the target ID');
+        const filters = document.querySelector('.delivery-filters');
+        check(filters.elements.sort.value === '-time', 'Expected newest deliveries first');
+        check(filters.elements.status.querySelector('option[value="timeout"]'), 'Missing timeout filter');
+        const time = document.querySelector('#notification-deliveries th[aria-sort="descending"] a');
+        check(new URL(time.href).searchParams.get('sort') === 'time', 'Time heading should reverse sort');
         check(!document.querySelector('[data-channel-kind]'), 'Channel forms on overview');
         return;
       }

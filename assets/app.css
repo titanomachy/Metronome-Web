@@ -1048,6 +1048,41 @@
   .login-submit { @apply min-h-12 w-full py-3.5 text-sm; }
 
   /* Admin / Management Pages (Notifications, Maintenance, Secrets, Tokens, Audit, Import/Export) */
+  .notification-page { @apply mx-auto w-full max-w-[76rem]; }
+  .notification-overview { @apply grid gap-6 2xl:grid-cols-2; }
+  .channel-summary:only-child { @apply col-span-full; }
+  .delivery-summary { @apply hidden items-center gap-5 p-5 2xl:flex; }
+  .delivery-summary dl { @apply grid flex-1 grid-cols-4; }
+  .delivery-summary dl > div { @apply flex flex-col-reverse items-center border-l border-border; }
+  .delivery-summary dt { @apply text-xs text-muted; }
+  .delivery-summary dd { @apply font-mono text-xl font-bold; }
+  .delivery-success { @apply text-green; }
+  .delivery-failed { @apply text-red; }
+  .delivery-timeout { @apply text-yellow; }
+  .channel-summary { @apply flex flex-col items-start gap-2 p-4 sm:flex-row sm:items-center sm:gap-4 sm:p-5; }
+  .channel-summary > .material-symbols-outlined { @apply hidden size-11 shrink-0 place-items-center rounded-lg bg-cyan/10 text-cyan md:grid; }
+  .channel-summary > div { @apply flex-1; }
+  .notification-overview h2, .delivery-panel h2 { @apply text-base font-semibold text-white; }
+  .channel-summary p, .delivery-empty p { @apply mt-1 text-sm leading-relaxed text-muted; }
+  .notification-link { @apply inline-flex min-h-11 shrink-0 items-center gap-2 text-sm font-semibold text-cyan hover:underline; }
+  .notification-link .material-symbols-outlined, .delivery-panel .ghost-button .material-symbols-outlined { @apply text-lg; }
+  .delivery-panel .panel-header { @apply px-4 py-3 sm:px-5; }
+  .delivery-filters { @apply grid-cols-1 min-[380px]:grid-cols-2 items-end gap-3 border-b border-border sm:grid-cols-3 xl:grid-cols-[1.4fr_repeat(4,minmax(0,1fr))_auto]; }
+  .delivery-filters .log-filter-actions { @apply col-span-1 p-0; }
+  .delivery-filters .log-filter-actions > * { @apply flex-1 px-2; }
+  .delivery-panel th[aria-sort] { @apply text-cyan; }
+  .delivery-target { @apply grid min-w-0 gap-1 text-muted; }
+  .delivery-target strong { @apply font-sans text-sm font-semibold text-white; }
+  .delivery-pagination > div { @apply flex-wrap; }
+  .delivery-panel td { overflow-wrap: anywhere; }
+  .delivery-panel td:nth-child(4) { overflow-wrap: normal; }
+  .delivery-empty { @apply px-4 py-12 text-center sm:py-16; }
+  .delivery-empty .material-symbols-outlined { @apply mb-3 block text-4xl text-muted; }
+  .delivery-empty strong { @apply text-sm font-semibold text-white; }
+  .channel-grid { @apply items-start; }
+  .channel-grid .hook-card { @apply flex flex-col; }
+  .channel-grid .hook-card h3 { @apply border-b border-border pb-3; }
+  .channel-grid .primary-button { @apply self-start; }
   .hook-page { @apply space-y-5 p-4 sm:space-y-6 sm:p-6 lg:p-8; }
   .hook-page h1 { @apply m-0 text-2xl font-bold tracking-tight text-white sm:text-3xl; }
   .hook-page h2 { @apply m-0 text-lg font-semibold text-white sm:text-xl; }
@@ -1128,6 +1163,7 @@
       flex-shrink: 0;
     }
     .hook-table td:nth-child(1)::before { content: "UTC time"; }
+    .delivery-panel .hook-table td:nth-child(1)::before { content: "Time"; }
     .hook-table td:nth-child(2)::before { content: "Channel"; }
     .hook-table td:nth-child(3)::before { content: "Target"; }
     .hook-table td:nth-child(4)::before { content: "Event"; }

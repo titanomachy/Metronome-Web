@@ -28,7 +28,8 @@ const paths = ['/secrets', '/jobs', '/jobs?tag=ops', '/notifications', '/notific
   '/logs/export?job=tick&level=error&q=100%25_%20%2B&limit=50&format=jsonl',
   ...telemetryPaths];
 const pages = Object.fromEntries(await Promise.all(paths.map(async (path) => {
-  const args = ['/partials/logs?limit=100', '/partials/logs?job=tick'].includes(path) ? [path, 'logs-updated'] : [path];
+  const args = path === '/notifications' ? [path, 'deliveries'] :
+    ['/partials/logs?limit=100', '/partials/logs?job=tick'].includes(path) ? [path, 'logs-updated'] : [path];
   const { stdout } = await execute('./build/tests/dashboard_fixture', args, {
     env: { ...process.env, METRONOME_TIMEZONE: path === amsterdamPath ? 'Europe/Amsterdam' : '' },
   });
