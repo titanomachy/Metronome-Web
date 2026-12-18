@@ -122,7 +122,7 @@ Sign in at `https://scheduler.example.com`. `/healthz` exposes readiness only;
 put a shared token in a proxy config, README or service unit.
 
 If you use email alerts, check `curl --version` on the service host for
-`smtp` and, for implicit TLS, `smtps`. Configure a relay in **Notifications**
+`smtp` and, for implicit TLS, `smtps`. Configure a relay in **Notifications → Manage channels**
 or supply the [SMTP environment variables](../README.md#channel-types) to
 the service. A channel with its own relay uses those settings as a unit.
 Verify delivery with [Test Channel](OPERATIONS.md#set-up-and-verify-alerts)

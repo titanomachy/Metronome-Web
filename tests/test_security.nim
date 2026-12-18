@@ -631,7 +631,7 @@ suite "Dashboard CSRF policy on production routes":
     for path in ["/workflows/role-flow/trigger", "/workflows/role-flow/runs/1/cancel", "/workflows/role-flow/runs/1/replay"]:
       check secured.request(HttpPost, path, readerSession.cookie, readerSession.token).response.code == Http403
       check secured.request(HttpPost, path, operatorSession.cookie, operatorSession.token).response.code != Http403
-    for path in ["/new", "/playground", "/jobs/tick/edit", "/jobs/tick/delete", "/notifications", "/maintenance"]:
+    for path in ["/new", "/playground", "/jobs/tick/edit", "/jobs/tick/delete", "/notifications", "/notifications/channels", "/maintenance"]:
       check secured.request(HttpGet, path, operatorSession.cookie).response.code == Http403
       check secured.request(HttpGet, path, readerSession.cookie).response.code == Http403
     check secured.request(HttpGet, "/jobs/tick", readerSession.cookie).response.code == Http200

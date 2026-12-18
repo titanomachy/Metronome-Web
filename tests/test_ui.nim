@@ -41,12 +41,12 @@ suite "Metronome dashboard UI":
   test "admin hook pages escape values and give every mutation a CSRF field":
     saveNotificationChannel(NotificationChannel(id: "alerts", name: "<Alerts>", kind: ckCommand, target: "printf '<secret>'"))
     replaceJobNotifications("tick", @[JobNotification(channelId: "alerts", failureThreshold: 4)])
-    for html in [notificationsPage("csrf-value"), maintenancePage("csrf-value")]:
+    for html in [notificationChannelsPage("csrf-value"), maintenancePage("csrf-value")]:
       let page = parseHtml(html)
       for form in page.findAll("form"):
         check form.attr("method") == "post"
         check form.findAll("input").anyIt(it.attr("name") == "csrf_token" and it.attr("value") == "csrf-value")
-    check notificationsPage().contains("&lt;Alerts&gt;")
+    check notificationChannelsPage().contains("&lt;Alerts&gt;")
     check maintenancePage().contains("JOB OR WORKFLOW ID (EMPTY FOR GLOBAL)")
     check parseHtml(maintenancePage()).findAll("option").anyIt(it.attr("value") == "workflow")
     let editor = parseHtml(editJobPage(getJob("tick")))

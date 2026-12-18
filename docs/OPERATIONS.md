@@ -62,7 +62,7 @@ Related commits include `6a8bec8` (maintenance), `9d038b0` (timezone) and `2402d
 
 ## Set up and verify alerts
 
-1. As an admin, open **Notifications** and create an enabled email, webhook or local command channel. For email, enter up to 16 recipients. Configure the relay on the channel or leave the relay fields at their defaults to use the [service SMTP settings](../README.md#channel-types).
+1. As an admin, open **Notifications → Manage channels** and create an enabled email, webhook or local command channel. For email, enter up to 16 recipients. Configure the relay on the channel or leave the relay fields at their defaults to use the [service SMTP settings](../README.md#channel-types).
 2. For an authenticated channel relay, save the password in **Secrets** and select it alongside the SMTP username. STARTTLS defaults to port 587 and implicit TLS to 465. The service host needs `curl` with SMTP and TLS support.
 3. Save and test the channel. Refresh **Recent deliveries** to see the result and diagnostic detail. For email, a successful result means the relay accepted the message. Check the recipient mailbox as well.
 4. Attach the channel in the job or workflow editor. Pick the events and consecutive failure threshold. Enable recovery if you want a follow-up when execution succeeds.

@@ -1358,6 +1358,9 @@ proc acceptWhileRunning(ctx: Context) {.async, gcsafe.} =
 proc notificationsView(ctx: Context) {.async, gcsafe.} =
   resp htmlResponse(notificationsPage(ctx.csrfToken(), ctx.requestUser()))
 
+proc notificationChannelsView(ctx: Context) {.async, gcsafe.} =
+  resp htmlResponse(notificationChannelsPage(ctx.csrfToken(), ctx.requestUser()))
+
 proc saveChannel(ctx: Context) {.async, gcsafe.} =
   var channel = NotificationChannel(id: ctx.getFormParams("id").strip(),
     name: ctx.getFormParams("name").strip(), target: ctx.getFormParams("target").strip(),
@@ -1375,9 +1378,9 @@ proc saveChannel(ctx: Context) {.async, gcsafe.} =
     validateNotificationChannel(channel)
     saveNotificationChannel(channel)
     cancelChannelHooks(channel.id)
-    resp redirect("/notifications", Http303)
+    resp redirect("/notifications/channels", Http303)
   except ValueError as exc:
-    resp htmlResponse(notificationsPage(ctx.csrfToken(), ctx.requestUser(), exc.msg, some(channel)), Http400)
+    resp htmlResponse(notificationChannelsPage(ctx.csrfToken(), ctx.requestUser(), exc.msg, some(channel)), Http400)
 
 proc testChannel(ctx: Context) {.async, gcsafe.} =
   let id = ctx.getPathParams("id")
@@ -1388,7 +1391,7 @@ proc testChannel(ctx: Context) {.async, gcsafe.} =
     testNotificationChannel(id)
     resp redirect("/notifications", Http303)
   except ValueError as exc:
-    resp htmlResponse(notificationsPage(ctx.csrfToken(), ctx.requestUser(), exc.msg), Http400)
+    resp htmlResponse(notificationChannelsPage(ctx.csrfToken(), ctx.requestUser(), exc.msg), Http400)
 
 proc removeChannel(ctx: Context) {.async, gcsafe.} =
   let id = ctx.getPathParams("id")
@@ -1397,7 +1400,7 @@ proc removeChannel(ctx: Context) {.async, gcsafe.} =
     return
   cancelChannelHooks(id)
   deleteNotificationChannel(id)
-  resp redirect("/notifications", Http303)
+  resp redirect("/notifications/channels", Http303)
 
 proc maintenanceView(ctx: Context) {.async, gcsafe.} =
   resp htmlResponse(maintenancePage(ctx.csrfToken(), ctx.requestUser()))
@@ -1770,6 +1773,7 @@ proc newDashboardApp*(cfg: AppConfig; installShutdownHook = true): Prologue =
   app.addRoute("/secrets", saveSecret, HttpPost, middlewares = [requireRole(admin)])
   app.addRoute("/secrets/{name}/delete", removeSecret, HttpPost, middlewares = [requireRole(admin)])
   app.addRoute("/notifications", notificationsView, HttpGet, middlewares = [requireRole(admin)])
+  app.addRoute("/notifications/channels", notificationChannelsView, HttpGet, middlewares = [requireRole(admin)])
   app.addRoute("/notifications", saveChannel, HttpPost, middlewares = [requireRole(admin)])
   app.addRoute("/notifications/{id}/test", testChannel, HttpPost, middlewares = [requireRole(admin)])
   app.addRoute("/notifications/{id}/delete", removeChannel, HttpPost, middlewares = [requireRole(admin)])

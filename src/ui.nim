@@ -2069,7 +2069,7 @@ proc hookFields(attached: seq[JobNotification]; submitted: Table[string, string]
       text "Notify once after consecutive failed executions, then once on recovery. Retries count as one execution."
     input(`type` = "hidden", name = "hooks_present", value = "true")
     if channels.len == 0:
-      a(href = "/notifications"):
+      a(href = "/notifications/channels"):
         text "Create a notification channel"
     for channel in channels:
       let prefix = "hook_" & channel.id & "_"
@@ -3050,17 +3050,17 @@ proc channelForm(channel: NotificationChannel; csrf: string; names: seq[string])
     button(`type` = "submit", class = "primary-button"):
       text "Save channel"
 
-proc notificationsPage*(csrf = ""; user = ""; error = "";
+proc notificationChannelsPage*(csrf = ""; user = ""; error = "";
     submitted = none(NotificationChannel)): string =
   let channels = listNotificationChannels()
   let names = secretNames()
   let draft = submitted.get(NotificationChannel(kind: ckWebhook))
   let editing = submitted.isSome and channels.anyIt(it.id == draft.id)
   let body = buildHtml(tdiv(class = "hook-page")):
-    h1:
-      text "Lifecycle notifications"
-    p:
-      text "Attach channels in a Job or Workflow Editor."
+    tdiv(class = "hook-button-row justify-between"):
+      h1: text "Notification channels"
+      a(class = "text-sm text-cyan", href = "/notifications"):
+        text "Back to notifications"
     if error.len > 0:
       p(class = "form-error", role = "alert"): text error
     section(class = "hook-grid"):
@@ -3073,6 +3073,19 @@ proc notificationsPage*(csrf = ""; user = ""; error = "";
           tdiv(class = "hook-button-row"):
             hookPostButton("/notifications/" & channel.id & "/test", "Test Channel", csrf)
             hookPostButton("/notifications/" & channel.id & "/delete", "Delete channel", csrf)
+  document("Notification channels", "notifications", body, false, csrf = csrf, user = user)
+
+proc notificationsPage*(csrf = ""; user = ""): string =
+  let body = buildHtml(tdiv(class = "hook-page")):
+    h1: text "Notifications"
+    section(class = "hook-card"):
+      tdiv(class = "hook-button-row justify-between"):
+        tdiv(class = "max-w-2xl space-y-1"):
+          h2: text "Channels"
+          p(class = "text-sm text-muted"):
+            text "Set up email, webhook or local command channels. Then choose a channel and the events that trigger it in the job or workflow editor."
+        a(class = "primary-button", href = "/notifications/channels"):
+          text "Manage channels"
     section(class = "hook-card"):
       h2:
         text "Recent deliveries"

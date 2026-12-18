@@ -119,15 +119,21 @@ document.addEventListener('DOMContentLoaded', async () => {
         'Batch delete FormData did not include all selected job IDs');
       return;
     }
-    if (['/notifications', '/maintenance', '/jobs/tick/edit'].includes(location.pathname)) {
+    if (['/notifications', '/notifications/channels', '/maintenance', '/jobs/tick/edit'].includes(location.pathname)) {
       check(document.querySelector('a[aria-label="Notifications"]').getAttribute('href') === '/notifications',
         'Bell does not link to notification history');
+      if (location.pathname === '/notifications') {
+        check(document.querySelector('a[href="/notifications/channels"]'), 'Missing channel management link');
+        check(document.getElementById('notification-deliveries'), 'Delivery history missing');
+        check(!document.querySelector('[data-channel-kind]'), 'Channel forms on overview');
+        return;
+      }
       const forms = [...document.querySelectorAll('form[method="post"]')];
       check(forms.length > 0, 'No management forms');
       for (const form of forms) {
         check(new FormData(form).get('csrf_token'), 'Management form lost CSRF token');
       }
-      if (location.pathname === '/notifications') {
+      if (location.pathname === '/notifications/channels') {
         const form = forms.find((item) => item.querySelector('input[name="id"][type="text"]'));
         form.elements.id.value = 'browser-created';
         form.elements.name.value = 'Browser channel';
@@ -157,7 +163,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         check(form.checkValidity() && email.hidden && commandData.get('target') === 'true' &&
           !commandData.has('smtp_host'), 'Switching to command retained active email fields');
         check(forms.some((item) => item.action.endsWith('/notifications/browser-alerts/test')), 'Missing Test Channel form');
-        check(document.getElementById('notification-deliveries'), 'Delivery history missing');
+        check(!document.getElementById('notification-deliveries'), 'Delivery history on channel page');
       } else if (location.pathname === '/maintenance') {
         const form = forms.find((item) => item.querySelector('input[name="id"][type="text"]'));
         form.elements.id.value = 'browser-window';

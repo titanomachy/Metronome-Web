@@ -469,16 +469,24 @@ suite "Production HTTP routes and handlers":
     defer: resetHookDispatcher()
     let channelFields = [("id", "http-alert"), ("name", "<Alert>"), ("kind", "command"),
       ("target", "printf 'private'"), ("enabled", "true")]
-    check app.request(HttpPost, "/notifications", session.cookie, session.token,
-      fields = channelFields).response.code == Http303
+    let savedChannel = app.request(HttpPost, "/notifications", session.cookie, session.token,
+      fields = channelFields)
+    check savedChannel.response.code == Http303
+    check savedChannel.response.headers["location"][0] == "/notifications/channels"
+    let overview = app.request(HttpGet, "/notifications", session.cookie)
+    check overview.response.code == Http200
+    check overview.response.body.contains("Recent deliveries")
+    check overview.response.body.contains("href=\"/notifications/channels\"")
+    check not overview.response.body.contains("data-channel-kind")
     check getNotificationChannel("http-alert").isSome
-    let page = app.request(HttpGet, "/notifications", session.cookie)
+    let page = app.request(HttpGet, "/notifications/channels", session.cookie)
     check page.response.code == Http200
     check page.response.body.contains("&lt;Alert&gt;")
     check page.response.body.contains("Test Channel")
     check page.response.body.contains("value=\"" & session.token & "\"")
-    check app.request(HttpPost, "/notifications/http-alert/test", session.cookie,
-      session.token).response.code == Http303
+    let tested = app.request(HttpPost, "/notifications/http-alert/test", session.cookie, session.token)
+    check tested.response.code == Http303
+    check tested.response.headers["location"][0] == "/notifications"
     waitFor drainNotifications()
     check recentNotificationDeliveries()[0].detail == "offline mock"
     let edit = app.request(HttpGet, "/jobs/tick/edit", session.cookie)
@@ -545,7 +553,7 @@ suite "Production HTTP routes and handlers":
     check listMaintenanceWindows().len == 0
 
   test "email channels save recipient lists and independent SMTP settings":
-    let page = app.request(HttpGet, "/notifications", session.cookie)
+    let page = app.request(HttpGet, "/notifications/channels", session.cookie)
     check page.response.body.contains("data-channel-fields=\"email\"")
     let fields = @[("id", "email-alert"), ("name", "Email alerts"), ("kind", "email"),
       ("enabled", "true")]
@@ -583,7 +591,7 @@ suite "Production HTTP routes and handlers":
     check channel.get.target == recipients
     check channel.get.smtp == SmtpRelay(host: "mail.example.test", tls: "implicit",
       sender: "scheduler@example.test", username: "scheduler", passwordSecret: "email-relay-password")
-    let saved = app.request(HttpGet, "/notifications", session.cookie).response.body
+    let saved = app.request(HttpGet, "/notifications/channels", session.cookie).response.body
     check saved.contains("value=\"email-relay-password\" selected=\"\"")
     check not saved.contains(Password)
     check app.request(HttpPost, "/notifications", session.cookie, session.token,

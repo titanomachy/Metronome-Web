@@ -246,7 +246,7 @@ Each executed workflow node receives these child environment variables (overridi
 
 ## Notifications and maintenance windows
 
-Admins manage notification channels and delivery history at `/notifications` and attach channels to jobs or workflows in their editors. Each attachment selects which events fire (failure/launch error, timeout, skipped, recovery) and a consecutive failure threshold (`1–1000`). A settled retry chain counts once. When a failure alert cannot be delivered, the next qualifying failure can trigger another delivery. After a successful alert, the next success can send a recovery notification if enabled.
+Admins review delivery history at `/notifications`, manage channels at `/notifications/channels` and attach channels to jobs or workflows in their editors. Each attachment selects which events fire (failure/launch error, timeout, skipped, recovery) and a consecutive failure threshold (`1–1000`). A settled retry chain counts once. When a failure alert cannot be delivered, the next qualifying failure can trigger another delivery. After a successful alert, the next success can send a recovery notification if enabled.
 
 ### Channel types
 
