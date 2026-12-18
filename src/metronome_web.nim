@@ -1317,19 +1317,21 @@ proc loginSubmit(authMgr: AuthManager): HandlerAsync =
       return
     let username = ctx.getFormParams("username", "").strip()
     let password = ctx.getFormParams("password", "")
+    let rememberMe = ctx.getFormParams("remember_me", "") == "true"
     var role = viewer
     case authMgr.authenticateCredentials(username, password, role)
     of aoOk:
       ctx.identifyActor(username, role)
       authMgr.revokeSession(ctx.getCookie(AuthSessionName))
-      let sid = authMgr.createSession(username, role)
+      let sid = authMgr.createSession(username, role, rememberMe)
       resp redirect(nextPath, Http303)
-      ctx.setAuthCookie(sid)
+      ctx.setAuthCookie(sid, rememberMe)
       ctx.rotateCsrfToken()
     of aoRateLimited:
       resp htmlResponse(loginPage(
         csrf = ctx.csrfToken(),
         username = username,
+        rememberMe = rememberMe,
         nextPath = nextPath,
         error = "Too many failed sign-in attempts. Please wait a minute and try again."
       ), Http429)
@@ -1338,6 +1340,7 @@ proc loginSubmit(authMgr: AuthManager): HandlerAsync =
       resp htmlResponse(loginPage(
         csrf = ctx.csrfToken(),
         username = username,
+        rememberMe = rememberMe,
         nextPath = nextPath,
         error = "Invalid username or password."
       ), Http401)

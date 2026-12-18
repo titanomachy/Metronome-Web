@@ -24,6 +24,7 @@ type
   AuthSession = object
     user: string
     role: Role
+    rememberMe: bool
     createdAt: MonoTime
     lastSeen: MonoTime
 
@@ -60,7 +61,7 @@ const
 
   SessionIdleTimeout = initDuration(hours = 12)
   SessionMaxLifetime = initDuration(hours = 24)
-  SessionCookieMaxAge = 24 * 60 * 60
+  RememberedLifetime = initDuration(days = 30)
   MaxActiveSessions = 1024
 
   RateLimitWindow = initDuration(minutes = 1)
@@ -356,6 +357,8 @@ proc authenticateCredentials*(mgr: AuthManager; username, password: string;
   aoInvalid
 
 proc isSessionValid(session: AuthSession; now: MonoTime): bool =
+  if session.rememberMe:
+    return (now - session.createdAt) < RememberedLifetime
   (now - session.createdAt) < SessionMaxLifetime and
     (now - session.lastSeen) < SessionIdleTimeout
 
@@ -367,7 +370,7 @@ proc pruneSessions(mgr: AuthManager; now: MonoTime) =
   for id in expired:
     mgr.sessions.del(id)
 
-proc createSession*(mgr: AuthManager; username: string; role: Role): string =
+proc createSession*(mgr: AuthManager; username: string; role: Role; rememberMe: bool): string =
   let now = getMonoTime()
   mgr.pruneSessions(now)
   while mgr.sessions.len >= MaxActiveSessions:
@@ -385,6 +388,7 @@ proc createSession*(mgr: AuthManager; username: string; role: Role): string =
   mgr.sessions[result] = AuthSession(
     user: username,
     role: role,
+    rememberMe: rememberMe,
     createdAt: now,
     lastSeen: now
   )
@@ -393,9 +397,11 @@ proc revokeSession*(mgr: AuthManager; sessionId: string) =
   if sessionId.len > 0:
     mgr.sessions.del(sessionId)
 
-proc setAuthCookie*(ctx: Context; sessionId: string) =
+proc setAuthCookie*(ctx: Context; sessionId: string; rememberMe: bool) =
   var header = AuthSessionName & "=" & sessionId &
-    "; Path=/; Max-Age=" & $SessionCookieMaxAge & "; HttpOnly; SameSite=Lax"
+    "; Path=/; HttpOnly; SameSite=Lax"
+  if rememberMe:
+    header.add("; Max-Age=" & $RememberedLifetime.inSeconds)
   if ctx.request.secure():
     header.add("; Secure")
   ctx.response.addHeader("Set-Cookie", header)

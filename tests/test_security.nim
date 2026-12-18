@@ -481,6 +481,25 @@ suite "Dashboard CSRF policy on production routes":
     check not verifyPassword("wrong-password", first)
     check not verifyPassword("", first)
 
+  test "remember me survives loss of the browser session cookie and logout revokes it":
+    let secured = securedApp()
+    let page = secured.request(HttpGet, "/login")
+    let login = secured.request(HttpPost, "/login", cookiePairs(page), page.csrfToken(),
+      fields = [("username", "manager"), ("password", ManagerPass), ("remember_me", "true")])
+    check login.response.code == Http303
+    let cookies = login.response.headers.getTables()["set-cookie"].filterIt(
+      it.startsWith(AuthSessionName & "="))
+    require cookies.len == 1
+    check cookies[0].contains("Max-Age=2592000")
+    check cookies[0].contains("HttpOnly")
+    check cookies[0].contains("SameSite=Lax")
+    let persistent = cookies[0].split(';')[0]
+    let reopened = secured.request(HttpGet, "/", persistent)
+    check reopened.response.code == Http200
+    let renewed = persistent & "; " & cookiePairs(reopened)
+    check secured.request(HttpPost, "/logout", renewed, reopened.csrfToken()).response.code == Http303
+    check secured.request(HttpGet, "/", persistent).response.code == Http303
+
   test "login page, session rotation, safe redirects, logout revocation, and rate limiting":
     let secured = securedApp()
     # Unauthenticated GET redirects to /login, preserving safe relative paths.
@@ -533,6 +552,8 @@ suite "Dashboard CSRF policy on production routes":
     check loginGet.response.body.contains("autocomplete=\"username\"")
     check loginGet.response.body.contains("autocomplete=\"current-password\"")
     check loginGet.response.body.contains("data-password-toggle=\"current-password\"")
+    check loginGet.response.body.contains("name=\"remember_me\"")
+    check not loginGet.response.body.contains("checked")
     check not loginGet.response.body.contains("evil.example")
     let preLoginCookie = cookiePairs(loginGet)
     let preLoginCsrf = loginGet.csrfToken()
@@ -543,7 +564,8 @@ suite "Dashboard CSRF policy on production routes":
 
     # Wrong password returns 401, preserves username, and never echoes password.
     let badLogin = secured.request(HttpPost, "/login", preLoginCookie, preLoginCsrf,
-      fields = [("username", "manager"), ("password", "wrong-secret-xyz")])
+      fields = [("username", "manager"), ("password", "wrong-secret-xyz"), ("remember_me", "true")])
+    check badLogin.response.body.contains("checked")
     check badLogin.response.code == Http401
     check badLogin.response.body.contains("Invalid username or password.")
     check badLogin.response.body.contains("value=\"manager\"")
@@ -558,6 +580,9 @@ suite "Dashboard CSRF policy on production routes":
     check okLogin.response.headers["location"] == @["/jobs/tick"]
     check okLogin.csrfToken().len == 64
     check okLogin.csrfToken() != preLoginCsrf
+    check okLogin.response.headers.getTables()["set-cookie"].anyIt(
+      it.startsWith(AuthSessionName & "=") and not it.contains("Max-Age=") and
+      not it.contains("Expires="))
     let authCookies = cookiePairs(okLogin)
     check authCookies.contains(AuthSessionName & "=")
     check authCookies.contains(CsrfSessionName & "=")

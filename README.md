@@ -157,7 +157,7 @@ password_hash = "$scrypt$ln=15,r=8,p=1$<salt>$<hash>"
 ### Transport and CSRF protection
 
 - All state-changing browser requests require a CSRF token (`csrf_token` form field or `X-CSRF-Token` header) bound to an HMAC-SHA256 signed session cookie, plus `Origin`/`Referer`/`Sec-Fetch-Site` verification.
-- Authenticated sessions use `HttpOnly` server-side cookies (`Secure` over HTTPS), constant-time password checks, and per-user/global brute-force rate limiting. Signing out (`POST /logout`) or restarting the server immediately invalidates sessions.
+- Authenticated sessions use `HttpOnly` server-side cookies (`Secure` over HTTPS), constant-time password checks, and per-user/global brute-force rate limiting. By default the cookie lasts for the browser session, with a 12-hour idle timeout and a 24-hour maximum. **Remember me** keeps you signed in across browser restarts for up to 30 days without an idle timeout. Use it only on a trusted device. Signing out (`POST /logout`) or restarting the server immediately invalidates sessions.
 - Configure your TLS reverse proxy to preserve the public `Host` header and set `X-Forwarded-Proto: https`.
 
 ## Jobs and scheduling

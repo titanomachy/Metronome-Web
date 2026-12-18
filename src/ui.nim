@@ -260,8 +260,16 @@ proc document(title, active: string; content: VNode; showSearch = true;
         globalFooter()
   "<!doctype html>" & $page
 
+proc formCheckbox(name, caption: string; selected: bool): VNode =
+  buildHtml(label(class = "hook-checkbox")):
+    if selected:
+      input(`type` = "checkbox", name = name, value = "true", checked = "")
+    else:
+      input(`type` = "checkbox", name = name, value = "true")
+    text caption
+
 proc loginPage*(csrf = ""; username = ""; nextPath = ""; error = "";
-    loggedOut = false): string =
+    loggedOut = false; rememberMe = false): string =
   let hasError = error.len > 0
   let usernameInput = buildHtml(input(
     `type` = "text",
@@ -331,6 +339,7 @@ proc loginPage*(csrf = ""; username = ""; nextPath = ""; error = "";
                   icon("visibility")
               span(id = "toggle-password-warning", class = "visually-hidden"):
                 text "Warning: this will display your password on the screen."
+            formCheckbox("remember_me", "Remember me for 30 days", rememberMe)
             button(class = "primary-button login-submit", `type` = "submit"):
               icon("login")
               text "Sign in"
@@ -2049,14 +2058,6 @@ proc resilienceFields(job: Job; submitted: Table[string, string]): VNode =
     p(class = "schedule-help"):
       text "Jitter delays scheduled launches only. Retries reserve the execution slot; backoff is capped at one day. Overlapping queue entries run in order after the current retry chain finishes."
 
-proc hookCheckbox(name, caption: string; selected: bool): VNode =
-  buildHtml(label(class = "hook-checkbox")):
-    if selected:
-      input(`type` = "checkbox", name = name, value = "true", checked = "")
-    else:
-      input(`type` = "checkbox", name = name, value = "true")
-    text caption
-
 proc hookFields(attached: seq[JobNotification]; submitted: Table[string, string]): VNode =
   if databaseStatus().readLatency.isNone:
     return buildHtml(p(class = "form-help")):
@@ -2088,11 +2089,11 @@ proc hookFields(attached: seq[JobNotification]; submitted: Table[string, string]
       fieldset(class = "hook-attachment"):
         legend:
           text channel.name & (if channel.enabled: "" else: " (disabled)")
-        hookCheckbox(prefix & "enabled", "Attach channel", enabled)
-        hookCheckbox(prefix & "failure", "Failure / launch error", hook.onFailure)
-        hookCheckbox(prefix & "timeout", "Timeout", hook.onTimeout)
-        hookCheckbox(prefix & "skip", "Skipped", hook.onSkip)
-        hookCheckbox(prefix & "recovery", "Recovered", hook.onRecovery)
+        formCheckbox(prefix & "enabled", "Attach channel", enabled)
+        formCheckbox(prefix & "failure", "Failure / launch error", hook.onFailure)
+        formCheckbox(prefix & "timeout", "Timeout", hook.onTimeout)
+        formCheckbox(prefix & "skip", "Skipped", hook.onSkip)
+        formCheckbox(prefix & "recovery", "Recovered", hook.onRecovery)
         label(class = "field-label"):
           span:
             text "CONSECUTIVE FAILURE THRESHOLD"
@@ -3046,7 +3047,7 @@ proc channelForm(channel: NotificationChannel; csrf: string; names: seq[string])
             option(value = $kind): text $kind
     for kind in ChannelKind:
       channelFields(channel, kind, names)
-    hookCheckbox("enabled", "Enabled", channel.enabled)
+    formCheckbox("enabled", "Enabled", channel.enabled)
     button(`type` = "submit", class = "primary-button"):
       text "Save channel"
 
@@ -3246,8 +3247,8 @@ proc maintenanceForm(window: MaintenanceWindow; csrf: string): VNode =
       input(`type` = "text", name = "target", value = window.target)
     hookTextField("starts_at", "START UTC (YYYY-MM-DDTHH:mm:ss)", window.startsAt)
     hookTextField("ends_at", "END UTC (EXCLUSIVE)", window.endsAt)
-    hookCheckbox("suppress_runs", "Suppress scheduled runs", window.suppressRuns)
-    hookCheckbox("suppress_hooks", "Suppress hooks", window.suppressHooks)
+    formCheckbox("suppress_runs", "Suppress scheduled runs", window.suppressRuns)
+    formCheckbox("suppress_hooks", "Suppress hooks", window.suppressHooks)
     button(`type` = "submit", class = "primary-button"): text "Save window"
 
 proc maintenancePage*(csrf = ""; user = ""; error = "";
