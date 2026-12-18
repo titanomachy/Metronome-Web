@@ -34,6 +34,28 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
     const form = document.querySelector('#job-form');
     const field = (name) => form.elements[name];
+    const quiet = form.querySelector('#quiet-hours');
+    if (quiet && !quiet.hidden && !location.search.includes('no-app')) {
+      quiet.open = true;
+      const windows = () => JSON.parse(new FormData(form).get('quiet_hours'));
+      const original = windows().length;
+      if (location.pathname === '/error') {
+        check(original === 1 && windows()[0].start === '23:55' && windows()[0].days[0] === 7 &&
+          windows()[0].mode === 'mute', 'Existing quiet hours lost after validation');
+      }
+      quiet.querySelector('#quiet-add').click();
+      quiet.querySelector('#quiet-add').click();
+      const last = quiet.querySelector('#quiet-windows').lastElementChild;
+      last.querySelector('.quiet-days input').click();
+      last.querySelector('.quiet-mode').value = 'mute';
+      last.querySelector('.quiet-mode').dispatchEvent(new Event('change', { bubbles: true }));
+      check(windows().length === original + 2 && windows().at(-1).mode === 'mute' &&
+        windows().at(-1).days.length === 6, 'Quiet hours did not serialize multiple windows');
+      last.querySelector('.quiet-remove').click();
+      quiet.querySelector('#quiet-windows').lastElementChild.querySelector('.quiet-remove').click();
+      check(windows().length === original, 'Quiet hours removal did not persist');
+      quiet.open = false;
+    }
     const controls = 'input, select, textarea, button';
     const checkPanels = (selected) => {
       form.querySelectorAll('[data-type-panel]').forEach((panel) => {

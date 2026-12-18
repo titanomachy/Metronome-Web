@@ -1,3 +1,4 @@
+import quiet_hours
 import std/[asyncdispatch, json, net, options, os, sets, strtabs, strutils, sysrand, tables, uri]
 import std/terminal as term
 
@@ -342,6 +343,7 @@ proc jobFromForm(ctx: Context; existing: Job; error: var string): Job =
     kind = parseJobKind(schedulerType)
   error = jobNameError(name)
   result = Job(
+    quietHours: existing.quietHours,
     id: existing.id,
     name: name,
     kind: kind,
@@ -363,6 +365,15 @@ proc jobFromForm(ctx: Context; existing: Job; error: var string): Job =
     result.jitterMs = ctx.getFormParams("jitter_ms", "0").parseInt()
   except ValueError as exc:
     if error.len == 0: error = "Invalid resilience settings: " & exc.msg
+
+  try:
+    if ctx.getFormParamsOption("quiet_hours").isSome:
+      result.quietHours = parseQuietHours(parseJson(ctx.getFormParams("quiet_hours")))
+    if result.quietHours.len > 0 and (existing.isClusterManaged or
+        ctx.getFormParams("placement_mode", "local") != "local"):
+      error = "Quiet hours are available for local jobs only."
+  except ValueError, JsonParsingError:
+    error = "Invalid quiet hours. " & getCurrentExceptionMsg()
 
   case result.kind
   of jkCron:

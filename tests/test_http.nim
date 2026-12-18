@@ -779,6 +779,30 @@ suite "Production HTTP routes and handlers":
     check detail.response.code == Http200
     check parseHtml(detail.response.body).innerText.contains(job.executionCommand)
 
+  test "quiet hours round-trip through the editor and API and reject invalid times":
+    let windows = %*[{"start": "03:58", "finish": "04:05", "days": [1, 7],
+      "mode": "pause", "enabled": true}]
+    let created = app.request(HttpPost, "/jobs", session.cookie, session.token,
+      fields = @JobFields & @[("quiet_hours", $windows)])
+    require created.response.code == Http303
+    let path = created.response.headers["location"][0]
+    let id = path.split('/')[^1]
+    let job = getJob(id)
+    check %job.quietHours == windows
+    let data = jobToJson(ConfiguredJob(job: job))
+    check data["quietHours"] == windows
+    check parseJobDefinition(data).job.quietHours == job.quietHours
+    check app.request(HttpGet, path, session.cookie).response.body.contains("03:58–04:05")
+    check app.request(HttpGet, path & "/edit", session.cookie).response.body.contains("03:58")
+    let invalid = app.request(HttpPost, path, session.cookie, session.token,
+      fields = @JobFields & @[("quiet_hours", ($windows).replace("04:05", "03:58"))])
+    check invalid.response.code == Http400
+    check getJob(id).quietHours == job.quietHours
+    let cleared = app.request(HttpPost, path, session.cookie, session.token,
+      fields = @JobFields & @[("quiet_hours", "[]")])
+    check cleared.response.code == Http303
+    check getJob(id).quietHours.len == 0
+
   test "resilience fields create, render, edit, and reject invalid input without writes":
     let fields = @JobFields & @[("overlap_policy", "queue"), ("max_retries", "3"),
       ("retry_delay_ms", "20"), ("retry_backoff", "exponential"), ("jitter_ms", "40")]

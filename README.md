@@ -275,6 +275,25 @@ Admins manage notification channels and delivery history at `/notifications` and
   printf '%s\n' "$METRONOME_HOOK_PAYLOAD" >> /tmp/metronome-events.jsonl
   ```
 
+### Quiet hours
+
+Open a local job in the editor and select **Quiet hours → Add quiet hours**. Choose the start days, start and end times, and one of two modes. Each window can be disabled or removed independently.
+
+- **Pause scheduled executions** skips scheduled starts, including retries and linked jobs in scheduled workflows. No missed checks are replayed. Running commands finish and manual starts remain available.
+- **Suppress notifications only** keeps checks, history and statistics running.
+
+Both modes silence job notifications and freeze the alert counters. After the window, the next result is evaluated against the usual failure threshold. Workflow notifications have their own settings. A pause takes precedence over a mute when windows overlap.
+
+Times follow the configured server timezone, including daylight saving changes, or the host's local time if unset. A Sunday window from 23:55 to 00:15 continues into Monday. The end time is exclusive. For a nightly 04:00 reboot, a daily 03:58–04:05 pause allows checks again from 04:05.
+
+The job API and exported definitions use ISO weekdays (Monday = 1). Set `quietHours` to `[]` to clear all windows.
+
+```json
+{"quietHours":[{"start":"03:58","finish":"04:05","days":[1,2,3,4,5,6,7],"mode":"pause","enabled":true}]}
+```
+
+Use `"mode":"mute"` for notifications only. Shared cluster jobs do not support quiet hours.
+
 ### Maintenance windows
 
 At `/maintenance`, admins can define UTC blackout windows scoped globally or to an exact job or workflow ID, with independent toggles to suppress scheduled runs and/or notification deliveries. Manual triggers remain allowed, active processes are not killed, and suppressed notifications are not replayed after the window ends.

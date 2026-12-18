@@ -1,6 +1,7 @@
 ## Versioned, data-only configuration interchange. Import never compiles or runs
 ## uploaded Nim. JSON is lossless; DSL bundles include canonical JSON metadata
 ## because Metronome has no native workflow/resilience/environment declarations.
+import quiet_hours
 import std/[json, strutils]
 import cluster_models, config, models, organization, playground, schedule, workflow_models, workflow_runtime
 
@@ -42,7 +43,7 @@ proc jobToJson*(definition: ConfiguredJob): JsonNode =
     "executionCommand": job.executionCommand, "workingDirectory": job.workingDirectory,
     "executionTimeoutMs": job.executionTimeoutMs, "overlapPolicy": $job.overlapPolicy,
     "maxRetries": job.maxRetries, "retryDelayMs": job.retryDelayMs,
-    "retryBackoff": $job.retryBackoff, "jitterMs": job.jitterMs,
+    "retryBackoff": $job.retryBackoff, "jitterMs": job.jitterMs, "quietHours": job.quietHours,
     "tags": definition.organization.tags, "environment": [], "secretRefs": [], "hooks": []}
   for binding in definition.organization.environment:
     result["environment"].add %*{"key": binding.key, "value": binding.value}
@@ -122,7 +123,8 @@ proc parseJobDefinition*(node: JsonNode; existing = Job()): ConfiguredJob =
     overlapPolicy: parseOverlapPolicy(stringValue(node, "overlapPolicy", "skip")),
     maxRetries: intValue(node, "maxRetries"), retryDelayMs: intValue(node, "retryDelayMs", 5000),
     retryBackoff: parseRetryBackoff(stringValue(node, "retryBackoff", "fixed")),
-    jitterMs: intValue(node, "jitterMs"))
+    jitterMs: intValue(node, "jitterMs"),
+    quietHours: if node.hasKey("quietHours"): parseQuietHours(node["quietHours"]) else: existing.quietHours)
   for key in ["tags", "environment", "secretRefs", "hooks"]:
     if not node.hasKey(key): continue
     let values = objectField(node, key, JArray)

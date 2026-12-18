@@ -1,5 +1,6 @@
 ## Lifecycle hook edges and bounded, nonblocking delivery on the async dispatcher.
 ## State is persisted before I/O. Hook failures never change a job's run result.
+import quiet_hours
 import std/[asyncdispatch, asyncnet, json, net, options, os, sequtils, strtabs,
   strutils, times, uri]
 import commands, config, database, email_notifications, models
@@ -318,6 +319,10 @@ proc emitJobEvent*(jobId: string; event: HookEvent; run = none(Run); observedAt 
   ## they neither increment failures nor recover a previously failing job.
   try:
     let instant = timestamp(observedAt.utc)
+    # Freeze both streak and channel state so a muted failure cannot consume
+    # a future alert or cause a recovery for an unseen incident.
+    let job = getJob(jobId)
+    if job.quietHours.quietMode(observedAt) != qmOff: return
     let streak = recordJobOutcome(jobId, event, instant)
     var payload: JsonNode
     for hook in jobNotifications(jobId):
@@ -329,7 +334,7 @@ proc emitJobEvent*(jobId: string; event: HookEvent; run = none(Run); observedAt 
       saveHookState(jobId, hook.channelId, state)
       if shouldDispatch:
         if payload.isNil:
-          payload = jobHookPayload(getJob(jobId), edge.get, instant)
+          payload = jobHookPayload(job, edge.get, instant)
           if streak.failedSince.len > 0:
             addFailureDetails(payload, streak.failedSince, instant, streak.consecutiveFailures)
           if run.isSome: addExecutionDetails(payload, run.get)

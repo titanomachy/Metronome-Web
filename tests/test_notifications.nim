@@ -1,7 +1,7 @@
 ## Offline lifecycle, persistence and delivery-boundary regressions.
 import std/[asyncdispatch, asyncnet, base64, json, net, options, os, osproc, sequtils, strformat,
   strtabs, strutils, tempfiles, times, unittest]
-import ../src/[config, database, email_notifications, models, notifications, secrets]
+import ../src/[config, database, email_notifications, models, notifications, quiet_hours, secrets]
 
 var dispatched: seq[JsonNode]
 proc mockDispatch(channel: NotificationChannel; payload: JsonNode): Future[HookResult] {.async, gcsafe.} =
@@ -33,6 +33,46 @@ suite "Lifecycle hooks and blackout windows":
     waitFor stopNotifications()
     resetHookDispatcher()
     closeDatabase()
+
+  test "night windows use the starting weekday, local timezone and exclusive end":
+    var cfg = defaultAppConfig()
+    cfg.timezoneName = "Europe/Amsterdam"
+    setActiveConfig(cfg)
+    let windows = parseQuietHours(%*[
+      {"start": "23:55", "finish": "00:15", "days": [7], "mode": "mute"},
+      {"start": "00:00", "finish": "00:05", "days": [1], "mode": "pause"},
+      {"start": "00:00", "finish": "01:00", "days": [1], "mode": "pause", "enabled": false}])
+    let start = dateTime(2026, mJul, 5, 21, 55, zone = utc()).toTime
+    check windows.quietMode(start - initDuration(seconds = 1)) == qmOff
+    check windows.quietMode(start) == qmMute
+    check windows.quietMode(start + initDuration(minutes = 5)) == qmPause
+    check windows.quietMode(start + initDuration(minutes = 10)) == qmMute
+    check windows.quietMode(start + initDuration(minutes = 20)) == qmOff
+    check windows.quietMode(start + initDuration(days = 1)) == qmOff
+    expect ValueError:
+      discard parseQuietHours(%*[{"start": "24:00", "finish": "01:00", "days": [1], "mode": "mute"}])
+
+  test "muted errors do not consume alerts or create spurious recoveries":
+    var cfg = defaultAppConfig()
+    cfg.timezoneName = "UTC"
+    setActiveConfig(cfg)
+    var job = getJob("tick")
+    job.quietHours = parseQuietHours(%*[{"start": "03:58", "finish": "04:05",
+      "days": [1,2,3,4,5,6,7], "mode": "mute"}])
+    updateJob(job)
+    let instant = dateTime(2030, mJan, 1, 4, zone = utc()).toTime
+    for event in [heFailed, heTimeout, heSkipped]:
+      emitJobEvent("tick", event, observedAt = instant)
+    check getHookState("tick", "alerts").consecutiveFailures == 0
+    emitJobEvent("tick", heSuccess, observedAt = instant + initDuration(minutes = 5))
+    check dispatched.len == 0
+    let tomorrow = instant + initDuration(days = 1)
+    for minute in [0, 1, 5, 6]:
+      emitJobEvent("tick", heFailed, observedAt = tomorrow + initDuration(minutes = minute))
+    waitFor drainNotifications()
+    check dispatched.len == 1
+    check dispatched[0]["consecutiveFailures"].getInt == 2
+    check dispatched[0]["failureDurationSeconds"].getInt == 60
 
   test "threshold and recovery each emit a single edge":
     renameJob("tick", "heartbeat-check")

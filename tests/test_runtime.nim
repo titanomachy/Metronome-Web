@@ -169,6 +169,23 @@ suite "Metronome dashboard runtime":
     check events.mapIt(it["event"].getStr) == @["failed", "recovered"]
     check events[1]["attempts"].getInt == 1
 
+  test "quiet hours pause scheduled checks only and mute mode keeps history":
+    var job = commandJob("quiet-check", "printf ok")
+    for start in ["00:00", "12:00"]:
+      job.quietHours.add QuietWindow(start: start,
+        finish: if start == "00:00": "12:00" else: "00:00",
+        days: @[1,2,3,4,5,6,7], mode: "pause", enabled: true)
+    updateJob(job)
+    check getJob(job.id).quietHours == job.quietHours
+    waitFor executeScheduledJob(job.id)
+    check recentRuns(1, job.id).len == 0
+    waitFor executeJob(job.id)
+    check recentRuns(1, job.id).len == 1
+    for window in job.quietHours.mitems: window.mode = "mute"
+    updateJob(job)
+    waitFor executeScheduledJob(job.id)
+    check recentRuns(10, job.id).len == 2
+
   test "scheduled maintenance suppresses at admission and after pre-run delay; manual triggers work":
     let job = commandJob("blackout-job", "printf ok")
     let window = MaintenanceWindow(id: "deploy", name: "Deploy", scope: msJob,

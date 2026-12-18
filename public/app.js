@@ -109,6 +109,13 @@
     if (!panel) return;
     const modeRadio = form.querySelector('input[name="placement_mode"]:checked');
     const mode = modeRadio ? modeRadio.value : 'local';
+    const quiet = form.querySelector('#quiet-hours');
+    if (quiet) {
+      quiet.hidden = mode !== 'local';
+      quiet.querySelectorAll('input, select, button').forEach(control => {
+        control.disabled = quiet.hidden;
+      });
+    }
     const isReadOnly = Boolean(modeRadio && modeRadio.disabled);
     const targetRow = panel.querySelector('[data-placement-target-row]');
     const targetSelect = form.elements.target_runner_id;
@@ -1131,7 +1138,58 @@
     render();
   };
 
+  const initializeQuietHours = () => {
+    const section = document.querySelector('#quiet-hours');
+    if (!section) return;
+    const field = section.querySelector('[name="quiet_hours"]');
+    const list = section.querySelector('#quiet-windows');
+    const template = section.querySelector('fieldset');
+    const summary = section.querySelector('summary');
+    const sync = () => {
+      const windows = Array.from(list.children, (row) => {
+        const start = row.querySelector('.quiet-start').value;
+        const finish = row.querySelector('.quiet-finish');
+        finish.setCustomValidity(start === finish.value ? 'Choose different start and end times.' : '');
+        const boxes = Array.from(row.querySelectorAll('.quiet-days input'));
+        const days = boxes.flatMap((box, i) => box.checked ? [i + 1] : []);
+        boxes[0].setCustomValidity(days.length ? '' : 'Select at least one weekday.');
+        return {start, finish: finish.value, days, mode: row.querySelector('.quiet-mode').value,
+          enabled: row.querySelector('.quiet-enabled').checked};
+      });
+      field.value = JSON.stringify(windows);
+      const count = windows.filter((window) => window.enabled).length;
+      summary.textContent = count ? `Quiet hours · ${count} enabled` : 'Quiet hours · Off';
+    };
+    const add = (data) => {
+      const row = template.cloneNode(true);
+      row.disabled = row.hidden = false;
+      row.querySelector('.quiet-start').value = data.start;
+      row.querySelector('.quiet-finish').value = data.finish;
+      row.querySelector('.quiet-mode').value = data.mode;
+      row.querySelector('.quiet-enabled').checked = data.enabled;
+      row.querySelectorAll('.quiet-days input').forEach((box, i) => {
+        box.checked = data.days.includes(i + 1);
+      });
+      row.querySelector('.quiet-remove').addEventListener('click', () => {
+        row.remove();
+        sync();
+      });
+      list.append(row);
+    };
+    JSON.parse(field.value).forEach(add);
+    section.querySelector('#quiet-add').addEventListener('click', () => {
+      add({start: '03:58', finish: '04:05', days: [1, 2, 3, 4, 5, 6, 7], mode: 'pause', enabled: true});
+      sync();
+      list.lastElementChild.querySelector('.quiet-start').focus();
+    });
+    list.addEventListener('input', sync, true);
+    list.addEventListener('change', sync, true);
+    list.addEventListener('invalid', () => { section.open = true; }, true);
+    sync();
+  };
+
   const initializeUi = () => {
+    initializeQuietHours();
     initializeNavigationDrawer();
     initializeMobileSearch();
     initializeInventoryCountdowns();

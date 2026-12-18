@@ -30,7 +30,14 @@ type
     rbFixed = "fixed"
     rbExponential = "exponential"
 
+  QuietWindow* = object
+    start*, finish*: string
+    days*: seq[int]
+    mode*: string
+    enabled*: bool
+
   Job* = object
+    quietHours*: seq[QuietWindow]
     id*: string
     name*: string
     kind*: JobKind

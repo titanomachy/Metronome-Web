@@ -5,7 +5,9 @@ import ../src/[cluster_models, config, coordinator_store, database, models, ui]
 if paramCount() > 0 and paramStr(1) == "--playground":
   stdout.write(playgroundPage("browser-test-token"))
 elif paramCount() > 0 and paramStr(1) == "--error":
-  stdout.write(newJobPage(Job(kind: jkOneShot, expression: " Unknown/Zone"),
+  stdout.write(newJobPage(Job(kind: jkOneShot, expression: " Unknown/Zone",
+    quietHours: @[QuietWindow(start: "23:55", finish: "00:15", days: @[7],
+      mode: "mute", enabled: true)]),
     "Invalid schedule", submitted = {"run_date": "2030-07-14",
       "run_time": "11:15 PM", "run_at": "", "time_notation": "12",
       "run_at_timezone": "Unknown/Zone"}.toTable))

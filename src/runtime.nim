@@ -1,6 +1,7 @@
 ## Nonblocking POSIX command execution and scheduler lifecycle management.
 ## Commands have bounded output, a per-job deadline, and a process group that
 ## is terminated on timeout, stop, replacement, or graceful server shutdown.
+import quiet_hours
 import std/[asyncdispatch, monotimes, options, random, sequtils,
   strtabs, strutils, tables, times]
 
@@ -262,6 +263,8 @@ proc runExecution(job: Job; execution: CommandExecution; jitterMs: int): Future[
     await waitCancellable(execution, jitterMs)
     for attempt in 1 .. job.maxRetries + 1:
       await waitCancellable(execution, max(0, job.throttleMs))
+      if execution.source == esScheduled and job.quietHours.quietMode() == qmPause:
+        return
       if execution.source == esScheduled and not execution.control.cancelled and
           maintenancePolicy(job.id).suppressRuns:
         addLog(job.id, "info", "Scheduled execution suppressed by maintenance")
@@ -337,6 +340,7 @@ proc executeWorkflowCommand*(request: WorkflowCommandRequest): Future[tuple[run:
     await waitCancellable(execution, max(0, request.job.throttleMs))
     if not execution.control.cancelled and request.scheduledWorkflowId.len > 0 and
         (workflowMaintenancePolicy(request.scheduledWorkflowId).suppressRuns or
+        request.job.quietHours.quietMode() == qmPause or
         (request.job.id.len > 0 and maintenancePolicy(request.job.id).suppressRuns)):
       return (Run(status: "skipped"), false)
     result = await executeAttempt(request.job, execution.control, request.context)
@@ -449,6 +453,7 @@ proc executeWithJitter(jobId: string; jitterMs: int; source = esManual): Future[
   if job.id.len == 0: raise newException(ValueError, "Unknown job: " & jobId)
   if job.isClusterManaged:
     raise newException(ValueError, "Cluster-managed job '" & job.id & "' cannot execute through local triggers")
+  if source == esScheduled and job.quietHours.quietMode() == qmPause: return
   if source == esScheduled and maintenancePolicy(jobId).suppressRuns:
     addLog(jobId, "info", "Scheduled execution suppressed by maintenance")
     emitJobEvent(jobId, heSkipped)

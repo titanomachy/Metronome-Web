@@ -46,7 +46,7 @@ suite "Metronome dashboard persistence":
     closeDatabase()
     let db = openDatabase(TestDb)
     db.exec("DROP TABLE notification_email_relays")
-    db.exec("DELETE FROM schema_migrations WHERE version = 11")
+    db.exec("DELETE FROM schema_migrations WHERE version >= 11")
     db.close()
 
     initDatabase()

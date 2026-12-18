@@ -4,6 +4,7 @@
 ## nim_sqlite 0.5.1's forward declarations lose GC-safety inference. The public
 ## I/O boundary asserts that effect locally: all handles, cached statements, and
 ## transaction bodies belong to this thread; no GC-managed data crosses threads.
+import quiet_hours
 import std/[json, math, monotimes, options, os, sequtils, sets, strutils, sysrand, tables, times]
 import nim_sqlite
 
@@ -39,7 +40,7 @@ type
     collisions*: seq[string]
 
 const
-  CurrentSchemaVersion* = 11
+  CurrentSchemaVersion* = 12
   DefaultDbPath = "metronome.db"
   HistoryRetentionDays* = 7 ## Maximum age of completed runs and log entries.
   MaxHistoryRows* = 10_000 ## Maximum retained rows in each history table.
@@ -697,6 +698,12 @@ proc migrateSchema(db: DbConn) =
     db.exec("INSERT INTO schema_migrations(version, name, applied_at) VALUES (11, ?, ?)",
       "Per-channel SMTP relay settings", timestamp())
 
+  if version < 12:
+    if db.value("SELECT COUNT(*) FROM pragma_table_info('jobs') WHERE name = 'quiet_hours'").get.fromDb(int) == 0:
+      db.exec("ALTER TABLE jobs ADD COLUMN quiet_hours TEXT NOT NULL DEFAULT '[]'")
+    db.exec("INSERT INTO schema_migrations(version, name, applied_at) VALUES (12, ?, ?)",
+      "Recurring quiet hours for jobs", timestamp())
+
 proc seedDemoData(db: DbConn) =
   let current = timestamp()
   let jobs = [
@@ -802,7 +809,7 @@ const JobSelectColumns = """
   working_directory, created_at, updated_at, execution_timeout_ms,
   overlap_policy, max_retries, retry_delay_ms, retry_backoff, jitter_ms,
   cluster_id, cluster_managed, cluster_job_revision, placement_mode,
-  target_runner_id, run_on_online, cluster_retired
+  target_runner_id, run_on_online, cluster_retired, quiet_hours
 """
 
 proc rowToJob(row: ResultRow): Job =
@@ -832,7 +839,8 @@ proc rowToJob(row: ResultRow): Job =
     placementMode: row[22].fromDb(string),
     targetRunnerId: row[23].fromDb(string),
     runOnOnline: row[24].fromDb(int) != 0,
-    clusterRetired: row[25].fromDb(int) != 0
+    clusterRetired: row[25].fromDb(int) != 0,
+    quietHours: parseQuietHours(parseJson(row[26].fromDb(string)))
   )
 
 proc listJobs*(query = ""; tag = ""; includeRetired = false): seq[Job] {.gcsafe.} =
@@ -890,12 +898,12 @@ proc insertJob(db: DbConn; job: Job) =
     INSERT INTO jobs
       (id, name, job_type, expression, interval_seconds, async_enabled, throttle_ms,
        state, description, execution_command, working_directory, created_at,
-       updated_at, execution_timeout_ms, overlap_policy, max_retries, retry_delay_ms, retry_backoff, jitter_ms)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       updated_at, execution_timeout_ms, overlap_policy, max_retries, retry_delay_ms, retry_backoff, jitter_ms, quiet_hours)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   """, job.id, name, $job.kind, job.expression, job.intervalSeconds,
     int(job.asyncEnabled), job.throttleMs, $job.state, job.description,
     job.executionCommand, job.workingDirectory, current, current, job.executionTimeoutMs,
-    $job.overlapPolicy, job.maxRetries, job.retryDelayMs, $job.retryBackoff, job.jitterMs)
+    $job.overlapPolicy, job.maxRetries, job.retryDelayMs, $job.retryBackoff, job.jitterMs, $(%job.quietHours))
 
 proc insertJob*(job: Job) {.gcsafe.} =
   {.cast(gcsafe).}:
@@ -953,12 +961,12 @@ proc updateJob*(job: Job) {.gcsafe.} =
             job_type = ?, expression = ?, interval_seconds = ?, async_enabled = ?,
             throttle_ms = ?, state = ?, description = ?, execution_command = ?,
             working_directory = ?, updated_at = ?, execution_timeout_ms = ?,
-            overlap_policy = ?, max_retries = ?, retry_delay_ms = ?, retry_backoff = ?, jitter_ms = ?
+            overlap_policy = ?, max_retries = ?, retry_delay_ms = ?, retry_backoff = ?, jitter_ms = ?, quiet_hours = ?
         WHERE id = ?
       """, job.name, $job.kind, job.expression, job.intervalSeconds, int(job.asyncEnabled),
         job.throttleMs, $job.state, job.description, job.executionCommand,
         job.workingDirectory, timestamp(), job.executionTimeoutMs, $job.overlapPolicy,
-        job.maxRetries, job.retryDelayMs, $job.retryBackoff, job.jitterMs, job.id)
+        job.maxRetries, job.retryDelayMs, $job.retryBackoff, job.jitterMs, $(%job.quietHours), job.id)
 
 proc renameJob*(id, name: string) {.gcsafe.} =
   let error = jobNameError(name)
@@ -1094,7 +1102,7 @@ proc latestRuns*(): seq[Run] {.gcsafe.} =
       result.add rowToRun(row)
 
 proc jobRunStates*(jobIds: openArray[string]): seq[tuple[
-    id: string, state: JobState, lastRunStatus: string]] {.gcsafe.} =
+    id: string, state: JobState, lastRunStatus: string, quietHours: seq[QuietWindow]]] {.gcsafe.} =
   ## Read just the latest status for each visible job, using the job/run index.
   if jobIds.len == 0:
     return
@@ -1103,11 +1111,11 @@ proc jobRunStates*(jobIds: openArray[string]): seq[tuple[
     for row in databaseConnection().iterate("""
       SELECT j.id, j.state, COALESCE((
         SELECT r.status FROM runs r WHERE r.job_id = j.id ORDER BY r.id DESC LIMIT 1
-      ), '')
+      ), ''), j.quiet_hours
       FROM jobs j WHERE j.cluster_retired = 0 AND j.id IN (""" & placeholders & ")",
       jobIds.mapIt(it.toDb())):
-      let (id, state, status) = row.unpack((string, string, string))
-      result.add((id, parseJobState(state), status))
+      let (id, state, status, windows) = row.unpack((string, string, string, string))
+      result.add((id, parseJobState(state), status, parseQuietHours(parseJson(windows))))
 
 proc validateLogFilter*(filter: LogFilter) =
   ## Reject invalid levels/dates rather than silently dropping a requested filter.

@@ -1,3 +1,4 @@
+import quiet_hours
 import std/[algorithm, hashes, json, nativesockets, options, os, sequtils, strformat, strutils, tables, times, uri]
 
 import karax/[karaxdsl, vdom]
@@ -364,6 +365,16 @@ proc latestByJob(runs: seq[Run]): Table[string, Run] =
     if not result.hasKey(run.jobId):
       result[run.jobId] = run
 
+proc quietZoneLabel(): string =
+  if activeTimezone().isSome: displayTimezoneName() else: "Server local time"
+
+proc quietLabel(windows: seq[QuietWindow]): string =
+  let mode = windows.quietMode()
+  if mode == qmOff: return ""
+  result = if mode == qmPause: "Quiet hours · Runs paused" else: "Quiet hours · Alerts muted"
+  if windows.len == 1:
+    result.add " until " & windows[0].finish & " " & quietZoneLabel()
+
 proc displayNextRun(job: Job): string =
   let candidate = runtime.nextRun(job.id)
   if candidate.isSome:
@@ -392,6 +403,9 @@ proc activityRows*(query = ""): VNode =
         td:
           a(class = "job-link", href = "/jobs/" & job.id):
             text job.displayName
+          if state == jsRunning and job.quietHours.len > 0:
+            tdiv(class = "quiet-status"):
+              text quietLabel(job.quietHours)
         td:
           span(class = "kind-badge"):
             text job.kind.kindLabel()
@@ -758,19 +772,22 @@ proc inventoryNextRun(jobId: string; state: JobState; observedAt: DateTime): VNo
   if candidate.isSome:
     result.setAttr("data-inventory-next-ms", $milliseconds)
 
-proc inventoryRunStatus(jobId: string; state: JobState; lastRunStatus: string): VNode =
+proc inventoryRunStatus(jobId: string; state: JobState; lastRunStatus: string; windows: seq[QuietWindow]): VNode =
   let tone = inventoryResult(state, lastRunStatus)
   buildHtml(span(id = "inventory-status-" & jobId, class = "inventory-result " & tone.tone,
       `data-inventory-runtime` = "", `data-inventory-category` = inventoryCategory(state, lastRunStatus))):
     icon(tone.iconName)
     text tone.label
+    if state == jsRunning and windows.len > 0:
+      span(class = "quiet-status"):
+        text quietLabel(windows)
 
 proc inventoryRuntimeUpdates*(jobIds: openArray[string]): string =
   let observedAt = now()
   for entry in jobRunStates(jobIds):
     let state = runtimeState(entry.id, entry.state)
     for node in [inventoryNextRun(entry.id, state, observedAt),
-        inventoryRunStatus(entry.id, state, entry.lastRunStatus)]:
+        inventoryRunStatus(entry.id, state, entry.lastRunStatus, entry.quietHours)]:
       node.setAttr("hx-swap-oob", "outerHTML")
       result.add($node)
 
@@ -1194,7 +1211,7 @@ proc jobsInventory*(query = ""; statusFilter = "all"; kindFilter = "all";
                   td(class = "inventory-cell-next inventory-next-run"):
                     inventoryNextRun(job.id, state, observedAt)
                   td(class = "inventory-cell-status"):
-                    inventoryRunStatus(job.id, state, lastRunStatus)
+                    inventoryRunStatus(job.id, state, lastRunStatus, job.quietHours)
                   if showActions:
                     td(class = "inventory-cell-actions"):
                       inventoryActions(job, csrf, returnQuery, role)
@@ -1276,6 +1293,9 @@ proc jobStatus*(job: Job): VNode =
   result = buildHtml(span(class = stateClass(state), id = "job-status")):
     statusDot(if state == jsRunning: "dot dot-running" elif state == jsPaused: "dot dot-paused" else: "dot dot-stopped")
     text stateLabel(state)
+    if state == jsRunning and job.quietHours.len > 0:
+      span(class = "quiet-status"):
+        text quietLabel(job.quietHours)
 
 proc predictedTimeline(job: Job): VNode =
   # predictedRuns is also an editor calculator, where hypothetical schedules
@@ -1354,6 +1374,16 @@ proc configCard(job: Job; role: Role): VNode =
           text "PRE-RUN DELAY"
         dd:
           text $job.throttleMs & "ms"
+      if job.quietHours.len > 0:
+        tdiv(class = "config-field config-field-wide"):
+          dt:
+            text "QUIET HOURS · " & quietZoneLabel()
+          for window in job.quietHours:
+            dd:
+              text window.days.mapIt(DayLabels[it - 1]).join(", ") & " · " &
+                window.start & "–" & window.finish &
+                (if window.mode == "pause": " · Pause runs" else: " · Mute alerts") &
+                (if window.enabled: "" else: " (disabled)")
       tdiv(class = "config-field config-field-wide"):
         dt:
           text "RETRIES"
@@ -1855,6 +1885,42 @@ proc hookFields(attached: seq[JobNotification]; submitted: Table[string, string]
           input(`type` = "number", name = prefix & "threshold", min = "1", max = "1000",
             value = submitted.getOrDefault(prefix & "threshold", $hook.failureThreshold), required = "")
 
+proc quietHoursFields(job: Job): VNode =
+  result = buildHtml(details(class = "hook-fields quiet-hours", id = "quiet-hours")):
+    summary:
+      text "Quiet hours"
+    p(class = "muted"):
+      text quietZoneLabel() & " · Select the days each window starts. An earlier end time means the next day."
+    input(name = "quiet_hours", value = $(%job.quietHours), `type` = "hidden")
+    tdiv(id = "quiet-windows")
+    fieldset(class = "quiet-window", hidden = "", disabled = ""):
+      label:
+        input(`type` = "checkbox", class = "quiet-enabled")
+        text " Enable quiet hours"
+      tdiv(class = "quiet-times"):
+        label(class = "field-label"):
+          text "FROM"
+          input(`type` = "time", class = "quiet-start", required = "")
+        label(class = "field-label"):
+          text "UNTIL"
+          input(`type` = "time", class = "quiet-finish", required = "")
+        label(class = "field-label"):
+          text "DURING QUIET HOURS"
+          select(class = "quiet-mode"):
+            option(value = "pause"):
+              text "Pause scheduled executions"
+            option(value = "mute"):
+              text "Suppress notifications only"
+      tdiv(class = "quiet-days"):
+        for day in DayLabels:
+          label:
+            input(`type` = "checkbox")
+            text " " & day
+      button(`type` = "button", class = "ghost-button quiet-remove"):
+        text "Remove"
+    button(`type` = "button", class = "ghost-button", id = "quiet-add"):
+      text "+ Add quiet hours"
+
 proc jobHookFields(jobId: string; submitted: Table[string, string]): VNode =
   let attached = if databaseStatus().readLatency.isSome: jobNotifications(jobId) else: @[]
   hookFields(attached, submitted)
@@ -2272,6 +2338,8 @@ proc jobEditorPage(job: Job; isEditing: bool; error = ""; csrf = "";
         organizationFields(job.id, submitted)
         resilienceFields(job, submitted)
         jobHookFields(job.id, submitted)
+        if not job.isClusterManaged:
+          quietHoursFields(job)
         section(class = "toggles-grid"):
           label(class = "toggle-card"):
             tdiv:
