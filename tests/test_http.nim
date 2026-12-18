@@ -654,10 +654,44 @@ suite "Production HTTP routes and handlers":
     let lines = exported.response.body.strip().splitLines()
     require lines.len == 1
     check parseJson(lines[0])["message"].getStr == "100%_ +\nquoted \"text\""
-    for invalid in ["?level=bad", "?since=invalid", "?limit=-1", "?limit=999999999999999999999"]:
+    for invalid in ["?before=bad", "?after=-1", "?before=5&after=2", "?level=bad", "?since=invalid", "?limit=-1", "?limit=999999999999999999999"]:
       for path in ["/logs", "/partials/logs", "/logs/export"]:
         check app.request(HttpGet, path & invalid, session.cookie).response.code == Http400
     check app.request(HttpGet, "/logs/export?format=%0D%0AX-Evil%3Ayes", session.cookie).response.code == Http400
+
+  test "log history follows matching IDs across inserts and exports the selected page":
+    for index in 1..5:
+      addLog("tick", "info", "history probe " & $index)
+      addLog("atick", "info", "history probe unrelated")
+    proc link(page: XmlNode; label: string): string =
+      for anchor in page.findAll("a"):
+        if anchor.innerText.strip() == label: return anchor.attr("href")
+      raise newException(ValueError, "Missing log link " & label)
+    template entriesAt(url: string): XmlNode =
+      elementById(app.request(HttpGet, url, session.cookie).response.body, "runtime-log-entries")
+    let live = entriesAt("/logs?job=tick&q=history%20probe&limit=2")
+    check live.attr("hx-trigger") == "every 4s"
+    check live.innerText.contains("history probe 5")
+    addLog("tick", "info", "history probe 6")
+    let olderUrl = live.link("Older")
+    let older = entriesAt(olderUrl)
+    check older.attr("hx-get") == ""
+    check older.innerText.contains("history probe 3")
+    check older.innerText.contains("history probe 2")
+    check not older.innerText.contains("unrelated")
+    let newer = entriesAt(older.link("Newer"))
+    check newer.innerText.contains("history probe 5")
+    check newer.innerText.contains("history probe 4")
+    let oldest = entriesAt(older.link("Oldest"))
+    check oldest.innerText.contains("history probe 1")
+    check not oldest.innerText.contains("Older")
+    check entriesAt(oldest.link("Back to live")).innerText.contains("history probe 6")
+    let html = parseHtml(app.request(HttpGet, olderUrl, session.cookie).response.body)
+    let download = app.request(HttpGet, html.link("JSONL"), session.cookie)
+    let lines = download.response.body.strip().splitLines()
+    require lines.len == 2
+    check parseJson(lines[0])["message"].getStr == "history probe 3"
+    check parseJson(lines[1])["message"].getStr == "history probe 2"
 
   test "pages and runtime log show the supported Metronome baseline":
     for path in ["/", "/jobs", "/new", "/jobs/tick", "/playground"]:

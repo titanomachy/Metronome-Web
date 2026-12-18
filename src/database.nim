@@ -5,7 +5,7 @@
 ## I/O boundary asserts that effect locally: all handles, cached statements, and
 ## transaction bodies belong to this thread; no GC-managed data crosses threads.
 import quiet_hours
-import std/[json, math, monotimes, options, os, sequtils, sets, strutils, sysrand, tables, times]
+import std/[algorithm, json, math, monotimes, options, os, sequtils, sets, strutils, sysrand, tables, times]
 import nim_sqlite
 
 import cluster_models, coordinator_codec, coordinator_grants, coordinator_store,
@@ -1137,7 +1137,7 @@ proc validateLogFilter*(filter: LogFilter) =
   if filter.limit notin 0..MaxHistoryRows:
     raise newException(ValueError, "Log limit must be between 0 and " & $MaxHistoryRows)
 
-proc filteredLogs*(filter: LogFilter): seq[LogEntry] {.gcsafe.} =
+proc logPage*(filter: LogFilter): tuple[entries: seq[LogEntry], hasOlder, hasNewer: bool] {.gcsafe.} =
   ## Combine exact level/job, literal case-insensitive message text and inclusive
   ## UTC since filters before limiting newest insertion IDs. Empty fields match
   ## all entries (including global logs). Values are always bound parameters.
@@ -1156,14 +1156,36 @@ proc filteredLogs*(filter: LogFilter): seq[LogEntry] {.gcsafe.} =
     if filter.since.len > 0:
       query.add(" AND created_at >= ?")
       params.add(toDb(filter.since))
-    query.add(" ORDER BY id DESC LIMIT ?")
-    params.add(toDb(filter.limit))
+    # Seek from the edge of the previous page. New inserts cannot shift
+    # historical page boundaries, even for entries sharing a timestamp.
+    if filter.before > 0:
+      query.add(" AND id < ?")
+      params.add(toDb(filter.before))
+    if filter.after >= 0:
+      query.add(" AND id > ? ORDER BY id ASC LIMIT ?")
+      params.add(toDb(filter.after))
+    else:
+      query.add(" ORDER BY id DESC LIMIT ?")
+    params.add(toDb(filter.limit + 1))
     let rows = db.all(query, params)
     for row in rows:
       let (id, jobId, level, message, createdAt) =
         row.unpack((int, string, string, string, string))
-      result.add LogEntry(id: id, jobId: jobId, level: level,
+      result.entries.add LogEntry(id: id, jobId: jobId, level: level,
         message: message, createdAt: createdAt)
+
+    let more = result.entries.len > filter.limit
+    if more: result.entries.setLen(filter.limit)
+    if filter.after >= 0:
+      result.entries.reverse()
+      result.hasNewer = more
+      result.hasOlder = filter.after > 0
+    else:
+      result.hasOlder = more
+      result.hasNewer = filter.before > 0
+
+proc filteredLogs*(filter: LogFilter): seq[LogEntry] {.gcsafe.} =
+  logPage(filter).entries
 
 proc recentLogs*(limit = 12; jobId = ""): seq[LogEntry] {.gcsafe.} =
   ## Compatibility query with newest insertion IDs; empty job includes globals.

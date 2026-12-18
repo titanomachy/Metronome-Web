@@ -33,20 +33,30 @@ proc queryParam(ctx: Context; name: string; fallback = ""): string =
 proc home(ctx: Context) {.async, gcsafe.} =
   resp htmlResponse(dashboardPage(ctx.csrfToken(), ctx.requestRole(), ctx.requestUser()))
 
-proc logFilterFromQuery(ctx: Context): LogFilter =
+proc logFilterFromQuery(ctx: Context; defaultLimit = 12): LogFilter =
   result = LogFilter(level: ctx.queryParam("level"), jobId: ctx.queryParam("job"),
     q: ctx.queryParam("q"), since: ctx.queryParam("since"))
-  let rawLimit = ctx.queryParam("limit", "12")
+  let rawLimit = ctx.queryParam("limit", $defaultLimit)
   try:
     result.limit = rawLimit.parseInt()
   except ValueError:
     raise newException(ValueError, "Log limit must be a whole number")
+  let before = ctx.queryParam("before")
+  let after = ctx.queryParam("after")
+  if before.len > 0 and after.len > 0:
+    raise newException(ValueError, "Specify either before or after")
+  if before.len > 0:
+    result.before = before.parseInt()
+    if result.before <= 0: raise newException(ValueError, "Invalid before ID")
+  if after.len > 0:
+    result.after = after.parseInt()
+    if result.after < 0: raise newException(ValueError, "Invalid after ID")
   validateLogFilter(result)
 
 proc logsOverview(ctx: Context) {.async, gcsafe.} =
   try:
     resp htmlResponse(logsPage(ctx.csrfToken(), ctx.requestRole(),
-      user = ctx.requestUser(), filter = ctx.logFilterFromQuery()))
+      user = ctx.requestUser(), filter = ctx.logFilterFromQuery(DefaultLogPageSize)))
   except ValueError as exc:
     resp plainTextResponse(exc.msg, Http400)
 

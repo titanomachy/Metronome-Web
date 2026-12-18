@@ -443,45 +443,79 @@ proc activityTable(query = ""): VNode =
                 text label
         activityRows(query)
 
-proc logLine(entry: LogEntry): VNode =
+proc logLine(entry: LogEntry; detailed: bool): VNode =
+  let stamp = if detailed: displayTimestamp(entry.createdAt) else: displayTimestamp(entry.createdAt, "HH:mm:ss")
   let level = entry.level.toUpperAscii()
   let className = if entry.level == "error": "log-line log-error" elif entry.level == "warn": "log-line log-warn" else: "log-line"
   buildHtml(p(class = className)):
     span(class = "log-time"):
-      text "[" & displayTimestamp(entry.createdAt, "HH:mm:ss") & "]"
+      text "[" & stamp & "]"
+    if detailed and entry.jobId.len > 0:
+      text " [" & entry.jobId & "]"
     text " "
     span(class = "log-level"):
       text level & ":"
     text " " & entry.message
 
-proc logFilterQuery*(filter: LogFilter; scope = ""): string =
+proc logFilterQuery*(filter: LogFilter; scope = ""; includeLimit = false): string =
   ## Shared encoded query for polling and downloads; never interpolate raw text.
   var params: seq[(string, string)]
   for (key, value) in [("job", filter.jobId), ("level", filter.level),
       ("q", filter.q), ("since", filter.since)]:
     if value.len > 0: params.add((key, value))
-  if filter.limit != 12: params.add(("limit", $filter.limit))
+  if includeLimit or filter.limit != 12: params.add(("limit", $filter.limit))
+  if filter.before > 0: params.add(("before", $filter.before))
+  if filter.after >= 0: params.add(("after", $filter.after))
   if scope.len > 0: params.add(("scope", scope))
   if params.len > 0: "?" & encodeQuery(params) else: ""
+
+proc historyLink(filter: LogFilter; before = 0; after = -1): string =
+  var target = filter
+  target.before = before
+  target.after = after
+  "/logs" & logFilterQuery(target, includeLimit = true)
 
 proc logEntries*(jobId = ""; polling = true; filter = LogFilter(); dashboard = false): VNode =
   ## Pollable entries fragment. Its parent terminal viewport and command input
   ## must remain mounted so refreshes preserve scrolling, focus, and typed text.
   var selected = filter
   if jobId.len > 0: selected.jobId = jobId
-  var entries = filteredLogs(selected)
-  if dashboard: entries.reverse()
-  let listening = buildHtml(p(class = "listening")):
-    text "Listening for events..."
+  let detailed = not dashboard and jobId.len == 0
+  let live = selected.before == 0 and selected.after < 0
+  var page = logPage(selected)
+  if dashboard: page.entries.reverse()
+  let navigation = buildHtml(nav(class = if live: "listening terminal-tools" else: "terminal-tools",
+      `aria-label` = "Log history")):
+    if live:
+      text "Listening for events..."
+    else:
+      text "History · Live updates paused"
+      a(href = historyLink(selected)):
+        text "Back to live"
+    if detailed and page.entries.len == 0:
+      text "No matching entries on this page."
+    elif detailed:
+      if page.hasNewer:
+        a(href = historyLink(selected, after = page.entries[0].id)):
+          text "Newer"
+      if page.hasOlder:
+        a(href = historyLink(selected, before = page.entries[^1].id)):
+          text "Older"
+        a(href = historyLink(selected, after = 0)):
+          text "Oldest"
+    elif not dashboard:
+      a(href = historyLink(LogFilter(jobId: selected.jobId, limit: DefaultLogPageSize))):
+        text "View job history"
   result = buildHtml(tdiv(class = "log-entries",
       id = if jobId.len > 0: "job-log-entries" else: "runtime-log-entries")):
     if not dashboard:
-      listening
-    for entry in entries:
-      logLine(entry)
+      navigation
+    for entry in page.entries:
+      logLine(entry, detailed)
     if dashboard:
-      listening
-  if polling:
+      p(class = "listening"):
+        text "Listening for events..."
+  if polling and live:
     let scope =
       if dashboard: "dashboard"
       elif jobId.len == 0 and selected.jobId.len > 0: "global"
@@ -702,8 +736,8 @@ proc logFilterForm(filter: LogFilter): VNode =
       text "Since (UTC)"
       input(name = "since", value = filter.since, placeholder = "YYYY-MM-DDTHH:mm:ss")
     label:
-      text "Limit"
-      input(`type` = "number", name = "limit", value = $filter.limit, min = "0", max = $MaxHistoryRows)
+      text "Lines per page"
+      input(`type` = "number", name = "limit", value = $filter.limit, min = "1", max = $MaxHistoryRows)
     tdiv(class = "log-filter-actions"):
       button(`type` = "submit", class = "small-primary"):
         text "Apply filters"
@@ -711,7 +745,7 @@ proc logFilterForm(filter: LogFilter): VNode =
         text "Reset"
 
 proc logsPage*(csrf = ""; role = admin; terminalOutput = ""; user = "";
-    filter = LogFilter()): string =
+    filter = LogFilter(limit: DefaultLogPageSize)): string =
   let body = buildHtml(tdiv(class = "page-canvas logs-page")):
     logFilterForm(filter)
     logsPanel(csrf = csrf, terminalOutput = terminalOutput, filter = filter)

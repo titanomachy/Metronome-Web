@@ -690,6 +690,13 @@
   .terminal-result:empty { @apply hidden; }
   .logs-page { @apply flex flex-col; }
   .logs-page .terminal-panel { @apply flex-1; }
+  .logs-page .terminal-content { max-height: 70vh; }
+  .log-entries nav {
+    @apply sticky bg-terminal py-1 not-italic;
+    animation: none;
+  }
+  .log-entries nav:first-child { top: 0; }
+  .log-entries nav:last-child { bottom: 0; }
 
   /* Host Telemetry & Runtime */
   .dashboard-insights-grid { @apply grid grid-cols-1 gap-5 sm:gap-6 xl:grid-cols-[minmax(0,1.35fr)_minmax(380px,1fr)]; }

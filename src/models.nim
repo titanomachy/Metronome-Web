@@ -4,6 +4,7 @@ import std/[options, os, strutils]
 const
   MetronomeVersionLabel* = "0.5.2+"
     ## Supported scheduler baseline, not a detected runtime library version.
+  DefaultLogPageSize* = 100
   DefaultCommandTimeoutMs* = 60_000
   MaxCommandTimeoutMs* = 86_400_000
   MaxCapturedOutput* = 16 * 1024 ## Per-stream capture/persistence bound for supervised commands.
@@ -112,6 +113,8 @@ type
   LogFilter* = object
     level*, jobId*, q*, since*: string
     limit*: int = 12
+    before*: int
+    after*: int = -1 # Zero starts at the oldest retained entry.
 
   ChannelKind* = enum
     ckWebhook = "webhook"

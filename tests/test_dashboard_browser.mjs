@@ -21,14 +21,14 @@ const pathKey = (path) => {
   return url.pathname + (query ? `?${query}` : '');
 };
 const amsterdamPath = '/jobs/tick?timezone=amsterdam';
-const paths = ['/secrets', '/jobs', '/jobs?tag=ops', '/notifications', '/maintenance', '/jobs/tick/edit', '/', '/logs', '/jobs/tick', amsterdamPath, '/partials/logs?scope=dashboard', '/partials/logs', '/partials/logs?job=tick',
+const paths = ['/secrets', '/jobs', '/jobs?tag=ops', '/notifications', '/maintenance', '/jobs/tick/edit', '/', '/logs', '/jobs/tick', amsterdamPath, '/partials/logs?scope=dashboard', '/partials/logs?limit=100', '/partials/logs?job=tick',
   '/jobs/tick?page=2', '/partials/runs/33', '/partials/runs/8', '/api/jobs/tick/run-trends',
   '/logs?job=tick&level=error&q=100%25_%20%2B&limit=50',
   '/partials/logs?job=tick&level=error&q=100%25_%20%2B&limit=50&scope=global',
   '/logs/export?job=tick&level=error&q=100%25_%20%2B&limit=50&format=jsonl',
   ...telemetryPaths];
 const pages = Object.fromEntries(await Promise.all(paths.map(async (path) => {
-  const args = ['/partials/logs', '/partials/logs?job=tick'].includes(path) ? [path, 'logs-updated'] : [path];
+  const args = ['/partials/logs?limit=100', '/partials/logs?job=tick'].includes(path) ? [path, 'logs-updated'] : [path];
   const { stdout } = await execute('./build/tests/dashboard_fixture', args, {
     env: { ...process.env, METRONOME_TIMEZONE: path === amsterdamPath ? 'Europe/Amsterdam' : '' },
   });

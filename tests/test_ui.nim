@@ -333,6 +333,18 @@ suite "Metronome dashboard UI":
     check logs.contains("Newest first") and logs.contains("Oldest first")
     check logs.find("later entry") < logs.find("earlier entry")
 
+  test "Logs shows retained entries beyond the compact job feed":
+    addLog("tick", "info", "before the latest dozen")
+    for index in 1..12:
+      addLog("tick", "info", "recent entry " & $index)
+    let detail = parseHtml($logsPanel("tick"))
+    check not detail.innerText.contains("before the latest dozen")
+    check detail.findAll("a").anyIt(it.attr("href") == "/logs?job=tick&limit=100")
+    let logs = logsPage()
+    check logs.contains("before the latest dozen")
+    check logs.contains("[tick]")
+    check logs.contains("/partials/logs?limit=100")
+
   test "only log entries poll and the terminal viewport and input stay outside the swap":
     for jobId in ["", "tick"]:
       let panel = parseHtml("<div>" & $logsPanel(jobId) & "</div>")

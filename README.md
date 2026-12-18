@@ -311,7 +311,7 @@ At `/maintenance`, admins can define UTC blackout windows scoped globally or to 
 ## Monitoring, logs, and storage
 
 - **Run history & trends**: Run History checks for changes every five seconds and shows 25 attempts per page with expandable stdout/stderr inspection and an ECharts **Execution trends** chart combining hourly duration rollups, recent attempt durations, and outcome counts.
-- **Runtime logs**: Job details and `/logs` show newest entries first. Select **Oldest first** to follow new entries at the bottom. Polling preserves your selection. `/logs` supports live-polled filtering by level, job, literal text, UTC `since`, and limit, plus streaming exports (`GET /logs/export?format=text|jsonl`, up to 10,000 rows).
+- **Runtime logs** – Open `/logs` for the latest 100 entries or **View job history** on a job to filter by job ID. Use **Older**, **Newer**, and **Oldest** to browse retained entries with live updates paused. **Back to live** resumes polling. Filter by level, job, literal text, or UTC start time and choose up to 10,000 lines per page. **Oldest first** reverses the displayed page. Text and JSONL downloads include the selected page in newest-first order. History is subject to the configured retention limits.
 - **Host telemetry**: Samples Linux load averages (`1m`/`5m`/`15m`), memory usage (`MemTotal - MemAvailable`), and database/root filesystem usage every minute (`GET /api/system-load?window=6h|24h|7d`). Retains 7 hours of raw samples and 30 days of hourly rollups.
 
   ![Host telemetry example with synthetic data](assets/screenshot-host-metrics.png)
