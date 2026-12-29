@@ -24,7 +24,9 @@ Built with:
 
 ## Screenshots
 
-These screenshots use demo jobs, workflows, and telemetry.
+These screenshots use demo jobs, workflows, notifications, and telemetry.
+
+### Desktop
 
 | Jobs Inventory | Job Detail, Schedule Forecast & Execution Trends |
 | --- | --- |
@@ -38,9 +40,19 @@ These screenshots use demo jobs, workflows, and telemetry.
 | --- | --- |
 | ![Metronome Web workflow run viewer with captured node output](./assets/screenshot-metronome-workflow-run.png) | ![Metronome Web runtime logs and metronome-ctl output](./assets/screenshot-metronome-logs.png) |
 
+| Notifications | Channels |
+| --- | --- |
+| ![Recent notification deliveries with filters, status counts, and delivery details](./assets/screenshot-metronome-notifications.png) | ![Email, command, and webhook channels with the Operations webhook open for editing](./assets/screenshot-metronome-channels.png) |
+
 | Scheduler Playground | Server Configuration |
 | --- | --- |
 | ![Metronome Web scheduler playground](./assets/screenshot-metronome-playground.png) | ![Metronome Web server configuration](./assets/screenshot-metronome-config.png) |
+
+### Mobile
+
+| Dashboard | Job Detail | Job Editor |
+| --- | --- | --- |
+| ![Mobile dashboard with job counts, next fire time, and host metrics](./assets/screenshot-metronome-mobile-dashboard.png) | ![Mobile database backup controls, execution statistics, and schedule](./assets/screenshot-metronome-mobile-job-detail.png) | ![Mobile job editor with an hourly backup timer and a preview of its OnCalendar expression](./assets/screenshot-metronome-mobile-job-editor.png) |
 
 ## Quick start
 
